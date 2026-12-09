@@ -379,3 +379,65 @@ SCHEMA_V4_STATEMENTS: tuple[str, ...] = (
         ON recebimentos_devolucao(item_pedido_id, produto_id)
     """,
 )
+
+SCHEMA_V5_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE config_reposicao (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        lead_time_full_dias INTEGER NOT NULL DEFAULT 12 CHECK (lead_time_full_dias >= 0),
+        ciclo_reposicao_full_dias INTEGER NOT NULL DEFAULT 7 CHECK (ciclo_reposicao_full_dias >= 0),
+        lead_time_fornecedor_dias INTEGER NOT NULL DEFAULT 5 CHECK (lead_time_fornecedor_dias >= 0),
+        ciclo_compra_dias INTEGER NOT NULL DEFAULT 7 CHECK (ciclo_compra_dias >= 0),
+        reserva_minima_casa INTEGER NOT NULL DEFAULT 0 CHECK (reserva_minima_casa >= 0),
+        horizonte_padrao_semanas INTEGER NOT NULL DEFAULT 2 CHECK (horizonte_padrao_semanas IN (1, 2, 3, 4)),
+        nivel_seguranca_padrao TEXT NOT NULL DEFAULT 'NORMAL' CHECK (nivel_seguranca_padrao IN ('NORMAL', 'CONSERVADOR')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE compras_fornecedor (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        quantidade INTEGER NOT NULL CHECK (quantidade > 0),
+        status TEXT NOT NULL DEFAULT 'EM_CAMINHO' CHECK (status IN ('EM_CAMINHO', 'RECEBIDA', 'CANCELADA')),
+        pedido_em TEXT NOT NULL,
+        previsao_chegada_em TEXT,
+        recebida_em TEXT,
+        movimentacao_id INTEGER UNIQUE REFERENCES movimentacoes(id) ON DELETE RESTRICT,
+        observacoes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (
+            (status = 'RECEBIDA' AND recebida_em IS NOT NULL AND movimentacao_id IS NOT NULL)
+            OR (status != 'RECEBIDA' AND recebida_em IS NULL AND movimentacao_id IS NULL)
+        )
+    )
+    """,
+    """
+    CREATE INDEX idx_compras_fornecedor_status_prod
+        ON compras_fornecedor(status, produto_id)
+    """,
+    """
+    CREATE TABLE historico_saldos_diarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        data_referencia TEXT NOT NULL,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        casa_disponivel INTEGER,
+        casa_fisico INTEGER,
+        casa_reservado INTEGER,
+        full_aptas INTEGER,
+        full_a_caminho INTEGER,
+        casa_status TEXT NOT NULL CHECK (casa_status IN ('DISPONIVEL', 'RUPTURA_CONFIRMADA', 'DESCONHECIDO')),
+        full_status TEXT NOT NULL CHECK (full_status IN ('DISPONIVEL', 'RUPTURA_CONFIRMADA', 'DESCONHECIDO')),
+        fonte TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (data_referencia, produto_id)
+    )
+    """,
+    """
+    CREATE INDEX idx_hist_saldos_prod_data
+        ON historico_saldos_diarios(produto_id, data_referencia)
+    """,
+)

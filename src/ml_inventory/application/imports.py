@@ -839,6 +839,12 @@ class ImportService:
             "UPDATE importacoes SET resumo_json = ? WHERE id = ?;",
             (json.dumps(resumo, ensure_ascii=False), importacao_id),
         )
+        self.inventory._record_daily_snapshots_in_conn(
+            conn,
+            snapshot_date=ensure_aware_sao_paulo(now).date(),
+            produto_ids=None,
+            fonte="IMPORTACAO_VENDAS_BR",
+        )
 
         return ImportExecutionResult(
             importacao_id=importacao_id,
@@ -1020,6 +1026,16 @@ class ImportService:
             "UPDATE importacoes SET resumo_json = ? WHERE id = ?;",
             (json.dumps(resumo, ensure_ascii=False), importacao_id),
         )
+        for snapshot_date in {
+            ensure_aware_sao_paulo(report.referencia_em).date(),
+            ensure_aware_sao_paulo(now).date(),
+        }:
+            self.inventory._record_daily_snapshots_in_conn(
+                conn,
+                snapshot_date=snapshot_date,
+                produto_ids=None,
+                fonte="IMPORTACAO_ESTOQUE_FULL",
+            )
 
         return ImportExecutionResult(
             importacao_id=importacao_id,
@@ -1614,6 +1630,22 @@ class ImportService:
                 continue
 
             ainda_abertas += 1
+
+        if itens_aplicados > 0 or lotes_full_vinculados > 0:
+            snap_dates: set = {ensure_aware_sao_paulo(now).date()}
+            if lotes_full_vinculados > 0:
+                lot_rows = conn.execute(
+                    "SELECT DISTINCT referencia_em FROM lotes_posicoes_full;"
+                ).fetchall()
+                for lr in lot_rows:
+                    snap_dates.add(ensure_aware_sao_paulo(lr["referencia_em"]).date())
+            for d in sorted(snap_dates):
+                self.inventory._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=d,
+                    produto_ids=None,
+                    fonte="REAPLICACAO_PENDENCIAS",
+                )
 
         return ReapplyResult(
             resolvidas=resolvidas,

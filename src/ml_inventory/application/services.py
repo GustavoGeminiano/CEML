@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections import defaultdict
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Sequence
@@ -16,6 +16,9 @@ from ml_inventory.domain.enums import (
     CanalLogistico,
     EstadoEstoqueItem,
     ModoBase,
+    NivelSeguranca,
+    StatusCompraFornecedor,
+    StatusDisponibilidade,
     StatusPendencia,
     StatusRemessa,
     TipoIdentificadorExterno,
@@ -32,6 +35,7 @@ from ml_inventory.domain.errors import (
     ValidationError,
 )
 from ml_inventory.domain.models import (
+    DailyBalanceSnapshot,
     ExternalLink,
     FullPositionEntry,
     FullPositionSnapshot,
@@ -40,10 +44,12 @@ from ml_inventory.domain.models import (
     OrderItemInput,
     OrderItemRecord,
     Product,
+    ReplenishmentConfig,
     ShipmentItemInput,
     ShipmentSummary,
     StockBalance,
     StockExplanation,
+    SupplierPurchase,
 )
 from ml_inventory.domain.normalization import (
     SAO_PAULO_TZ,
@@ -52,6 +58,7 @@ from ml_inventory.domain.normalization import (
     format_iso_sao_paulo,
     normalize_code,
     normalize_whitespace,
+    parse_portuguese_datetime_sao_paulo,
     strip_accents,
 )
 from ml_inventory.domain.rules import (
@@ -187,6 +194,112 @@ class InventoryService:
                     (now,),
                 )
             return self.get_config()
+        finally:
+            conn.close()
+
+    def get_replenishment_config(self) -> ReplenishmentConfig:
+        """Return singleton replenishment settings (`config_reposicao`)."""
+        conn = self._connect()
+        try:
+            if not self._has_table(conn, "config_reposicao"):
+                return ReplenishmentConfig()
+            row = conn.execute("SELECT * FROM config_reposicao WHERE id = 1;").fetchone()
+            if row is None:
+                return ReplenishmentConfig()
+            return self._row_to_replenishment_config(row)
+        finally:
+            conn.close()
+
+    def update_replenishment_config(
+        self,
+        *,
+        lead_time_full_dias: int | None = None,
+        ciclo_reposicao_full_dias: int | None = None,
+        lead_time_fornecedor_dias: int | None = None,
+        ciclo_compra_dias: int | None = None,
+        reserva_minima_casa: int | None = None,
+        horizonte_padrao_semanas: int | None = None,
+        nivel_seguranca_padrao: NivelSeguranca | str | None = None,
+    ) -> ReplenishmentConfig:
+        """Update singleton replenishment parameters (`config_reposicao`)."""
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                if not self._has_table(conn, "config_reposicao"):
+                    raise ValidationError("Tabela config_reposicao indisponível; execute a migração v5.")
+                current = self._fetch_replenishment_config_in_conn(conn)
+
+                new_lead_full = current.lead_time_full_dias if lead_time_full_dias is None else int(lead_time_full_dias)
+                new_ciclo_full = (
+                    current.ciclo_reposicao_full_dias
+                    if ciclo_reposicao_full_dias is None
+                    else int(ciclo_reposicao_full_dias)
+                )
+                new_lead_forn = (
+                    current.lead_time_fornecedor_dias if lead_time_fornecedor_dias is None else int(lead_time_fornecedor_dias)
+                )
+                new_ciclo_compra = (
+                    current.ciclo_compra_dias if ciclo_compra_dias is None else int(ciclo_compra_dias)
+                )
+                new_reserva = current.reserva_minima_casa if reserva_minima_casa is None else int(reserva_minima_casa)
+                new_horizonte = (
+                    current.horizonte_padrao_semanas if horizonte_padrao_semanas is None else int(horizonte_padrao_semanas)
+                )
+                if nivel_seguranca_padrao is None:
+                    new_seg = current.nivel_seguranca_padrao
+                else:
+                    try:
+                        new_seg = NivelSeguranca(str(nivel_seguranca_padrao).strip().upper())
+                    except ValueError as exc:
+                        raise ValidationError(
+                            "nivel_seguranca_padrao deve ser NORMAL ou CONSERVADOR."
+                        ) from exc
+
+                if any(
+                    v < 0
+                    for v in (
+                        new_lead_full,
+                        new_ciclo_full,
+                        new_lead_forn,
+                        new_ciclo_compra,
+                        new_reserva,
+                    )
+                ):
+                    raise ValidationError("Prazos, ciclos e reserva mínima devem ser >= 0.")
+                if new_horizonte not in (1, 2, 3, 4):
+                    raise ValidationError("horizonte_padrao_semanas deve ser 1, 2, 3 ou 4.")
+
+                conn.execute(
+                    """
+                    INSERT INTO config_reposicao (
+                        id, lead_time_full_dias, ciclo_reposicao_full_dias,
+                        lead_time_fornecedor_dias, ciclo_compra_dias, reserva_minima_casa,
+                        horizonte_padrao_semanas, nivel_seguranca_padrao, created_at, updated_at
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        lead_time_full_dias = excluded.lead_time_full_dias,
+                        ciclo_reposicao_full_dias = excluded.ciclo_reposicao_full_dias,
+                        lead_time_fornecedor_dias = excluded.lead_time_fornecedor_dias,
+                        ciclo_compra_dias = excluded.ciclo_compra_dias,
+                        reserva_minima_casa = excluded.reserva_minima_casa,
+                        horizonte_padrao_semanas = excluded.horizonte_padrao_semanas,
+                        nivel_seguranca_padrao = excluded.nivel_seguranca_padrao,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        new_lead_full,
+                        new_ciclo_full,
+                        new_lead_forn,
+                        new_ciclo_compra,
+                        new_reserva,
+                        new_horizonte,
+                        new_seg.value,
+                        now,
+                        now,
+                    ),
+                )
+                return self._fetch_replenishment_config_in_conn(conn)
         finally:
             conn.close()
 
@@ -597,6 +710,14 @@ class InventoryService:
                         ocorrido_em=cutoff_iso,
                     )
                     created.append(mov)
+
+                for snapshot_date in {
+                    ensure_aware_sao_paulo(cutoff_iso).date(),
+                    ensure_aware_sao_paulo(now).date(),
+                }:
+                    self._record_daily_snapshots_in_conn(
+                        conn, snapshot_date=snapshot_date, produto_ids=None, fonte="ABERTURA"
+                    )
                 return created
         finally:
             conn.close()
@@ -622,7 +743,7 @@ class InventoryService:
                     raise ValidationError(
                         f"Purchase can only be recorded for tracked physical products ({product.codigo_interno})."
                     )
-                return self._insert_movement(
+                mov = self._insert_movement(
                     conn,
                     produto_id=produto_id,
                     tipo=TipoMovimentacao.ENTRADA_COMPRA,
@@ -634,6 +755,13 @@ class InventoryService:
                     referencia_id=None,
                     ocorrido_em=occurred_iso,
                 )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="ENTRADA_COMPRA",
+                )
+                return mov
         finally:
             conn.close()
 
@@ -657,7 +785,7 @@ class InventoryService:
                     )
                 current_fisico, _ = self._get_physical_totals(conn, produto_id)
                 delta = compute_count_delta(quantidade_contada, current_fisico, motivo)
-                return self._insert_movement(
+                mov = self._insert_movement(
                     conn,
                     produto_id=produto_id,
                     tipo=TipoMovimentacao.AJUSTE_CONTAGEM,
@@ -669,6 +797,13 @@ class InventoryService:
                     referencia_id=None,
                     ocorrido_em=occurred_iso,
                 )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="CONTAGEM",
+                )
+                return mov
         finally:
             conn.close()
 
@@ -698,7 +833,7 @@ class InventoryService:
                     if avariada
                     else "Retirada do Full para casa"
                 )
-                return self._insert_movement(
+                mov = self._insert_movement(
                     conn,
                     produto_id=produto_id,
                     tipo=TipoMovimentacao.RETIRADA_FULL_CASA,
@@ -710,6 +845,13 @@ class InventoryService:
                     referencia_id=None,
                     ocorrido_em=occurred_iso,
                 )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="RETIRADA_FULL_CASA",
+                )
+                return mov
         finally:
             conn.close()
 
@@ -725,39 +867,355 @@ class InventoryService:
         conn = self._connect()
         try:
             with transaction(conn):
-                orig_row = conn.execute(
-                    "SELECT * FROM movimentacoes WHERE id = ?;",
-                    (movimentacao_id,),
-                ).fetchone()
-                if orig_row is None:
-                    raise NotFoundError(f"Movement {movimentacao_id} not found.")
-                original = self._row_to_movement(orig_row)
-
-                rev_row = conn.execute(
-                    "SELECT id FROM movimentacoes WHERE estorna_movimentacao_id = ?;",
-                    (movimentacao_id,),
-                ).fetchone()
-                delta_fisico, delta_indisponivel = compute_reversal_deltas(
-                    original,
-                    already_reversed=rev_row is not None,
-                    reason=motivo,
-                )
-
-                self._reconcile_state_before_reversal(conn, original, occurred_iso)
-
-                return self._insert_movement(
+                return self._reverse_movement_in_conn(
                     conn,
-                    produto_id=original.produto_id,
-                    tipo=TipoMovimentacao.ESTORNO,
-                    delta_fisico=delta_fisico,
-                    delta_indisponivel=delta_indisponivel,
-                    quantidade_contada=None,
-                    motivo=normalize_whitespace(motivo),
-                    referencia_tipo="estorno",
-                    referencia_id=original.id,
-                    estorna_movimentacao_id=original.id,
-                    ocorrido_em=occurred_iso,
+                    movimentacao_id=movimentacao_id,
+                    motivo=motivo,
+                    occurred_iso=occurred_iso,
                 )
+        finally:
+            conn.close()
+
+    def _reverse_movement_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        movimentacao_id: int,
+        motivo: str,
+        occurred_iso: str,
+    ) -> MovementRecord:
+        orig_row = conn.execute(
+            "SELECT * FROM movimentacoes WHERE id = ?;",
+            (movimentacao_id,),
+        ).fetchone()
+        if orig_row is None:
+            raise NotFoundError(f"Movement {movimentacao_id} not found.")
+        original = self._row_to_movement(orig_row)
+
+        rev_row = conn.execute(
+            "SELECT id FROM movimentacoes WHERE estorna_movimentacao_id = ?;",
+            (movimentacao_id,),
+        ).fetchone()
+        delta_fisico, delta_indisponivel = compute_reversal_deltas(
+            original,
+            already_reversed=rev_row is not None,
+            reason=motivo,
+        )
+
+        self._reconcile_state_before_reversal(conn, original, occurred_iso)
+
+        mov = self._insert_movement(
+            conn,
+            produto_id=original.produto_id,
+            tipo=TipoMovimentacao.ESTORNO,
+            delta_fisico=delta_fisico,
+            delta_indisponivel=delta_indisponivel,
+            quantidade_contada=None,
+            motivo=normalize_whitespace(motivo),
+            referencia_tipo="estorno",
+            referencia_id=original.id,
+            estorna_movimentacao_id=original.id,
+            ocorrido_em=occurred_iso,
+        )
+        self._record_daily_snapshots_in_conn(
+            conn,
+            snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+            produto_ids=[original.produto_id],
+            fonte="ESTORNO",
+        )
+        return mov
+
+    # ------------------------------------------------------------------
+    # Supplier Purchases In Transit (`compras_fornecedor`)
+    # ------------------------------------------------------------------
+
+    def create_supplier_purchase(
+        self,
+        *,
+        produto_id: int,
+        quantidade: int,
+        pedido_em: datetime | str,
+        previsao_chegada_em: date | datetime | str | None = None,
+        observacoes: str | None = None,
+    ) -> SupplierPurchase:
+        """Register an in-transit supplier purchase (`compras_fornecedor`)."""
+        if type(quantidade) is not int or quantidade <= 0:
+            raise ValidationError("A quantidade da compra deve ser um inteiro maior que zero.")
+        ordered_iso = format_iso_sao_paulo(pedido_em, field_name="pedido_em")
+        eta_iso: str | None = None
+        if previsao_chegada_em is not None:
+            if isinstance(previsao_chegada_em, date) and not isinstance(previsao_chegada_em, datetime):
+                eta_iso = datetime(
+                    previsao_chegada_em.year,
+                    previsao_chegada_em.month,
+                    previsao_chegada_em.day,
+                    12,
+                    0,
+                    0,
+                    tzinfo=SAO_PAULO_TZ,
+                ).isoformat()
+            elif isinstance(previsao_chegada_em, str) and len(previsao_chegada_em.strip()) == 10:
+                eta_iso = parse_portuguese_datetime_sao_paulo(
+                    previsao_chegada_em, field_name="previsao_chegada_em"
+                ).isoformat()
+            else:
+                eta_iso = format_iso_sao_paulo(
+                    previsao_chegada_em, field_name="previsao_chegada_em"
+                )
+
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                    raise ValidationError(
+                        f"Compra de fornecedor aplica-se apenas a peças físicas rastreadas ({product.codigo_interno})."
+                    )
+                cur = conn.execute(
+                    """
+                    INSERT INTO compras_fornecedor (
+                        produto_id, quantidade, status, pedido_em,
+                        previsao_chegada_em, recebida_em, movimentacao_id,
+                        observacoes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?);
+                    """,
+                    (
+                        produto_id,
+                        quantidade,
+                        StatusCompraFornecedor.EM_CAMINHO.value,
+                        ordered_iso,
+                        eta_iso,
+                        normalize_whitespace(observacoes) or None,
+                        now,
+                        now,
+                    ),
+                )
+                return self._fetch_supplier_purchase(conn, int(cur.lastrowid))
+        finally:
+            conn.close()
+
+    def confirm_supplier_purchase_receipt(
+        self,
+        *,
+        compra_id: int,
+        recebida_em: datetime | str,
+        observacoes: str | None = None,
+    ) -> SupplierPurchase:
+        """Atomically confirm arrival of an `EM_CAMINHO` purchase and post `ENTRADA_COMPRA`."""
+        received_iso = format_iso_sao_paulo(recebida_em, field_name="recebida_em")
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM compras_fornecedor WHERE id = ?;", (compra_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Compra de fornecedor {compra_id} não encontrada.")
+                current_status = StatusCompraFornecedor(row["status"])
+                if current_status == StatusCompraFornecedor.RECEBIDA:
+                    return self._fetch_supplier_purchase(conn, compra_id)
+                if current_status != StatusCompraFornecedor.EM_CAMINHO:
+                    raise StateTransitionError(
+                        f"Compra {compra_id} está no status {current_status.value} e não pode ser recebida."
+                    )
+
+                produto_id = int(row["produto_id"])
+                quantidade = int(row["quantidade"])
+                note_clean = normalize_whitespace(observacoes) or row["observacoes"]
+                mov = self._insert_movement(
+                    conn,
+                    produto_id=produto_id,
+                    tipo=TipoMovimentacao.ENTRADA_COMPRA,
+                    delta_fisico=quantidade,
+                    delta_indisponivel=0,
+                    quantidade_contada=None,
+                    motivo=note_clean or f"Recebimento de compra #{compra_id}",
+                    referencia_tipo="compra_fornecedor",
+                    referencia_id=compra_id,
+                    ocorrido_em=received_iso,
+                )
+                conn.execute(
+                    """
+                    UPDATE compras_fornecedor
+                    SET status = ?,
+                        recebida_em = ?,
+                        movimentacao_id = ?,
+                        observacoes = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (
+                        StatusCompraFornecedor.RECEBIDA.value,
+                        received_iso,
+                        mov.id,
+                        note_clean or None,
+                        now,
+                        compra_id,
+                    ),
+                )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(received_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="RECEBIMENTO_COMPRA",
+                )
+                return self._fetch_supplier_purchase(conn, compra_id)
+        finally:
+            conn.close()
+
+    def cancel_supplier_purchase(
+        self,
+        *,
+        compra_id: int,
+        motivo: str | None = None,
+    ) -> SupplierPurchase:
+        """Cancel an in-transit (`EM_CAMINHO`) supplier purchase."""
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM compras_fornecedor WHERE id = ?;", (compra_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Compra de fornecedor {compra_id} não encontrada.")
+                current_status = StatusCompraFornecedor(row["status"])
+                if current_status == StatusCompraFornecedor.CANCELADA:
+                    return self._fetch_supplier_purchase(conn, compra_id)
+                if current_status == StatusCompraFornecedor.RECEBIDA:
+                    raise StateTransitionError(
+                        f"Compra {compra_id} já foi recebida; estorne a movimentação ou reabra a compra."
+                    )
+
+                obs = row["observacoes"]
+                clean_reason = normalize_whitespace(motivo)
+                if clean_reason:
+                    obs = f"{obs} | Cancelada: {clean_reason}" if obs else f"Cancelada: {clean_reason}"
+
+                conn.execute(
+                    """
+                    UPDATE compras_fornecedor
+                    SET status = ?,
+                        observacoes = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (StatusCompraFornecedor.CANCELADA.value, obs, now, compra_id),
+                )
+                return self._fetch_supplier_purchase(conn, compra_id)
+        finally:
+            conn.close()
+
+    def reopen_supplier_purchase(
+        self,
+        *,
+        compra_id: int,
+        motivo: str | None = None,
+        ocorrido_em: datetime | str | None = None,
+    ) -> SupplierPurchase:
+        """Reopen a `CANCELADA` or `RECEBIDA` supplier purchase back to `EM_CAMINHO`.
+
+        When reopening a `RECEBIDA` purchase, reverses its linked `ENTRADA_COMPRA`
+        movement atomically so home physical stock stays consistent.
+        """
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM compras_fornecedor WHERE id = ?;", (compra_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Compra de fornecedor {compra_id} não encontrada.")
+                current_status = StatusCompraFornecedor(row["status"])
+                if current_status == StatusCompraFornecedor.EM_CAMINHO:
+                    return self._fetch_supplier_purchase(conn, compra_id)
+
+                clean_reason = normalize_whitespace(motivo)
+                if current_status == StatusCompraFornecedor.RECEBIDA:
+                    mov_id = row["movimentacao_id"]
+                    if mov_id is not None:
+                        already_rev = conn.execute(
+                            "SELECT id FROM movimentacoes WHERE estorna_movimentacao_id = ?;",
+                            (mov_id,),
+                        ).fetchone()
+                        if already_rev is None:
+                            if not clean_reason:
+                                raise ValidationError(
+                                    "Motivo obrigatório para reabrir compra já recebida."
+                                )
+                            occurred_iso = (
+                                format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+                                if ocorrido_em is not None
+                                else now
+                            )
+                            self._reverse_movement_in_conn(
+                                conn,
+                                movimentacao_id=int(mov_id),
+                                motivo=clean_reason,
+                                occurred_iso=occurred_iso,
+                            )
+                            return self._fetch_supplier_purchase(conn, compra_id)
+
+                obs = row["observacoes"]
+                if clean_reason:
+                    obs = f"{obs} | Reaberta: {clean_reason}" if obs else f"Reaberta: {clean_reason}"
+
+                conn.execute(
+                    """
+                    UPDATE compras_fornecedor
+                    SET status = ?,
+                        recebida_em = NULL,
+                        movimentacao_id = NULL,
+                        observacoes = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (StatusCompraFornecedor.EM_CAMINHO.value, obs, now, compra_id),
+                )
+                return self._fetch_supplier_purchase(conn, compra_id)
+        finally:
+            conn.close()
+
+    def get_supplier_purchase(self, compra_id: int) -> SupplierPurchase:
+        """Fetch one supplier purchase by ID."""
+        conn = self._connect()
+        try:
+            return self._fetch_supplier_purchase(conn, compra_id)
+        finally:
+            conn.close()
+
+    def list_supplier_purchases(
+        self,
+        *,
+        produto_id: int | None = None,
+        status: StatusCompraFornecedor | None = None,
+    ) -> list[SupplierPurchase]:
+        """List supplier purchases ordered newest first."""
+        conn = self._connect()
+        try:
+            clauses: list[str] = []
+            params: list[object] = []
+            if produto_id is not None:
+                clauses.append("cf.produto_id = ?")
+                params.append(produto_id)
+            if status is not None:
+                clauses.append("cf.status = ?")
+                params.append(status.value)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""
+                SELECT cf.*, p.codigo_interno, p.nome AS produto_nome
+                FROM compras_fornecedor cf
+                JOIN produtos p ON p.id = cf.produto_id
+                {where_sql}
+                ORDER BY cf.pedido_em DESC, cf.id DESC;
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_supplier_purchase(r) for r in rows]
         finally:
             conn.close()
 
@@ -770,7 +1228,7 @@ class InventoryService:
         conn = self._connect()
         try:
             with transaction(conn):
-                return self._sync_order_item_in_conn(conn, item_input)
+                return self._sync_order_item_in_conn(conn, item_input, record_snapshot=True)
         finally:
             conn.close()
 
@@ -780,6 +1238,7 @@ class InventoryService:
         item_input: OrderItemInput,
         *,
         importacao_id: int | None = None,
+        record_snapshot: bool = False,
     ) -> OrderItemRecord:
         sale_iso = format_iso_sao_paulo(item_input.data_venda, field_name="data_venda")
         known_event_iso = (
@@ -854,7 +1313,11 @@ class InventoryService:
                         apply_dispatch_now
                         or (hist_pre_corte and initial_state != EstadoEstoqueItem.CANCELADO)
                     )
-                    else None,
+                    else (
+                        dispatch_iso
+                        if item_input.canal == CanalLogistico.FULL and item_input.despachado_em
+                        else None
+                    ),
                     int(item_input.pertence_a_kit),
                     item_input.anuncio_id_bruto,
                     item_input.titulo_anuncio_bruto,
@@ -871,13 +1334,21 @@ class InventoryService:
                 ),
             )
             item_id = int(cur.lastrowid)
-            self._freeze_order_item_components_in_conn(conn, item_id)
+            pairs = self._freeze_order_item_components_in_conn(conn, item_id)
             if apply_dispatch_now and not item_input.fora_de_escopo:
                 self._apply_dispatch_deduction(
                     conn,
                     item_id=item_id,
                     ocorrido_em=dispatch_occurred_iso,
                     confirmacao_manual=item_input.confirmacao_manual,
+                )
+            if record_snapshot and pairs and item_input.canal == CanalLogistico.CASA and not hist_pre_corte:
+                snap_iso = dispatch_occurred_iso if apply_dispatch_now else sale_iso
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(snap_iso).date(),
+                    produto_ids=[pid for pid, _ in pairs],
+                    fonte="PEDIDO",
                 )
             return self._fetch_order_item(conn, item_id)
 
@@ -938,7 +1409,11 @@ class InventoryService:
                 item_input.descricao_status_bruto,
                 known_event_iso,
                 pre_opening_dispatch,
-                dispatch_iso if pre_opening_dispatch else None,
+                dispatch_iso
+                if pre_opening_dispatch or (
+                    item_input.canal == CanalLogistico.FULL and item_input.despachado_em
+                )
+                else None,
                 importacao_id,
                 now,
                 item_id,
@@ -972,6 +1447,16 @@ class InventoryService:
                 confirmacao_manual=item_input.confirmacao_manual,
             )
 
+        if record_snapshot and is_casa_tracked:
+            pairs = self._expand_order_item_row(conn, existing)
+            if pairs:
+                snap_iso = dispatch_occurred_iso if should_dispatch else (known_event_iso or now)
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(snap_iso).date(),
+                    produto_ids=[pid for pid, _ in pairs],
+                    fonte="PEDIDO",
+                )
         return self._fetch_order_item(conn, item_id)
 
     def confirm_manual_dispatch(
@@ -1040,6 +1525,14 @@ class InventoryService:
                     ocorrido_em=occurred_iso,
                     confirmacao_manual=True,
                 )
+                pairs = self._expand_order_item_row(conn, row)
+                if pairs:
+                    self._record_daily_snapshots_in_conn(
+                        conn,
+                        snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                        produto_ids=[pid for pid, _ in pairs],
+                        fonte="DESPACHO_MANUAL",
+                    )
 
         return self._fetch_order_item(conn, int(row["id"]))
 
@@ -1097,6 +1590,15 @@ class InventoryService:
                 """,
                 (event_iso, now, row["id"]),
             )
+            if row["canal"] == CanalLogistico.CASA.value and not row["fora_de_escopo"]:
+                pairs = self._expand_order_item_row(conn, row)
+                if pairs:
+                    self._record_daily_snapshots_in_conn(
+                        conn,
+                        snapshot_date=ensure_aware_sao_paulo(event_iso).date(),
+                        produto_ids=[pid for pid, _ in pairs],
+                        fonte="CANCELAMENTO_PEDIDO",
+                    )
         return self._fetch_order_item(conn, int(row["id"]))
 
     def confirm_return(
@@ -1199,6 +1701,12 @@ class InventoryService:
                     now=now,
                 )
                 self._refresh_order_item_return_status(conn, item_pedido_id, occurred_iso, now)
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="DEVOLUCAO",
+                )
                 return self._fetch_order_item(conn, item_pedido_id)
         finally:
             conn.close()
@@ -1274,6 +1782,13 @@ class InventoryService:
                     now=now,
                 )
             self._refresh_order_item_return_status(conn, item_id, occurred_iso, now)
+            if comp_rows:
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[int(c["produto_id"]) for c in comp_rows],
+                    fonte="DEVOLUCAO",
+                )
             return self._fetch_order_item(conn, item_id)
 
         conn.execute(
@@ -1506,6 +2021,12 @@ class InventoryService:
                         ocorrido_em=sent_iso,
                     )
 
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(sent_iso).date(),
+                    produto_ids=[i.produto_id for i in itens],
+                    fonte="REMESSA_FULL_SAIDA",
+                )
                 return self._fetch_shipment_summary(conn, remessa_id)
         finally:
             conn.close()
@@ -1608,6 +2129,12 @@ class InventoryService:
                     )
 
                 self._refresh_shipment_status(conn, remessa_id, now)
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(received_iso).date(),
+                    produto_ids=[produto_id],
+                    fonte="RECEBIMENTO_REMESSA",
+                )
                 return self._fetch_shipment_summary(conn, remessa_id)
         finally:
             conn.close()
@@ -1696,6 +2223,12 @@ class InventoryService:
                     "UPDATE remessas SET status = 'CANCELADA', updated_at = ? WHERE id = ?;",
                     (now, remessa_id),
                 )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+                    produto_ids=[r.produto_id for r in reversals],
+                    fonte="ESTORNO_REMESSA",
+                )
                 return reversals
         finally:
             conn.close()
@@ -1713,7 +2246,7 @@ class InventoryService:
         conn = self._connect()
         try:
             with transaction(conn):
-                return self._record_full_position_lot_in_conn(
+                lot_id = self._record_full_position_lot_in_conn(
                     conn,
                     referencia_em=referencia_em,
                     abrangencia=abrangencia,
@@ -1721,6 +2254,13 @@ class InventoryService:
                     observacoes=observacoes,
                     importacao_id=importacao_id,
                 )
+                self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=ensure_aware_sao_paulo(referencia_em, field_name="referencia_em").date(),
+                    produto_ids=None,
+                    fonte="LOTE_FULL",
+                )
+                return lot_id
         finally:
             conn.close()
 
@@ -2097,22 +2637,7 @@ class InventoryService:
             q_fold = strip_accents(normalize_whitespace(query)).casefold()
             result: list[Product] = []
             for row in rows:
-                prod = Product(
-                    id=int(row["id"]),
-                    codigo_interno=row["codigo_interno"],
-                    nome=row["nome"],
-                    modelo=row["modelo"],
-                    cor=row["cor"],
-                    tamanho=row["tamanho"],
-                    categoria=row["categoria"],
-                    eh_kit=bool(row["eh_kit"]),
-                    controla_estoque=bool(row["controla_estoque"]),
-                    fora_de_escopo=bool(row["fora_de_escopo"]),
-                    ativo=bool(row["ativo"]),
-                    origem_ods_aba=row["origem_ods_aba"],
-                    origem_ods_bloco=row["origem_ods_bloco"],
-                    origem_ods_rotulo=row["origem_ods_rotulo"],
-                )
+                prod = self._row_to_product(row)
                 if not include_inactive and not prod.ativo:
                     continue
                 if not include_kits and prod.eh_kit:
@@ -2610,6 +3135,11 @@ class InventoryService:
                             orientacao = "Ao estornar, a remessa vinculada é marcada como CANCELADA."
                 elif d["tipo"] == TipoMovimentacao.REMESSA_FULL_RETORNO.value:
                     orientacao = "Ao estornar, o saldo em trânsito da remessa é restaurado."
+                elif (
+                    d["tipo"] == TipoMovimentacao.ENTRADA_COMPRA.value
+                    and d["referencia_tipo"] == "compra_fornecedor"
+                ):
+                    orientacao = "Ao estornar, a compra de fornecedor vinculada volta para EM_CAMINHO."
 
                 d["ja_estornada"] = ja_estornada
                 d["eh_estorno"] = eh_estorno
@@ -2629,6 +3159,10 @@ class InventoryService:
         row = conn.execute("SELECT * FROM produtos WHERE id = ?;", (produto_id,)).fetchone()
         if row is None:
             raise NotFoundError(f"Product {produto_id} not found.")
+        return self._row_to_product(row)
+
+    @staticmethod
+    def _row_to_product(row: sqlite3.Row) -> Product:
         return Product(
             id=int(row["id"]),
             codigo_interno=row["codigo_interno"],
@@ -3334,6 +3868,17 @@ class InventoryService:
                 )
                 self._refresh_shipment_status(conn, int(rec_row["remessa_id"]), now)
 
+        elif original.tipo == TipoMovimentacao.ENTRADA_COMPRA and self._has_table(conn, "compras_fornecedor"):
+            conn.execute(
+                """
+                UPDATE compras_fornecedor
+                SET status = 'EM_CAMINHO', recebida_em = NULL,
+                    movimentacao_id = NULL, updated_at = ?
+                WHERE movimentacao_id = ? AND status = 'RECEBIDA';
+                """,
+                (now, original.id),
+            )
+
     def _refresh_shipment_status(self, conn: sqlite3.Connection, remessa_id: int, now: str) -> None:
         agg = conn.execute(
             """
@@ -3399,3 +3944,452 @@ class InventoryService:
             total_perdida=perdida,
             total_pendente=0 if status == StatusRemessa.CANCELADA else enviada - recebida - retornada - perdida,
         )
+
+    # ------------------------------------------------------------------
+    # Replenishment Config, Purchases Helpers & Daily Balance Snapshots
+    # ------------------------------------------------------------------
+
+    def _fetch_replenishment_config_in_conn(self, conn: sqlite3.Connection) -> ReplenishmentConfig:
+        row = conn.execute("SELECT * FROM config_reposicao WHERE id = 1;").fetchone()
+        if row is None:
+            return ReplenishmentConfig()
+        return self._row_to_replenishment_config(row)
+
+    @staticmethod
+    def _row_to_replenishment_config(row: sqlite3.Row) -> ReplenishmentConfig:
+        return ReplenishmentConfig(
+            lead_time_full_dias=int(row["lead_time_full_dias"]),
+            ciclo_reposicao_full_dias=int(row["ciclo_reposicao_full_dias"]),
+            lead_time_fornecedor_dias=int(row["lead_time_fornecedor_dias"]),
+            ciclo_compra_dias=int(row["ciclo_compra_dias"]),
+            reserva_minima_casa=int(row["reserva_minima_casa"]),
+            horizonte_padrao_semanas=int(row["horizonte_padrao_semanas"]),
+            nivel_seguranca_padrao=NivelSeguranca(row["nivel_seguranca_padrao"]),
+            updated_at=row["updated_at"],
+        )
+
+    def _fetch_supplier_purchase(self, conn: sqlite3.Connection, compra_id: int) -> SupplierPurchase:
+        row = conn.execute(
+            """
+            SELECT cf.*, p.codigo_interno, p.nome AS produto_nome
+            FROM compras_fornecedor cf
+            JOIN produtos p ON p.id = cf.produto_id
+            WHERE cf.id = ?;
+            """,
+            (compra_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Compra de fornecedor {compra_id} não encontrada.")
+        return self._row_to_supplier_purchase(row)
+
+    @staticmethod
+    def _row_to_supplier_purchase(row: sqlite3.Row) -> SupplierPurchase:
+        return SupplierPurchase(
+            id=int(row["id"]),
+            produto_id=int(row["produto_id"]),
+            codigo_interno=str(row["codigo_interno"]),
+            produto_nome=str(row["produto_nome"]),
+            quantidade=int(row["quantidade"]),
+            status=StatusCompraFornecedor(row["status"]),
+            pedido_em=str(row["pedido_em"]),
+            previsao_chegada_em=row["previsao_chegada_em"],
+            recebida_em=row["recebida_em"],
+            movimentacao_id=(
+                int(row["movimentacao_id"]) if row["movimentacao_id"] is not None else None
+            ),
+            observacoes=row["observacoes"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def record_daily_snapshots(
+        self,
+        *,
+        snapshot_date: date | datetime | str | None = None,
+        produto_ids: Sequence[int] | None = None,
+        fonte: str = "MANUAL",
+    ) -> list[DailyBalanceSnapshot]:
+        """Idempotently record daily São Paulo balance snapshots in `historico_saldos_diarios`."""
+        target_date = self._resolve_local_date(snapshot_date)
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                return self._record_daily_snapshots_in_conn(
+                    conn,
+                    snapshot_date=target_date,
+                    produto_ids=produto_ids,
+                    fonte=fonte,
+                )
+        finally:
+            conn.close()
+
+    def list_daily_snapshots(
+        self,
+        *,
+        produto_id: int | None = None,
+        start_date: date | str | None = None,
+        end_date: date | str | None = None,
+    ) -> list[DailyBalanceSnapshot]:
+        """List stored daily snapshots ordered by date, product."""
+        conn = self._connect()
+        try:
+            if not self._has_table(conn, "historico_saldos_diarios"):
+                return []
+            clauses: list[str] = []
+            params: list[object] = []
+            if produto_id is not None:
+                clauses.append("produto_id = ?")
+                params.append(produto_id)
+            if start_date is not None:
+                clauses.append("data_referencia >= ?")
+                params.append(
+                    start_date.isoformat() if isinstance(start_date, date) else str(start_date)
+                )
+            if end_date is not None:
+                clauses.append("data_referencia <= ?")
+                params.append(
+                    end_date.isoformat() if isinstance(end_date, date) else str(end_date)
+                )
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM historico_saldos_diarios {where_sql} ORDER BY data_referencia ASC, produto_id ASC;",
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_daily_snapshot(r) for r in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _resolve_local_date(value: date | datetime | str | None) -> date:
+        if value is None:
+            return datetime.now(SAO_PAULO_TZ).date()
+        if isinstance(value, datetime):
+            return ensure_aware_sao_paulo(value, field_name="snapshot_date").date()
+        if isinstance(value, date):
+            return value
+        text = str(value).strip()
+        if len(text) == 10:
+            return date.fromisoformat(text)
+        return ensure_aware_sao_paulo(text, field_name="snapshot_date").date()
+
+    @staticmethod
+    def _row_to_daily_snapshot(row: sqlite3.Row) -> DailyBalanceSnapshot:
+        return DailyBalanceSnapshot(
+            data_referencia=str(row["data_referencia"]),
+            produto_id=int(row["produto_id"]),
+            casa_disponivel=(
+                int(row["casa_disponivel"]) if row["casa_disponivel"] is not None else None
+            ),
+            casa_fisico=int(row["casa_fisico"]) if row["casa_fisico"] is not None else None,
+            casa_reservado=(
+                int(row["casa_reservado"]) if row["casa_reservado"] is not None else None
+            ),
+            full_aptas=int(row["full_aptas"]) if row["full_aptas"] is not None else None,
+            full_a_caminho=(
+                int(row["full_a_caminho"]) if row["full_a_caminho"] is not None else None
+            ),
+            casa_status=StatusDisponibilidade(row["casa_status"]),
+            full_status=StatusDisponibilidade(row["full_status"]),
+            fonte=str(row["fonte"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _compute_full_positions_for_day(
+        self, conn: sqlite3.Connection, target_date: date
+    ) -> dict[int, tuple[int, int, StatusDisponibilidade]]:
+        """Return observed `{produto_id: (aptas, a_caminho, status)}` from Full lots on `target_date`."""
+        # Lot timestamps are normalized to São Paulo when persisted.
+        date_prefix = target_date.isoformat()
+        day_lots = conn.execute(
+            """
+            SELECT id, abrangencia FROM lotes_posicoes_full
+            WHERE referencia_em >= ? AND referencia_em < ?
+            ORDER BY referencia_em, id;
+            """,
+            (date_prefix, (target_date + timedelta(days=1)).isoformat()),
+        ).fetchall()
+        if not day_lots:
+            return {}
+
+        links = conn.execute(
+            """
+            SELECT produto_id, valor_identificador
+            FROM vinculos_externos
+            WHERE tipo_identificador = 'codigo_ml'
+              AND confirmado = 1
+              AND fora_de_escopo = 0
+              AND produto_id IS NOT NULL;
+            """
+        ).fetchall()
+        code_to_pid = {str(r["valor_identificador"]): int(r["produto_id"]) for r in links}
+
+        latest_complete_idx = -1
+        for idx, lot in enumerate(day_lots):
+            if lot["abrangencia"] == AbrangenciaLoteFull.COMPLETO.value:
+                latest_complete_idx = idx
+
+        observed_by_code: dict[str, tuple[int | None, int, int]] = {}
+        if latest_complete_idx >= 0:
+            observed_by_code.update({code: (pid, 0, 0) for code, pid in code_to_pid.items()})
+        for lot in day_lots[max(0, latest_complete_idx):]:
+            for position in conn.execute(
+                """
+                SELECT codigo_ml, produto_id, aptas_venda, entrada_pendente, em_transferencia
+                FROM posicoes_full WHERE lote_id = ?;
+                """,
+                (lot["id"],),
+            ):
+                code = str(position["codigo_ml"])
+                pid = position["produto_id"] or code_to_pid.get(code)
+                observed_by_code[code] = (
+                    pid,
+                    int(position["aptas_venda"]),
+                    int(position["entrada_pendente"]) + int(position["em_transferencia"]),
+                )
+
+        totals: dict[int, list[int]] = defaultdict(lambda: [0, 0])
+        for pid, aptas, incoming in observed_by_code.values():
+            if pid is not None:
+                totals[pid][0] += aptas
+                totals[pid][1] += incoming
+        missing_pids = {pid for code, pid in code_to_pid.items() if code not in observed_by_code}
+        return {
+            pid: (
+                aptas,
+                incoming,
+                StatusDisponibilidade.DISPONIVEL if aptas > 0
+                else StatusDisponibilidade.DESCONHECIDO if pid in missing_pids
+                else StatusDisponibilidade.RUPTURA_CONFIRMADA,
+            )
+            for pid, (aptas, incoming) in totals.items()
+        }
+
+    def _compute_casa_balances_as_of(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        produto_ids: Sequence[int],
+        target_date: date,
+    ) -> dict[int, tuple[int, int, int, int]]:
+        """Return `{pid: (fisico, indisponivel, reservado, disponivel)}` at end of `target_date`."""
+        pid_set = set(produto_ids)
+        if not pid_set:
+            return {}
+
+        today_sp = datetime.now(SAO_PAULO_TZ).date()
+        placeholders = ",".join("?" for _ in pid_set)
+        mov_rows = conn.execute(
+            f"""
+            SELECT produto_id, delta_fisico, delta_indisponivel, ocorrido_em
+            FROM movimentacoes
+            WHERE produto_id IN ({placeholders});
+            """,
+            tuple(pid_set),
+        ).fetchall()
+
+        fisico_map: dict[int, int] = defaultdict(int)
+        indisp_map: dict[int, int] = defaultdict(int)
+        for mr in mov_rows:
+            if ensure_aware_sao_paulo(mr["ocorrido_em"]).date() <= target_date:
+                pid = int(mr["produto_id"])
+                fisico_map[pid] += int(mr["delta_fisico"])
+                indisp_map[pid] += int(mr["delta_indisponivel"])
+
+        reservado_map: dict[int, int] = defaultdict(int)
+        if target_date >= today_sp:
+            order_rows = conn.execute(
+                """
+                SELECT * FROM itens_pedido
+                WHERE canal = 'CASA'
+                  AND estado_estoque = 'RESERVADO'
+                  AND fora_de_escopo = 0;
+                """
+            ).fetchall()
+            for orow in order_rows:
+                for comp_pid, qty in self._expand_order_item_row(conn, orow):
+                    if comp_pid in pid_set:
+                        reservado_map[comp_pid] += qty
+        else:
+            order_rows = conn.execute(
+                """
+                SELECT ip.*, ped.data_venda
+                FROM itens_pedido ip
+                JOIN pedidos ped ON ped.id = ip.pedido_id
+                WHERE ip.canal = 'CASA'
+                  AND ip.fora_de_escopo = 0
+                  AND ip.historico_pre_corte = 0;
+                """
+            ).fetchall()
+            for orow in order_rows:
+                sale_d = ensure_aware_sao_paulo(orow["data_venda"]).date()
+                if sale_d > target_date:
+                    continue
+                est = orow["estado_estoque"]
+                is_res = False
+                if est == EstadoEstoqueItem.RESERVADO.value:
+                    is_res = True
+                elif est == EstadoEstoqueItem.CANCELADO.value:
+                    ev_raw = orow["data_evento_efetivo"]
+                    if ev_raw is not None and target_date < ensure_aware_sao_paulo(ev_raw).date():
+                        is_res = True
+                else:
+                    disp_raw = orow["despachado_em"] or orow["data_evento_efetivo"]
+                    if disp_raw is not None and target_date < ensure_aware_sao_paulo(disp_raw).date():
+                        is_res = True
+                if is_res:
+                    for comp_pid, qty in self._expand_order_item_row(conn, orow):
+                        if comp_pid in pid_set:
+                            reservado_map[comp_pid] += qty
+
+        return {
+            pid: (
+                fisico_map[pid],
+                indisp_map[pid],
+                reservado_map[pid],
+                compute_available(fisico_map[pid], indisp_map[pid], reservado_map[pid]),
+            )
+            for pid in fisico_map
+        }
+
+    def _record_daily_snapshots_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        snapshot_date: date,
+        produto_ids: Sequence[int] | None,
+        fonte: str,
+    ) -> list[DailyBalanceSnapshot]:
+        if not self._has_table(conn, "historico_saldos_diarios"):
+            return []
+
+        if produto_ids is None:
+            prod_rows = conn.execute(
+                """
+                SELECT id FROM produtos
+                WHERE eh_kit = 0 AND controla_estoque = 1 AND fora_de_escopo = 0 AND ativo = 1
+                ORDER BY id;
+                """
+            ).fetchall()
+            target_pids = [int(r["id"]) for r in prod_rows]
+        else:
+            unique_pids = sorted({int(pid) for pid in produto_ids})
+            if not unique_pids:
+                return []
+            placeholders = ",".join("?" for _ in unique_pids)
+            prod_rows = conn.execute(
+                f"""
+                SELECT id FROM produtos
+                WHERE id IN ({placeholders})
+                  AND eh_kit = 0 AND controla_estoque = 1 AND fora_de_escopo = 0;
+                """,
+                tuple(unique_pids),
+            ).fetchall()
+            target_pids = [int(r["id"]) for r in prod_rows]
+
+        if not target_pids:
+            return []
+
+        cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
+        abertura_date = (
+            ensure_aware_sao_paulo(cfg["abertura_em"]).date()
+            if cfg is not None and cfg["abertura_em"]
+            else None
+        )
+        casa_known = abertura_date is not None and snapshot_date >= abertura_date
+
+        casa_balances = (
+            self._compute_casa_balances_as_of(conn, produto_ids=target_pids, target_date=snapshot_date)
+            if casa_known
+            else {}
+        )
+        full_by_pid = self._compute_full_positions_for_day(conn, snapshot_date) if casa_known else {}
+
+        date_str = snapshot_date.isoformat()
+        placeholders = ",".join("?" for _ in target_pids)
+        existing_rows = conn.execute(
+            f"""
+            SELECT * FROM historico_saldos_diarios
+            WHERE data_referencia = ? AND produto_id IN ({placeholders});
+            """,
+            (date_str, *target_pids),
+        ).fetchall()
+        existing_by_pid = {int(r["produto_id"]): r for r in existing_rows}
+
+        now = _now_iso()
+        clean_fonte = normalize_whitespace(fonte) or "SISTEMA"
+        saved: list[DailyBalanceSnapshot] = []
+
+        for pid in target_pids:
+            existing = existing_by_pid.get(pid)
+            if pid in casa_balances:
+                fisico, _indisp, reservado, disponivel = casa_balances[pid]
+                casa_status = (
+                    StatusDisponibilidade.DISPONIVEL
+                    if disponivel > 0
+                    else StatusDisponibilidade.RUPTURA_CONFIRMADA
+                )
+            else:
+                disponivel = None
+                fisico = None
+                reservado = None
+                casa_status = StatusDisponibilidade.DESCONHECIDO
+
+            if pid in full_by_pid:
+                full_aptas, full_a_caminho, full_status = full_by_pid[pid]
+            elif (
+                casa_known
+                and existing is not None
+                and existing["full_status"] != StatusDisponibilidade.DESCONHECIDO.value
+            ):
+                full_aptas = int(existing["full_aptas"]) if existing["full_aptas"] is not None else None
+                full_a_caminho = (
+                    int(existing["full_a_caminho"]) if existing["full_a_caminho"] is not None else None
+                )
+                full_status = StatusDisponibilidade(existing["full_status"])
+            else:
+                full_aptas = None
+                full_a_caminho = None
+                full_status = StatusDisponibilidade.DESCONHECIDO
+
+            conn.execute(
+                """
+                INSERT INTO historico_saldos_diarios (
+                    data_referencia, produto_id, casa_disponivel, casa_fisico, casa_reservado,
+                    full_aptas, full_a_caminho, casa_status, full_status,
+                    fonte, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(data_referencia, produto_id) DO UPDATE SET
+                    casa_disponivel = excluded.casa_disponivel,
+                    casa_fisico = excluded.casa_fisico,
+                    casa_reservado = excluded.casa_reservado,
+                    full_aptas = excluded.full_aptas,
+                    full_a_caminho = excluded.full_a_caminho,
+                    casa_status = excluded.casa_status,
+                    full_status = excluded.full_status,
+                    fonte = excluded.fonte,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    date_str,
+                    pid,
+                    disponivel,
+                    fisico,
+                    reservado,
+                    full_aptas,
+                    full_a_caminho,
+                    casa_status.value,
+                    full_status.value,
+                    clean_fonte,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM historico_saldos_diarios WHERE data_referencia = ? AND produto_id = ?;",
+                (date_str, pid),
+            ).fetchone()
+            if row is not None:
+                saved.append(self._row_to_daily_snapshot(row))
+
+        return saved

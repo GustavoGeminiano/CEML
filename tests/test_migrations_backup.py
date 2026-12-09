@@ -40,6 +40,9 @@ EXPECTED_TABLES = {
     "pendencias",
     "itens_pedido_componentes",
     "recebimentos_devolucao",
+    "config_reposicao",
+    "compras_fornecedor",
+    "historico_saldos_diarios",
 }
 
 
@@ -73,6 +76,14 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
         }
         assert {"chave_referencia", "origem_relatorio"}.issubset(pend_cols)
 
+        snapshot_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(historico_saldos_diarios);")
+        }
+        assert {
+            "data_referencia", "produto_id", "casa_disponivel", "casa_fisico",
+            "casa_reservado", "full_aptas", "full_a_caminho", "casa_status", "full_status",
+        }.issubset(snapshot_columns)
+
         indexes = {
             row[0]
             for row in conn.execute(
@@ -84,7 +95,19 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
             "idx_lotes_posicoes_full_ref",
             "idx_itens_pedido_comp_prod",
             "idx_rec_dev_item",
+            "idx_compras_fornecedor_status_prod",
+            "idx_hist_saldos_prod_data",
         }.issubset(indexes)
+
+        cfg_rep = conn.execute("SELECT * FROM config_reposicao WHERE id = 1;").fetchone()
+        assert cfg_rep is not None
+        assert cfg_rep["lead_time_full_dias"] == 12
+        assert cfg_rep["ciclo_reposicao_full_dias"] == 7
+        assert cfg_rep["lead_time_fornecedor_dias"] == 5
+        assert cfg_rep["ciclo_compra_dias"] == 7
+        assert cfg_rep["reserva_minima_casa"] == 0
+        assert cfg_rep["horizonte_padrao_semanas"] == 2
+        assert cfg_rep["nivel_seguranca_padrao"] == "NORMAL"
     finally:
         conn.close()
 
@@ -115,13 +138,29 @@ def test_incremental_v1_to_v2_migration_preserves_data_and_creates_backup(tmp_pa
     assert svc.get_stock_balance(prod.id).fisico == 10
     assert svc.get_config()["modo_base"] == "REAL"
 
-    res_v4 = migrate_database(db_path)
+    res_v4 = migrate_database(db_path, target_version=4)
     assert res_v4.previous_version == 3
-    assert res_v4.current_version == LATEST_SCHEMA_VERSION
+    assert res_v4.current_version == 4
     assert res_v4.applied_versions == (4,)
     assert res_v4.backup_path is not None and res_v4.backup_path.exists()
     assert svc.get_stock_balance(prod.id).fisico == 10
     assert svc.get_config()["modo_base"] == "REAL"
+
+    res_v5 = migrate_database(db_path)
+    assert res_v5.previous_version == 4
+    assert res_v5.current_version == LATEST_SCHEMA_VERSION == 5
+    assert res_v5.applied_versions == (5,)
+    assert res_v5.backup_path is not None and res_v5.backup_path.exists()
+    assert svc.get_stock_balance(prod.id).fisico == 10
+    assert svc.get_config()["modo_base"] == "REAL"
+    rep_cfg = svc.get_replenishment_config()
+    assert rep_cfg.lead_time_full_dias == 12
+    assert rep_cfg.ciclo_reposicao_full_dias == 7
+    assert rep_cfg.lead_time_fornecedor_dias == 5
+    assert rep_cfg.ciclo_compra_dias == 7
+    assert rep_cfg.reserva_minima_casa == 0
+    assert rep_cfg.horizonte_padrao_semanas == 2
+    assert rep_cfg.nivel_seguranca_padrao.value == "NORMAL"
 
 
 def test_upgrade_creates_consistent_pre_migration_backup_and_rolls_back_on_error(

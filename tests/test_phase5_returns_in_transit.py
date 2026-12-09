@@ -745,7 +745,7 @@ def test_v3_to_v4_migration_backfills_open_and_closed_returns(tmp_path: Path) ->
         conn.close()
 
     # Migrate v3 -> v4
-    res_v4 = migrate_database(db_path, backup_dir=backup_dir)
+    res_v4 = migrate_database(db_path, backup_dir=backup_dir, target_version=4)
     assert res_v4.previous_version == 3
     assert res_v4.current_version == 4
 

@@ -16,6 +16,7 @@ from ml_inventory.adapters.spreadsheets.ods_estoque import (
     parse_ods_estoque,
 )
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
     StatusImportacao,
     TipoIdentificadorExterno,
@@ -826,6 +827,12 @@ def apply_bootstrap_manifest(
                 ),
             )
 
+            InventoryService(db_path)._record_daily_snapshots_in_conn(
+                conn,
+                snapshot_date=datetime.fromisoformat(now).date(),
+                produto_ids=None,
+                fonte="IMPORTACAO_BOOTSTRAP_ODS",
+            )
             return BootstrapResult(**summary)
     finally:
         conn.close()

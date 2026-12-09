@@ -686,6 +686,12 @@ class MercadoLivreSyncService:
             success = True
 
         summary_text = " | ".join(parts) if parts else (errors[0] if errors else "Sincronização concluída.")
+        if full_synced or abertura_em:
+            self.inventory.record_daily_snapshots(
+                snapshot_date=now_dt.date(),
+                produto_ids=None,
+                fonte="API_ML",
+            )
         self.store.update(
             last_sync_at=now_iso,
             last_sync_status=status,

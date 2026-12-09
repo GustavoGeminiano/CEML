@@ -8,6 +8,9 @@ from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
     CanalLogistico,
     EstadoEstoqueItem,
+    NivelSeguranca,
+    StatusCompraFornecedor,
+    StatusDisponibilidade,
     StatusRemessa,
     TipoIdentificadorExterno,
     TipoImportacao,
@@ -329,3 +332,54 @@ class ReapplyResult:
     ainda_abertas: int
     itens_aplicados: int
     lotes_full_vinculados: int
+
+
+@dataclass(frozen=True)
+class ReplenishmentConfig:
+    """Singleton replenishment parameters (`config_reposicao`)."""
+
+    lead_time_full_dias: int = 12
+    ciclo_reposicao_full_dias: int = 7
+    lead_time_fornecedor_dias: int = 5
+    ciclo_compra_dias: int = 7
+    reserva_minima_casa: int = 0
+    horizonte_padrao_semanas: int = 2
+    nivel_seguranca_padrao: NivelSeguranca = NivelSeguranca.NORMAL
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class SupplierPurchase:
+    """Supplier purchase order in transit or received (`compras_fornecedor`)."""
+
+    id: int
+    produto_id: int
+    codigo_interno: str
+    produto_nome: str
+    quantidade: int
+    status: StatusCompraFornecedor
+    pedido_em: str
+    previsao_chegada_em: str | None = None
+    recebida_em: str | None = None
+    movimentacao_id: int | None = None
+    observacoes: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class DailyBalanceSnapshot:
+    """Daily São Paulo local balance & availability snapshot (`historico_saldos_diarios`)."""
+
+    data_referencia: str
+    produto_id: int
+    casa_disponivel: int | None
+    casa_fisico: int | None
+    casa_reservado: int | None
+    full_aptas: int | None
+    full_a_caminho: int | None
+    casa_status: StatusDisponibilidade
+    full_status: StatusDisponibilidade
+    fonte: str
+    created_at: str = ""
+    updated_at: str = ""

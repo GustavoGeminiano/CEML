@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -17,9 +18,11 @@ from ml_inventory.adapters.sqlite.schema import (
     SCHEMA_V2_STATEMENTS,
     SCHEMA_V3_STATEMENTS,
     SCHEMA_V4_STATEMENTS,
+    SCHEMA_V5_STATEMENTS,
 )
 from ml_inventory.domain.errors import MigrationError
 from ml_inventory.domain.models import KitComponentSpec
+from ml_inventory.domain.normalization import SAO_PAULO_TZ
 from ml_inventory.domain.rules import expand_kit_components
 
 
@@ -144,6 +147,18 @@ def _apply_v4(conn: sqlite3.Connection) -> None:
             )
 
 
+def _apply_v5(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_V5_STATEMENTS:
+        conn.execute(stmt)
+    now = datetime.now(SAO_PAULO_TZ).isoformat()
+    conn.execute(
+        """
+        INSERT INTO config_reposicao (id, created_at, updated_at) VALUES (1, ?, ?);
+        """,
+        (now, now),
+    )
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -164,6 +179,11 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         version=4,
         description="Phase 5 frozen order components and partial/mixed return receipts",
         apply=_apply_v4,
+    ),
+    MigrationStep(
+        version=5,
+        description="Phase 6A replenishment config, supplier purchases, and daily stock snapshots",
+        apply=_apply_v5,
     ),
 )
 

@@ -117,3 +117,26 @@ class ModoBase(StrEnum):
 
     REAL = "REAL"
     PILOTO_TESTE = "PILOTO_TESTE"
+
+
+class StatusCompraFornecedor(StrEnum):
+    """Lifecycle status of a supplier purchase order (`compras_fornecedor.status`)."""
+
+    EM_CAMINHO = "EM_CAMINHO"
+    RECEBIDA = "RECEBIDA"
+    CANCELADA = "CANCELADA"
+
+
+class StatusDisponibilidade(StrEnum):
+    """Daily availability classification for censored demand forecasting."""
+
+    DISPONIVEL = "DISPONIVEL"
+    RUPTURA_CONFIRMADA = "RUPTURA_CONFIRMADA"
+    DESCONHECIDO = "DESCONHECIDO"
+
+
+class NivelSeguranca(StrEnum):
+    """Protection level for discrete replenishment quantiles."""
+
+    NORMAL = "NORMAL"
+    CONSERVADOR = "CONSERVADOR"
