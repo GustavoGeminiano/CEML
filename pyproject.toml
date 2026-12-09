@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mom-ml-inventory"
+version = "0.1.0"
+description = "Local inventory control for Mercado Livre home stock and Fulfillment (Full)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-calamine>=0.3.0",
+    "openpyxl>=3.1.0",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+ml-inventory = "ml_inventory.adapters.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

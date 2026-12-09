@@ -1,0 +1,218 @@
+"""Domain value objects and read models."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from ml_inventory.domain.enums import (
+    AbrangenciaLoteFull,
+    CanalLogistico,
+    EstadoEstoqueItem,
+    StatusRemessa,
+    TipoIdentificadorExterno,
+    TipoMovimentacao,
+    TipoRetorno,
+)
+
+
+@dataclass(frozen=True)
+class Product:
+    """Physical product or kit definition stored in `produtos`."""
+
+    id: int
+    codigo_interno: str
+    nome: str
+    modelo: str | None = None
+    cor: str | None = None
+    tamanho: str | None = None
+    categoria: str = "CALCA"
+    eh_kit: bool = False
+    controla_estoque: bool = True
+    fora_de_escopo: bool = False
+    ativo: bool = True
+    origem_ods_aba: str | None = None
+    origem_ods_bloco: str | None = None
+    origem_ods_rotulo: str | None = None
+
+
+@dataclass(frozen=True)
+class KitComponentSpec:
+    """Component line of a kit (`kits_componentes`)."""
+
+    componente_produto_id: int | None
+    quantidade: int
+    controla_estoque: bool
+    nome_acessorio: str | None = None
+
+
+@dataclass(frozen=True)
+class ExternalLink:
+    """External Mercado Livre identifier mapped to a product or marked out of scope."""
+
+    id: int
+    produto_id: int | None
+    tipo_identificador: TipoIdentificadorExterno
+    valor_identificador: str
+    anuncio_id: str | None = None
+    variacao_normalizada: str | None = None
+    variacao_original: str | None = None
+    fator_quantidade: int = 1
+    fora_de_escopo: bool = False
+    confirmado: bool = True
+
+
+@dataclass(frozen=True)
+class StockBalance:
+    """Derived home-stock balance for a physical product."""
+
+    produto_id: int
+    codigo_interno: str
+    nome: str
+    fisico: int
+    reservado: int
+    indisponivel: int
+    disponivel: int
+    em_transito_full: int
+    alerta_estoque_negativo: bool
+
+
+@dataclass(frozen=True)
+class MovementRecord:
+    """Physical home-stock movement (`movimentacoes`)."""
+
+    id: int
+    produto_id: int
+    tipo: TipoMovimentacao
+    delta_fisico: int
+    delta_indisponivel: int
+    quantidade_contada: int | None
+    motivo: str | None
+    referencia_tipo: str | None
+    referencia_id: int | None
+    estorna_movimentacao_id: int | None
+    alerta_estoque_negativo: bool
+    ocorrido_em: str
+
+
+@dataclass(frozen=True)
+class OrderItemRecord:
+    """Persisted order line (`itens_pedido`)."""
+
+    id: int
+    pedido_id: int
+    numero_venda: str
+    chave_item_externa: str
+    produto_id: int | None
+    vinculo_id: int | None
+    canal: CanalLogistico
+    quantidade_pedida: int
+    fator_quantidade: int
+    estado_estoque: EstadoEstoqueItem
+    fora_de_escopo: bool
+    historico_pre_corte: bool
+    baixa_despacho_aplicada: bool
+    confirmacao_manual_despacho: bool
+    despachado_em: str | None = None
+    retorno_confirmado_em: str | None = None
+    tipo_retorno: TipoRetorno | None = None
+
+
+@dataclass(frozen=True)
+class OrderItemInput:
+    """Input payload for registering or syncing an order item."""
+
+    numero_venda: str
+    chave_item_externa: str
+    data_venda: str
+    canal: CanalLogistico
+    quantidade_pedida: int
+    estado_alvo: EstadoEstoqueItem
+    produto_id: int | None = None
+    vinculo_id: int | None = None
+    fator_quantidade: int = 1
+    fora_de_escopo: bool = False
+    pacote_id: str | None = None
+    eh_pacote: bool = False
+    pertence_a_kit: bool = False
+    anuncio_id_bruto: str | None = None
+    titulo_anuncio_bruto: str | None = None
+    variacao_bruta: str | None = None
+    sku_bruto: str | None = None
+    codigo_ml_bruto: str | None = None
+    variation_id_bruto: str | None = None
+    status_ml_bruto: str | None = None
+    descricao_status_bruto: str | None = None
+    data_evento_efetivo: str | None = None
+    confirmacao_manual: bool = False
+
+
+@dataclass(frozen=True)
+class StockExplanation:
+    """Breakdown explaining balance changes between opening/last count and now."""
+
+    produto_id: int
+    codigo_interno: str
+    desde_em: str | None
+    saldo_inicial: int
+    deltas_por_tipo: dict[str, int] = field(default_factory=dict)
+    saldo_atual: int = 0
+    reservado_atual: int = 0
+    indisponivel_atual: int = 0
+    disponivel_atual: int = 0
+    em_transito_full: int = 0
+
+
+@dataclass(frozen=True)
+class ShipmentItemInput:
+    """Input line when creating a shipment to Full."""
+
+    produto_id: int
+    quantidade_enviada: int
+    codigo_ml: str | None = None
+
+
+@dataclass(frozen=True)
+class ShipmentSummary:
+    """Read summary for a Full shipment."""
+
+    id: int
+    codigo: str
+    status: StatusRemessa
+    enviada_em: str
+    total_enviada: int
+    total_recebida: int
+    total_retornada: int
+    total_perdida: int
+    total_pendente: int
+
+
+@dataclass(frozen=True)
+class FullPositionEntry:
+    """Single unique `codigo_ml` balance within an official Full lot."""
+
+    codigo_ml: str
+    aptas_venda: int = 0
+    nao_aptas_venda: int = 0
+    temporariamente_nao_aptas: int = 0
+    entrada_pendente: int = 0
+    em_transferencia: int = 0
+    devolvidas_comprador: int = 0
+    produto_id: int | None = None
+    sku_bruto: str | None = None
+
+
+@dataclass(frozen=True)
+class FullPositionSnapshot:
+    """Latest official Full stock snapshot for a `codigo_ml`."""
+
+    codigo_ml: str
+    lote_id: int
+    referencia_em: str
+    abrangencia: AbrangenciaLoteFull
+    aptas_venda: int
+    nao_aptas_venda: int
+    temporariamente_nao_aptas: int
+    entrada_pendente: int
+    em_transferencia: int
+    devolvidas_comprador: int
+    produto_id: int | None

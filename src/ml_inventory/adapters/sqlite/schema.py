@@ -1,0 +1,320 @@
+"""SQLite v1 schema definitions using required Portuguese table and enum names."""
+
+from __future__ import annotations
+
+SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE configuracoes (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        abertura_em TEXT,
+        pasta_backup TEXT,
+        timezone TEXT NOT NULL DEFAULT 'America/Sao_Paulo',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE produtos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        codigo_interno TEXT NOT NULL UNIQUE,
+        nome TEXT NOT NULL,
+        modelo TEXT,
+        cor TEXT,
+        tamanho TEXT,
+        categoria TEXT NOT NULL DEFAULT 'CALCA',
+        eh_kit INTEGER NOT NULL DEFAULT 0 CHECK (eh_kit IN (0, 1)),
+        controla_estoque INTEGER NOT NULL DEFAULT 1 CHECK (controla_estoque IN (0, 1)),
+        fora_de_escopo INTEGER NOT NULL DEFAULT 0 CHECK (fora_de_escopo IN (0, 1)),
+        ativo INTEGER NOT NULL DEFAULT 1 CHECK (ativo IN (0, 1)),
+        origem_ods_aba TEXT,
+        origem_ods_bloco TEXT,
+        origem_ods_rotulo TEXT,
+        observacoes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE kits_componentes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kit_produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE CASCADE,
+        componente_produto_id INTEGER REFERENCES produtos(id) ON DELETE RESTRICT,
+        nome_acessorio TEXT,
+        quantidade INTEGER NOT NULL CHECK (quantidade > 0),
+        controla_estoque INTEGER NOT NULL DEFAULT 1 CHECK (controla_estoque IN (0, 1)),
+        created_at TEXT NOT NULL,
+        CHECK (
+            (controla_estoque = 1 AND componente_produto_id IS NOT NULL)
+            OR (
+                controla_estoque = 0
+                AND nome_acessorio IS NOT NULL
+                AND length(trim(nome_acessorio)) > 0
+            )
+        )
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX idx_kits_comp_produto_unique
+        ON kits_componentes(kit_produto_id, componente_produto_id)
+        WHERE componente_produto_id IS NOT NULL
+    """,
+    """
+    CREATE UNIQUE INDEX idx_kits_comp_acessorio_unique
+        ON kits_componentes(kit_produto_id, nome_acessorio)
+        WHERE componente_produto_id IS NULL AND nome_acessorio IS NOT NULL
+    """,
+    """
+    CREATE TABLE vinculos_externos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        produto_id INTEGER REFERENCES produtos(id) ON DELETE CASCADE,
+        tipo_identificador TEXT NOT NULL CHECK (
+            tipo_identificador IN ('anuncio_variacao', 'sku_loja', 'codigo_ml', 'variation_id')
+        ),
+        valor_identificador TEXT NOT NULL,
+        anuncio_id TEXT,
+        variacao_normalizada TEXT,
+        variacao_original TEXT,
+        fator_quantidade INTEGER NOT NULL DEFAULT 1 CHECK (fator_quantidade > 0),
+        fora_de_escopo INTEGER NOT NULL DEFAULT 0 CHECK (fora_de_escopo IN (0, 1)),
+        confirmado INTEGER NOT NULL DEFAULT 1 CHECK (confirmado IN (0, 1)),
+        observacoes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (tipo_identificador, valor_identificador),
+        CHECK (fora_de_escopo = 1 OR produto_id IS NOT NULL)
+    )
+    """,
+    """
+    CREATE INDEX idx_vinculos_produto
+        ON vinculos_externos(produto_id)
+    """,
+    """
+    CREATE INDEX idx_vinculos_anuncio
+        ON vinculos_externos(anuncio_id, variacao_normalizada)
+    """,
+    """
+    CREATE TABLE importacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tipo TEXT NOT NULL CHECK (tipo IN ('BOOTSTRAP_ODS', 'VENDAS_BR', 'ESTOQUE_FULL')),
+        nome_arquivo TEXT NOT NULL,
+        arquivo_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('PREVISUALIZADA', 'CONFIRMADA', 'REVERTIDA', 'ERRO')),
+        abrangencia TEXT CHECK (abrangencia IN ('completo', 'parcial')),
+        data_referencia TEXT,
+        periodo_inicio TEXT,
+        periodo_fim TEXT,
+        resumo_json TEXT,
+        created_at TEXT NOT NULL,
+        confirmed_at TEXT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX idx_importacoes_hash_confirmada
+        ON importacoes(tipo, arquivo_hash)
+        WHERE status = 'CONFIRMADA'
+    """,
+    """
+    CREATE TABLE pedidos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        numero_venda TEXT NOT NULL UNIQUE,
+        data_venda TEXT NOT NULL,
+        canal TEXT NOT NULL CHECK (canal IN ('CASA', 'FULL')),
+        pacote_id TEXT,
+        eh_pacote INTEGER NOT NULL DEFAULT 0 CHECK (eh_pacote IN (0, 1)),
+        status_ml_bruto TEXT,
+        importacao_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE itens_pedido (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pedido_id INTEGER NOT NULL REFERENCES pedidos(id) ON DELETE CASCADE,
+        chave_item_externa TEXT NOT NULL UNIQUE,
+        produto_id INTEGER REFERENCES produtos(id) ON DELETE RESTRICT,
+        vinculo_id INTEGER REFERENCES vinculos_externos(id) ON DELETE SET NULL,
+        canal TEXT NOT NULL CHECK (canal IN ('CASA', 'FULL')),
+        quantidade_pedida INTEGER NOT NULL CHECK (quantidade_pedida > 0),
+        fator_quantidade INTEGER NOT NULL DEFAULT 1 CHECK (fator_quantidade > 0),
+        estado_estoque TEXT NOT NULL CHECK (
+            estado_estoque IN (
+                'RESERVADO',
+                'DESPACHADO',
+                'ENTREGUE',
+                'DEVOLUCAO_ABERTA',
+                'DEVOLVIDO_FINAL',
+                'CANCELADO'
+            )
+        ),
+        fora_de_escopo INTEGER NOT NULL DEFAULT 0 CHECK (fora_de_escopo IN (0, 1)),
+        historico_pre_corte INTEGER NOT NULL DEFAULT 0 CHECK (historico_pre_corte IN (0, 1)),
+        baixa_despacho_aplicada INTEGER NOT NULL DEFAULT 0 CHECK (baixa_despacho_aplicada IN (0, 1)),
+        confirmacao_manual_despacho INTEGER NOT NULL DEFAULT 0 CHECK (confirmacao_manual_despacho IN (0, 1)),
+        despachado_em TEXT,
+        retorno_confirmado_em TEXT,
+        tipo_retorno TEXT CHECK (tipo_retorno IN ('VENDA_OK', 'AVARIADA')),
+        pertence_a_kit INTEGER NOT NULL DEFAULT 0 CHECK (pertence_a_kit IN (0, 1)),
+        anuncio_id_bruto TEXT,
+        titulo_anuncio_bruto TEXT,
+        variacao_bruta TEXT,
+        sku_bruto TEXT,
+        codigo_ml_bruto TEXT,
+        variation_id_bruto TEXT,
+        status_ml_bruto TEXT,
+        descricao_status_bruto TEXT,
+        data_evento_efetivo TEXT,
+        importacao_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_itens_pedido_reserva
+        ON itens_pedido(canal, estado_estoque, fora_de_escopo, produto_id)
+    """,
+    """
+    CREATE INDEX idx_itens_pedido_pedido
+        ON itens_pedido(pedido_id)
+    """,
+    """
+    CREATE TABLE remessas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        codigo TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK (status IN ('ABERTA', 'PARCIAL', 'RECEBIDA', 'ENCERRADA', 'CANCELADA')),
+        enviada_em TEXT NOT NULL,
+        observacoes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE itens_remessa (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        remessa_id INTEGER NOT NULL REFERENCES remessas(id) ON DELETE CASCADE,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        codigo_ml TEXT,
+        quantidade_enviada INTEGER NOT NULL CHECK (quantidade_enviada > 0),
+        quantidade_recebida INTEGER NOT NULL DEFAULT 0 CHECK (quantidade_recebida >= 0),
+        quantidade_retornada INTEGER NOT NULL DEFAULT 0 CHECK (quantidade_retornada >= 0),
+        quantidade_perdida INTEGER NOT NULL DEFAULT 0 CHECK (quantidade_perdida >= 0),
+        CHECK (quantidade_recebida + quantidade_retornada + quantidade_perdida <= quantidade_enviada),
+        UNIQUE (remessa_id, produto_id)
+    )
+    """,
+    """
+    CREATE TABLE recebimentos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        remessa_id INTEGER NOT NULL REFERENCES remessas(id) ON DELETE CASCADE,
+        item_remessa_id INTEGER NOT NULL REFERENCES itens_remessa(id) ON DELETE CASCADE,
+        tipo TEXT NOT NULL CHECK (tipo IN ('RECEBIMENTO_FULL', 'RETORNO_LOJA', 'PERDA')),
+        quantidade INTEGER NOT NULL CHECK (quantidade > 0),
+        recebido_em TEXT NOT NULL,
+        motivo TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE movimentacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        tipo TEXT NOT NULL CHECK (
+            tipo IN (
+                'ABERTURA',
+                'ENTRADA_COMPRA',
+                'VENDA_LOJA_DESPACHO',
+                'REMESSA_FULL_SAIDA',
+                'REMESSA_FULL_RETORNO',
+                'DEVOLUCAO_CASA_OK',
+                'DEVOLUCAO_AVARIADA',
+                'RETIRADA_FULL_CASA',
+                'AJUSTE_CONTAGEM',
+                'ESTORNO'
+            )
+        ),
+        delta_fisico INTEGER NOT NULL,
+        delta_indisponivel INTEGER NOT NULL DEFAULT 0,
+        quantidade_contada INTEGER,
+        motivo TEXT,
+        referencia_tipo TEXT,
+        referencia_id INTEGER,
+        estorna_movimentacao_id INTEGER UNIQUE REFERENCES movimentacoes(id),
+        alerta_estoque_negativo INTEGER NOT NULL DEFAULT 0 CHECK (alerta_estoque_negativo IN (0, 1)),
+        ocorrido_em TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_movimentacoes_produto_data
+        ON movimentacoes(produto_id, ocorrido_em, id)
+    """,
+    """
+    CREATE INDEX idx_movimentacoes_ref
+        ON movimentacoes(referencia_tipo, referencia_id)
+    """,
+    """
+    CREATE TABLE lotes_posicoes_full (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        importacao_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL,
+        referencia_em TEXT NOT NULL,
+        abrangencia TEXT NOT NULL CHECK (abrangencia IN ('completo', 'parcial')),
+        observacoes TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE posicoes_full (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lote_id INTEGER NOT NULL REFERENCES lotes_posicoes_full(id) ON DELETE CASCADE,
+        codigo_ml TEXT NOT NULL,
+        produto_id INTEGER REFERENCES produtos(id) ON DELETE SET NULL,
+        sku_bruto TEXT,
+        aptas_venda INTEGER NOT NULL DEFAULT 0 CHECK (aptas_venda >= 0),
+        nao_aptas_venda INTEGER NOT NULL DEFAULT 0 CHECK (nao_aptas_venda >= 0),
+        temporariamente_nao_aptas INTEGER NOT NULL DEFAULT 0 CHECK (temporariamente_nao_aptas >= 0),
+        entrada_pendente INTEGER NOT NULL DEFAULT 0 CHECK (entrada_pendente >= 0),
+        em_transferencia INTEGER NOT NULL DEFAULT 0 CHECK (em_transferencia >= 0),
+        devolvidas_comprador INTEGER NOT NULL DEFAULT 0 CHECK (devolvidas_comprador >= 0),
+        created_at TEXT NOT NULL,
+        UNIQUE (lote_id, codigo_ml)
+    )
+    """,
+    """
+    CREATE INDEX idx_posicoes_full_codigo
+        ON posicoes_full(codigo_ml, lote_id)
+    """,
+    """
+    CREATE TABLE pendencias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tipo TEXT NOT NULL CHECK (
+            tipo IN (
+                'VINCULO_PRODUTO',
+                'CONFIRMACAO_DESPACHO',
+                'DEVOLUCAO_AMBIGUA',
+                'ESTOQUE_NEGATIVO',
+                'OUTRO'
+            )
+        ),
+        status TEXT NOT NULL DEFAULT 'ABERTA' CHECK (status IN ('ABERTA', 'RESOLVIDA', 'IGNORADA')),
+        importacao_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL,
+        item_pedido_id INTEGER REFERENCES itens_pedido(id) ON DELETE CASCADE,
+        produto_id INTEGER REFERENCES produtos(id) ON DELETE SET NULL,
+        anuncio_id TEXT,
+        variacao_normalizada TEXT,
+        variacao_bruta TEXT,
+        sku_bruto TEXT,
+        codigo_ml_bruto TEXT,
+        variation_id_bruto TEXT,
+        titulo_anuncio_bruto TEXT,
+        descricao TEXT NOT NULL,
+        payload_json TEXT,
+        resolvida_em TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_pendencias_status
+        ON pendencias(status, tipo)
+    """,
+)

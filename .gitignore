@@ -2,6 +2,8 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.pytest_cache/
 .venv/
 venv/
 env/
@@ -11,11 +13,14 @@ build/
 dist/
 *.spec
 
-# Local database & backups
+# Local database, runtime data, manifests & backups
 *.db
 *.db-wal
 *.db-shm
+/data/
 backups/
+manifest.json
+*.manifest.json
 
 # Spreadsheets (keep personal/sales data out of git)
 *.xlsx

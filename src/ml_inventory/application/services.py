@@ -1,0 +1,1940 @@
+"""Transactional application services connecting domain rules to SQLite."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Sequence
+
+from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+from ml_inventory.domain.enums import (
+    AbrangenciaLoteFull,
+    CanalLogistico,
+    EstadoEstoqueItem,
+    StatusPendencia,
+    StatusRemessa,
+    TipoIdentificadorExterno,
+    TipoMovimentacao,
+    TipoPendencia,
+    TipoRecebimento,
+    TipoRetorno,
+)
+from ml_inventory.domain.errors import (
+    DuplicateError,
+    NotFoundError,
+    ReversalError,
+    StateTransitionError,
+    ValidationError,
+)
+from ml_inventory.domain.models import (
+    ExternalLink,
+    FullPositionEntry,
+    FullPositionSnapshot,
+    KitComponentSpec,
+    MovementRecord,
+    OrderItemInput,
+    OrderItemRecord,
+    Product,
+    ShipmentItemInput,
+    ShipmentSummary,
+    StockBalance,
+    StockExplanation,
+)
+from ml_inventory.domain.normalization import (
+    SAO_PAULO_TZ,
+    build_external_identifier_value,
+    ensure_aware_sao_paulo,
+    format_iso_sao_paulo,
+    normalize_code,
+    normalize_whitespace,
+)
+from ml_inventory.domain.rules import (
+    classify_initial_order_item,
+    compute_available,
+    compute_count_delta,
+    compute_reversal_deltas,
+    evaluate_state_transition,
+    expand_kit_components,
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(SAO_PAULO_TZ).isoformat()
+
+
+class InventoryService:
+    """Facade for all Phase 1 inventory operations over SQLite."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+
+    def _connect(self) -> sqlite3.Connection:
+        return connect_sqlite(self.db_path)
+
+    # ------------------------------------------------------------------
+    # Configuration & Opening
+    # ------------------------------------------------------------------
+
+    def get_config(self) -> dict[str, str | None]:
+        """Return the singleton `configuracoes` row if present."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT abertura_em, pasta_backup, timezone FROM configuracoes WHERE id = 1;"
+            ).fetchone()
+            if row is None:
+                return {"abertura_em": None, "pasta_backup": None, "timezone": "America/Sao_Paulo"}
+            return {
+                "abertura_em": row["abertura_em"],
+                "pasta_backup": row["pasta_backup"],
+                "timezone": row["timezone"],
+            }
+        finally:
+            conn.close()
+
+    def configure_backup_folder(self, pasta_backup: str) -> dict[str, str | None]:
+        """Set `configuracoes.pasta_backup`."""
+        cleaned = str(pasta_backup).strip()
+        if not cleaned:
+            raise ValidationError("pasta_backup must not be empty.")
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                conn.execute(
+                    """
+                    INSERT INTO configuracoes (id, pasta_backup, created_at, updated_at)
+                    VALUES (1, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        pasta_backup = excluded.pasta_backup,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (cleaned, now, now),
+                )
+            return self.get_config()
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Catalog & Mappings
+    # ------------------------------------------------------------------
+
+    def register_product(
+        self,
+        *,
+        codigo_interno: str,
+        nome: str,
+        modelo: str | None = None,
+        cor: str | None = None,
+        tamanho: str | None = None,
+        categoria: str = "CALCA",
+        eh_kit: bool = False,
+        controla_estoque: bool = True,
+        fora_de_escopo: bool = False,
+        ativo: bool = True,
+        origem_ods_aba: str | None = None,
+        origem_ods_bloco: str | None = None,
+        origem_ods_rotulo: str | None = None,
+        observacoes: str | None = None,
+    ) -> Product:
+        """Create a physical product, kit definition, or out-of-scope catalog entry."""
+        code = normalize_code(codigo_interno)
+        clean_name = normalize_whitespace(nome)
+        if not code or not clean_name:
+            raise ValidationError("codigo_interno and nome are required.")
+        if fora_de_escopo:
+            controla_estoque = False
+
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO produtos (
+                            codigo_interno, nome, modelo, cor, tamanho, categoria,
+                            eh_kit, controla_estoque, fora_de_escopo, ativo,
+                            origem_ods_aba, origem_ods_bloco, origem_ods_rotulo,
+                            observacoes, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            code,
+                            clean_name,
+                            normalize_whitespace(modelo) or None,
+                            normalize_code(cor) or None,
+                            normalize_code(tamanho) or None,
+                            normalize_code(categoria) or "CALCA",
+                            int(eh_kit),
+                            int(controla_estoque),
+                            int(fora_de_escopo),
+                            int(ativo),
+                            normalize_whitespace(origem_ods_aba) or None,
+                            normalize_whitespace(origem_ods_bloco) or None,
+                            normalize_whitespace(origem_ods_rotulo) or None,
+                            normalize_whitespace(observacoes) or None,
+                            now,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise DuplicateError(f"Product with codigo_interno={code!r} already exists.") from exc
+                return self._fetch_product(conn, int(cur.lastrowid))
+        finally:
+            conn.close()
+
+    def register_kit(
+        self,
+        *,
+        codigo_interno: str,
+        nome: str,
+        components: Sequence[KitComponentSpec],
+        modelo: str | None = None,
+        cor: str | None = None,
+        tamanho: str | None = None,
+        observacoes: str | None = None,
+    ) -> Product:
+        """Create a kit product and its `kits_componentes` composition atomically."""
+        if not components:
+            raise ValidationError("A kit must have at least one component.")
+
+        code = normalize_code(codigo_interno)
+        clean_name = normalize_whitespace(nome)
+        if not code or not clean_name:
+            raise ValidationError("codigo_interno and nome are required for kit registration.")
+
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO produtos (
+                            codigo_interno, nome, modelo, cor, tamanho, categoria,
+                            eh_kit, controla_estoque, fora_de_escopo, ativo,
+                            observacoes, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'KIT', 1, 1, 0, 1, ?, ?, ?);
+                        """,
+                        (
+                            code,
+                            clean_name,
+                            normalize_whitespace(modelo) or None,
+                            normalize_code(cor) or None,
+                            normalize_code(tamanho) or None,
+                            normalize_whitespace(observacoes) or None,
+                            now,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise DuplicateError(f"Kit with codigo_interno={code!r} already exists.") from exc
+
+                kit_id = int(cur.lastrowid)
+                for comp in components:
+                    if comp.quantidade <= 0:
+                        raise ValidationError("Kit component quantity must be positive.")
+                    if comp.controla_estoque:
+                        if comp.componente_produto_id is None:
+                            raise ValidationError("Tracked kit component requires componente_produto_id.")
+                        target = self._fetch_product(conn, comp.componente_produto_id)
+                        if (
+                            target.eh_kit
+                            or target.fora_de_escopo
+                            or not target.controla_estoque
+                            or not target.ativo
+                        ):
+                            raise ValidationError(
+                                f"Kit component {target.codigo_interno} must be an active tracked physical product."
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO kits_componentes (
+                                kit_produto_id, componente_produto_id, nome_acessorio,
+                                quantidade, controla_estoque, created_at
+                            ) VALUES (?, ?, NULL, ?, 1, ?);
+                            """,
+                            (kit_id, target.id, comp.quantidade, now),
+                        )
+                    else:
+                        acc_name = normalize_whitespace(comp.nome_acessorio)
+                        if not acc_name:
+                            raise ValidationError("Untracked accessory requires nome_acessorio.")
+                        conn.execute(
+                            """
+                            INSERT INTO kits_componentes (
+                                kit_produto_id, componente_produto_id, nome_acessorio,
+                                quantidade, controla_estoque, created_at
+                            ) VALUES (?, NULL, ?, ?, 0, ?);
+                            """,
+                            (kit_id, acc_name, comp.quantidade, now),
+                        )
+
+                return self._fetch_product(conn, kit_id)
+        finally:
+            conn.close()
+
+    def get_kit_components(self, kit_produto_id: int) -> list[KitComponentSpec]:
+        """Fetch components configured for a kit."""
+        conn = self._connect()
+        try:
+            return self._fetch_kit_components(conn, kit_produto_id)
+        finally:
+            conn.close()
+
+    def add_external_link(
+        self,
+        *,
+        tipo_identificador: TipoIdentificadorExterno,
+        produto_id: int | None = None,
+        anuncio_id: str | None = None,
+        variacao: str | None = None,
+        valor: str | None = None,
+        fator_quantidade: int = 1,
+        fora_de_escopo: bool = False,
+        confirmado: bool = True,
+        observacoes: str | None = None,
+    ) -> ExternalLink:
+        """Create a confirmed/configurable external identifier mapping in `vinculos_externos`."""
+        if fator_quantidade <= 0:
+            raise ValidationError("fator_quantidade must be strictly positive.")
+        if not fora_de_escopo and produto_id is None:
+            raise ValidationError("produto_id is required when fora_de_escopo is False.")
+
+        valor_identificador, anuncio_norm, var_norm = build_external_identifier_value(
+            tipo_identificador,
+            anuncio_id=anuncio_id,
+            variacao=variacao,
+            valor=valor,
+        )
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                if produto_id is not None:
+                    self._fetch_product(conn, produto_id)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO vinculos_externos (
+                            produto_id, tipo_identificador, valor_identificador,
+                            anuncio_id, variacao_normalizada, variacao_original,
+                            fator_quantidade, fora_de_escopo, confirmado,
+                            observacoes, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            produto_id,
+                            tipo_identificador.value,
+                            valor_identificador,
+                            anuncio_norm,
+                            var_norm,
+                            normalize_whitespace(variacao) or None,
+                            fator_quantidade,
+                            int(fora_de_escopo),
+                            int(confirmado),
+                            normalize_whitespace(observacoes) or None,
+                            now,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise DuplicateError(
+                        f"External mapping ({tipo_identificador.value}, {valor_identificador!r}) already exists."
+                    ) from exc
+
+                return self._fetch_external_link(conn, int(cur.lastrowid))
+        finally:
+            conn.close()
+
+    def resolve_external_link(
+        self,
+        *,
+        tipo_identificador: TipoIdentificadorExterno,
+        anuncio_id: str | None = None,
+        variacao: str | None = None,
+        valor: str | None = None,
+    ) -> ExternalLink | None:
+        """Look up an external identifier mapping."""
+        valor_identificador, _, _ = build_external_identifier_value(
+            tipo_identificador,
+            anuncio_id=anuncio_id,
+            variacao=variacao,
+            valor=valor,
+        )
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM vinculos_externos
+                WHERE tipo_identificador = ? AND valor_identificador = ?;
+                """,
+                (tipo_identificador.value, valor_identificador),
+            ).fetchone()
+            return self._row_to_external_link(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_external_links_for_product(self, produto_id: int) -> list[ExternalLink]:
+        """List all external links mapped to a given product."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM vinculos_externos WHERE produto_id = ? ORDER BY id;",
+                (produto_id,),
+            ).fetchall()
+            return [self._row_to_external_link(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Opening & Physical Movements
+    # ------------------------------------------------------------------
+
+    def record_opening(
+        self,
+        *,
+        abertura_em: datetime | str,
+        physical_counts: Sequence[tuple[int, int] | tuple[int, int, int]],
+        pasta_backup: str | None = None,
+        motivo: str = "Contagem física inicial de abertura",
+    ) -> list[MovementRecord]:
+        """Initialize `abertura_em` and record opening physical counts (never ODS balances).
+
+        Each item in `physical_counts` is `(produto_id, fisico)` or
+        `(produto_id, fisico, indisponivel)`.
+        """
+        cutoff_iso = format_iso_sao_paulo(abertura_em, field_name="abertura_em")
+        now = _now_iso()
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                existing_cfg = conn.execute(
+                    "SELECT abertura_em, pasta_backup FROM configuracoes WHERE id = 1;"
+                ).fetchone()
+                if existing_cfg is not None and existing_cfg["abertura_em"]:
+                    raise DuplicateError(
+                        f"Opening cutoff already initialized at {existing_cfg['abertura_em']}."
+                    )
+
+                backup_val = (
+                    str(pasta_backup).strip()
+                    if pasta_backup is not None and str(pasta_backup).strip()
+                    else (existing_cfg["pasta_backup"] if existing_cfg else None)
+                )
+                conn.execute(
+                    """
+                    INSERT INTO configuracoes (id, abertura_em, pasta_backup, created_at, updated_at)
+                    VALUES (1, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        abertura_em = excluded.abertura_em,
+                        pasta_backup = COALESCE(excluded.pasta_backup, configuracoes.pasta_backup),
+                        updated_at = excluded.updated_at;
+                    """,
+                    (cutoff_iso, backup_val, now, now),
+                )
+
+                created: list[MovementRecord] = []
+                seen_products: set[int] = set()
+                for entry in physical_counts:
+                    if len(entry) == 2:
+                        produto_id, fisico = entry
+                        indisponivel = 0
+                    else:
+                        produto_id, fisico, indisponivel = entry
+
+                    if produto_id in seen_products:
+                        raise ValidationError(f"Duplicate product {produto_id} in opening counts.")
+                    seen_products.add(produto_id)
+
+                    if fisico < 0 or indisponivel < 0:
+                        raise ValidationError("Opening physical and damaged counts must be >= 0.")
+                    if indisponivel > fisico:
+                        raise ValidationError("Opening damaged count cannot exceed physical count.")
+
+                    product = self._fetch_product(conn, produto_id)
+                    if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                        raise ValidationError(
+                            f"Opening physical count applies only to tracked physical products ({product.codigo_interno})."
+                        )
+
+                    mov = self._insert_movement(
+                        conn,
+                        produto_id=produto_id,
+                        tipo=TipoMovimentacao.ABERTURA,
+                        delta_fisico=fisico,
+                        delta_indisponivel=indisponivel,
+                        quantidade_contada=fisico,
+                        motivo=motivo,
+                        referencia_tipo="abertura",
+                        referencia_id=None,
+                        ocorrido_em=cutoff_iso,
+                    )
+                    created.append(mov)
+                return created
+        finally:
+            conn.close()
+
+    def record_purchase(
+        self,
+        *,
+        produto_id: int,
+        quantidade: int,
+        ocorrido_em: datetime | str,
+        motivo: str | None = None,
+    ) -> MovementRecord:
+        """Record a supplier stock purchase (`ENTRADA_COMPRA`)."""
+        if quantidade <= 0:
+            raise ValidationError("Purchase quantity must be strictly positive.")
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                    raise ValidationError(
+                        f"Purchase can only be recorded for tracked physical products ({product.codigo_interno})."
+                    )
+                return self._insert_movement(
+                    conn,
+                    produto_id=produto_id,
+                    tipo=TipoMovimentacao.ENTRADA_COMPRA,
+                    delta_fisico=quantidade,
+                    delta_indisponivel=0,
+                    quantidade_contada=None,
+                    motivo=normalize_whitespace(motivo) or "Compra de fornecedor",
+                    referencia_tipo="compra",
+                    referencia_id=None,
+                    ocorrido_em=occurred_iso,
+                )
+        finally:
+            conn.close()
+
+    def record_physical_count(
+        self,
+        *,
+        produto_id: int,
+        quantidade_contada: int,
+        motivo: str,
+        ocorrido_em: datetime | str,
+    ) -> MovementRecord:
+        """Record a physical shelf count (`AJUSTE_CONTAGEM`) using counted total + required reason."""
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                    raise ValidationError(
+                        f"Physical count applies only to tracked physical products ({product.codigo_interno})."
+                    )
+                current_fisico, _ = self._get_physical_totals(conn, produto_id)
+                delta = compute_count_delta(quantidade_contada, current_fisico, motivo)
+                return self._insert_movement(
+                    conn,
+                    produto_id=produto_id,
+                    tipo=TipoMovimentacao.AJUSTE_CONTAGEM,
+                    delta_fisico=delta,
+                    delta_indisponivel=0,
+                    quantidade_contada=quantidade_contada,
+                    motivo=normalize_whitespace(motivo),
+                    referencia_tipo="contagem",
+                    referencia_id=None,
+                    ocorrido_em=occurred_iso,
+                )
+        finally:
+            conn.close()
+
+    def reverse_movement(
+        self,
+        *,
+        movimentacao_id: int,
+        motivo: str,
+        ocorrido_em: datetime | str,
+    ) -> MovementRecord:
+        """Create a compensating once-only `ESTORNO` while keeping linked entity states coherent."""
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                orig_row = conn.execute(
+                    "SELECT * FROM movimentacoes WHERE id = ?;",
+                    (movimentacao_id,),
+                ).fetchone()
+                if orig_row is None:
+                    raise NotFoundError(f"Movement {movimentacao_id} not found.")
+                original = self._row_to_movement(orig_row)
+
+                rev_row = conn.execute(
+                    "SELECT id FROM movimentacoes WHERE estorna_movimentacao_id = ?;",
+                    (movimentacao_id,),
+                ).fetchone()
+                delta_fisico, delta_indisponivel = compute_reversal_deltas(
+                    original,
+                    already_reversed=rev_row is not None,
+                    reason=motivo,
+                )
+
+                self._reconcile_state_before_reversal(conn, original, occurred_iso)
+
+                return self._insert_movement(
+                    conn,
+                    produto_id=original.produto_id,
+                    tipo=TipoMovimentacao.ESTORNO,
+                    delta_fisico=delta_fisico,
+                    delta_indisponivel=delta_indisponivel,
+                    quantidade_contada=None,
+                    motivo=normalize_whitespace(motivo),
+                    referencia_tipo="estorno",
+                    referencia_id=original.id,
+                    estorna_movimentacao_id=original.id,
+                    ocorrido_em=occurred_iso,
+                )
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Orders, Reservations, Dispatch, Cancellation & Returns
+    # ------------------------------------------------------------------
+
+    def sync_order_item(self, item_input: OrderItemInput) -> OrderItemRecord:
+        """Create or monotonically update an order item with cutoff & idempotent dispatch rules."""
+        sale_iso = format_iso_sao_paulo(item_input.data_venda, field_name="data_venda")
+        known_event_iso = (
+            format_iso_sao_paulo(item_input.data_evento_efetivo, field_name="data_evento_efetivo")
+            if item_input.data_evento_efetivo
+            else None
+        )
+        dispatch_occurred_iso = known_event_iso or sale_iso
+        if item_input.quantidade_pedida <= 0 or item_input.fator_quantidade <= 0:
+            raise ValidationError("Order quantities and factors must be strictly positive.")
+
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
+                abertura_em = cfg["abertura_em"] if cfg is not None else None
+
+                pedido_id = self._upsert_order(
+                    conn,
+                    numero_venda=item_input.numero_venda,
+                    data_venda=sale_iso,
+                    canal=item_input.canal,
+                    pacote_id=item_input.pacote_id,
+                    eh_pacote=item_input.eh_pacote,
+                    status_ml_bruto=item_input.status_ml_bruto,
+                    now=now,
+                )
+
+                existing = conn.execute(
+                    "SELECT * FROM itens_pedido WHERE chave_item_externa = ?;",
+                    (item_input.chave_item_externa,),
+                ).fetchone()
+
+                if existing is None:
+                    initial_state, hist_pre_corte, apply_dispatch_now = classify_initial_order_item(
+                        canal=item_input.canal,
+                        data_venda=sale_iso,
+                        abertura_em=abertura_em,
+                        target_state=item_input.estado_alvo,
+                        data_evento_efetivo=known_event_iso,
+                    )
+                    cur = conn.execute(
+                        """
+                        INSERT INTO itens_pedido (
+                            pedido_id, chave_item_externa, produto_id, vinculo_id, canal,
+                            quantidade_pedida, fator_quantidade, estado_estoque, fora_de_escopo,
+                            historico_pre_corte, baixa_despacho_aplicada, confirmacao_manual_despacho,
+                            despachado_em, pertence_a_kit, anuncio_id_bruto, titulo_anuncio_bruto,
+                            variacao_bruta, sku_bruto, codigo_ml_bruto, variation_id_bruto,
+                            status_ml_bruto, descricao_status_bruto, data_evento_efetivo,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            pedido_id,
+                            item_input.chave_item_externa,
+                            item_input.produto_id,
+                            item_input.vinculo_id,
+                            item_input.canal.value,
+                            item_input.quantidade_pedida,
+                            item_input.fator_quantidade,
+                            initial_state.value,
+                            int(item_input.fora_de_escopo),
+                            int(hist_pre_corte),
+                            int(item_input.confirmacao_manual and apply_dispatch_now),
+                            dispatch_occurred_iso
+                            if (
+                                apply_dispatch_now
+                                or (hist_pre_corte and initial_state != EstadoEstoqueItem.CANCELADO)
+                            )
+                            else None,
+                            int(item_input.pertence_a_kit),
+                            item_input.anuncio_id_bruto,
+                            item_input.titulo_anuncio_bruto,
+                            item_input.variacao_bruta,
+                            item_input.sku_bruto,
+                            item_input.codigo_ml_bruto,
+                            item_input.variation_id_bruto,
+                            item_input.status_ml_bruto,
+                            item_input.descricao_status_bruto,
+                            known_event_iso,
+                            now,
+                            now,
+                        ),
+                    )
+                    item_id = int(cur.lastrowid)
+                    if apply_dispatch_now and not item_input.fora_de_escopo:
+                        self._apply_dispatch_deduction(
+                            conn,
+                            item_id=item_id,
+                            ocorrido_em=dispatch_occurred_iso,
+                            confirmacao_manual=item_input.confirmacao_manual,
+                        )
+                    return self._fetch_order_item(conn, item_id)
+
+                # Existing order item: monotonic transition + known-date event ordering
+                item_id = int(existing["id"])
+                current_state = EstadoEstoqueItem(existing["estado_estoque"])
+                is_casa_tracked = (
+                    existing["canal"] == CanalLogistico.CASA.value
+                    and not bool(existing["fora_de_escopo"])
+                )
+                has_dispatch_evidence = (
+                    not is_casa_tracked
+                    or bool(existing["baixa_despacho_aplicada"])
+                    or bool(existing["historico_pre_corte"])
+                    or existing["despachado_em"] is not None
+                    or item_input.confirmacao_manual
+                )
+                decision = evaluate_state_transition(
+                    current_state,
+                    item_input.estado_alvo,
+                    current_event_at=existing["data_evento_efetivo"],
+                    target_event_at=known_event_iso,
+                    has_dispatch_evidence=has_dispatch_evidence,
+                )
+                if decision in ("noop", "ignore_older"):
+                    return self._fetch_order_item(conn, item_id)
+
+                target_state = item_input.estado_alvo
+                if target_state == EstadoEstoqueItem.DEVOLVIDO_FINAL:
+                    raise StateTransitionError(
+                        "Transitioning to DEVOLVIDO_FINAL requires confirm_return() with sellable/damaged classification."
+                    )
+
+                pre_opening_dispatch = (
+                    is_casa_tracked
+                    and current_state == EstadoEstoqueItem.RESERVADO
+                    and target_state in (EstadoEstoqueItem.DESPACHADO, EstadoEstoqueItem.ENTREGUE)
+                    and known_event_iso is not None
+                    and abertura_em is not None
+                    and ensure_aware_sao_paulo(known_event_iso) < ensure_aware_sao_paulo(abertura_em)
+                )
+                conn.execute(
+                    """
+                    UPDATE itens_pedido
+                    SET estado_estoque = ?,
+                        status_ml_bruto = COALESCE(?, status_ml_bruto),
+                        descricao_status_bruto = COALESCE(?, descricao_status_bruto),
+                        data_evento_efetivo = COALESCE(?, data_evento_efetivo),
+                        historico_pre_corte = historico_pre_corte OR ?,
+                        despachado_em = COALESCE(despachado_em, ?),
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (
+                        target_state.value,
+                        item_input.status_ml_bruto,
+                        item_input.descricao_status_bruto,
+                        known_event_iso,
+                        pre_opening_dispatch,
+                        known_event_iso if pre_opening_dispatch else None,
+                        now,
+                        item_id,
+                    ),
+                )
+
+                should_dispatch = (
+                    (
+                        target_state in (EstadoEstoqueItem.DESPACHADO, EstadoEstoqueItem.ENTREGUE)
+                        or (
+                            target_state == EstadoEstoqueItem.DEVOLUCAO_ABERTA
+                            and item_input.confirmacao_manual
+                        )
+                    )
+                    and is_casa_tracked
+                    and not pre_opening_dispatch
+                    and not bool(existing["historico_pre_corte"])
+                    and not bool(existing["baixa_despacho_aplicada"])
+                )
+                if should_dispatch:
+                    self._apply_dispatch_deduction(
+                        conn,
+                        item_id=item_id,
+                        ocorrido_em=dispatch_occurred_iso,
+                        confirmacao_manual=item_input.confirmacao_manual,
+                    )
+
+                return self._fetch_order_item(conn, item_id)
+        finally:
+            conn.close()
+
+    def confirm_manual_dispatch(
+        self,
+        *,
+        chave_item_externa: str,
+        ocorrido_em: datetime | str,
+    ) -> OrderItemRecord:
+        """Idempotently confirm physical dispatch for an order item."""
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM itens_pedido WHERE chave_item_externa = ?;",
+                    (chave_item_externa,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Order item {chave_item_externa!r} not found.")
+
+                current = EstadoEstoqueItem(row["estado_estoque"])
+                if current == EstadoEstoqueItem.CANCELADO:
+                    raise StateTransitionError("Cannot dispatch a cancelled order item.")
+                if bool(row["baixa_despacho_aplicada"]) or bool(row["historico_pre_corte"]):
+                    return self._fetch_order_item(conn, int(row["id"]))
+
+                if current == EstadoEstoqueItem.RESERVADO:
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido
+                        SET estado_estoque = 'DESPACHADO',
+                            data_evento_efetivo = ?,
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (occurred_iso, now, row["id"]),
+                    )
+                    if row["canal"] == CanalLogistico.CASA.value and not bool(row["fora_de_escopo"]):
+                        self._apply_dispatch_deduction(
+                            conn,
+                            item_id=int(row["id"]),
+                            ocorrido_em=occurred_iso,
+                            confirmacao_manual=True,
+                        )
+
+                return self._fetch_order_item(conn, int(row["id"]))
+        finally:
+            conn.close()
+
+    def cancel_order_item(
+        self,
+        *,
+        chave_item_externa: str,
+        ocorrido_em: datetime | str | None = None,
+    ) -> OrderItemRecord:
+        """Cancel a pre-dispatch order item, releasing any active reservation."""
+        now = _now_iso()
+        event_iso = (
+            format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+            if ocorrido_em is not None
+            else now
+        )
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM itens_pedido WHERE chave_item_externa = ?;",
+                    (chave_item_externa,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Order item {chave_item_externa!r} not found.")
+
+                current = EstadoEstoqueItem(row["estado_estoque"])
+                if current == EstadoEstoqueItem.CANCELADO:
+                    return self._fetch_order_item(conn, int(row["id"]))
+
+                decision = evaluate_state_transition(current, EstadoEstoqueItem.CANCELADO)
+                if decision == "advance":
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido
+                        SET estado_estoque = 'CANCELADO',
+                            data_evento_efetivo = ?,
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (event_iso, now, row["id"]),
+                    )
+                return self._fetch_order_item(conn, int(row["id"]))
+        finally:
+            conn.close()
+
+    def confirm_return(
+        self,
+        *,
+        chave_item_externa: str,
+        tipo_retorno: TipoRetorno,
+        ocorrido_em: datetime | str,
+        motivo: str | None = None,
+    ) -> OrderItemRecord:
+        """Confirm physical return of a dispatched item as sellable (`VENDA_OK`) or damaged (`AVARIADA`)."""
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM itens_pedido WHERE chave_item_externa = ?;",
+                    (chave_item_externa,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Order item {chave_item_externa!r} not found.")
+
+                current = EstadoEstoqueItem(row["estado_estoque"])
+                if current == EstadoEstoqueItem.DEVOLVIDO_FINAL:
+                    if row["tipo_retorno"] == tipo_retorno.value:
+                        return self._fetch_order_item(conn, int(row["id"]))
+                    raise StateTransitionError(
+                        f"Order item {chave_item_externa!r} already confirmed return as {row['tipo_retorno']}."
+                    )
+
+                if current not in (
+                    EstadoEstoqueItem.DESPACHADO,
+                    EstadoEstoqueItem.ENTREGUE,
+                    EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+                ):
+                    raise StateTransitionError(
+                        f"Cannot confirm physical return for item in state {current.value}."
+                    )
+
+                if row["canal"] == CanalLogistico.CASA.value and not bool(row["fora_de_escopo"]):
+                    components = self._expand_order_item_row(conn, row)
+                    mov_type = (
+                        TipoMovimentacao.DEVOLUCAO_CASA_OK
+                        if tipo_retorno == TipoRetorno.VENDA_OK
+                        else TipoMovimentacao.DEVOLUCAO_AVARIADA
+                    )
+                    default_reason = (
+                        "Devolução física confirmada em boas condições"
+                        if tipo_retorno == TipoRetorno.VENDA_OK
+                        else "Devolução física confirmada com avaria"
+                    )
+                    for comp_pid, qty in components:
+                        self._insert_movement(
+                            conn,
+                            produto_id=comp_pid,
+                            tipo=mov_type,
+                            delta_fisico=qty,
+                            delta_indisponivel=qty if tipo_retorno == TipoRetorno.AVARIADA else 0,
+                            quantidade_contada=None,
+                            motivo=normalize_whitespace(motivo) or default_reason,
+                            referencia_tipo="item_pedido",
+                            referencia_id=int(row["id"]),
+                            ocorrido_em=occurred_iso,
+                        )
+
+                conn.execute(
+                    """
+                    UPDATE itens_pedido
+                    SET estado_estoque = 'DEVOLVIDO_FINAL',
+                        retorno_confirmado_em = ?,
+                        tipo_retorno = ?,
+                        data_evento_efetivo = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (occurred_iso, tipo_retorno.value, occurred_iso, now, row["id"]),
+                )
+                return self._fetch_order_item(conn, int(row["id"]))
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Full Shipments & Official Full Snapshots
+    # ------------------------------------------------------------------
+
+    def create_shipment(
+        self,
+        *,
+        codigo: str,
+        itens: Sequence[ShipmentItemInput],
+        enviada_em: datetime | str,
+        observacoes: str | None = None,
+    ) -> ShipmentSummary:
+        """Send stock from home to Full, deducting home physical stock and opening in-transit."""
+        clean_code = normalize_code(codigo)
+        if not clean_code:
+            raise ValidationError("Shipment codigo is required.")
+        if not itens:
+            raise ValidationError("Shipment must include at least one item.")
+        sent_iso = format_iso_sao_paulo(enviada_em, field_name="enviada_em")
+        now = _now_iso()
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO remessas (codigo, status, enviada_em, observacoes, created_at, updated_at)
+                        VALUES (?, 'ABERTA', ?, ?, ?, ?);
+                        """,
+                        (clean_code, sent_iso, normalize_whitespace(observacoes) or None, now, now),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise DuplicateError(f"Shipment {clean_code!r} already exists.") from exc
+                remessa_id = int(cur.lastrowid)
+
+                for item in itens:
+                    if item.quantidade_enviada <= 0:
+                        raise ValidationError("Shipment item quantity must be strictly positive.")
+                    product = self._fetch_product(conn, item.produto_id)
+                    if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                        raise ValidationError(
+                            f"Shipment items must reference tracked physical products ({product.codigo_interno})."
+                        )
+                    item_cur = conn.execute(
+                        """
+                        INSERT INTO itens_remessa (remessa_id, produto_id, codigo_ml, quantidade_enviada)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        (
+                            remessa_id,
+                            product.id,
+                            normalize_code(item.codigo_ml) or None,
+                            item.quantidade_enviada,
+                        ),
+                    )
+                    self._insert_movement(
+                        conn,
+                        produto_id=product.id,
+                        tipo=TipoMovimentacao.REMESSA_FULL_SAIDA,
+                        delta_fisico=-item.quantidade_enviada,
+                        delta_indisponivel=0,
+                        quantidade_contada=None,
+                        motivo=f"Envio de remessa ao Full ({clean_code})",
+                        referencia_tipo="item_remessa",
+                        referencia_id=int(item_cur.lastrowid),
+                        ocorrido_em=sent_iso,
+                    )
+
+                return self._fetch_shipment_summary(conn, remessa_id)
+        finally:
+            conn.close()
+
+    def record_shipment_receipt(
+        self,
+        *,
+        remessa_id: int,
+        produto_id: int,
+        tipo: TipoRecebimento,
+        quantidade: int,
+        recebido_em: datetime | str,
+        motivo: str | None = None,
+    ) -> ShipmentSummary:
+        """Record full/partial Full receipt, store return, or loss clamped to pending transit."""
+        if quantidade <= 0:
+            raise ValidationError("Receipt quantity must be strictly positive.")
+        if tipo == TipoRecebimento.PERDA and (not motivo or not motivo.strip()):
+            raise ValidationError("A non-empty reason (motivo) is required for shipment loss.")
+        received_iso = format_iso_sao_paulo(recebido_em, field_name="recebido_em")
+        now = _now_iso()
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rem_row = conn.execute(
+                    "SELECT * FROM remessas WHERE id = ?;", (remessa_id,)
+                ).fetchone()
+                if rem_row is None:
+                    raise NotFoundError(f"Shipment {remessa_id} not found.")
+                if rem_row["status"] == StatusRemessa.CANCELADA.value:
+                    raise StateTransitionError("Cannot record receipt on a cancelled shipment.")
+
+                item_row = conn.execute(
+                    "SELECT * FROM itens_remessa WHERE remessa_id = ? AND produto_id = ?;",
+                    (remessa_id, produto_id),
+                ).fetchone()
+                if item_row is None:
+                    raise NotFoundError(
+                        f"Product {produto_id} is not part of shipment {remessa_id}."
+                    )
+
+                pending = (
+                    int(item_row["quantidade_enviada"])
+                    - int(item_row["quantidade_recebida"])
+                    - int(item_row["quantidade_retornada"])
+                    - int(item_row["quantidade_perdida"])
+                )
+                if quantidade > pending:
+                    raise ValidationError(
+                        f"Quantity {quantidade} exceeds remaining in-transit balance ({pending})."
+                    )
+
+                rec_cur = conn.execute(
+                    """
+                    INSERT INTO recebimentos (
+                        remessa_id, item_remessa_id, tipo, quantidade, recebido_em, motivo, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        remessa_id,
+                        item_row["id"],
+                        tipo.value,
+                        quantidade,
+                        received_iso,
+                        normalize_whitespace(motivo) or None,
+                        now,
+                    ),
+                )
+                recebimento_id = int(rec_cur.lastrowid)
+
+                if tipo == TipoRecebimento.RECEBIMENTO_FULL:
+                    conn.execute(
+                        "UPDATE itens_remessa SET quantidade_recebida = quantidade_recebida + ? WHERE id = ?;",
+                        (quantidade, item_row["id"]),
+                    )
+                elif tipo == TipoRecebimento.RETORNO_LOJA:
+                    conn.execute(
+                        "UPDATE itens_remessa SET quantidade_retornada = quantidade_retornada + ? WHERE id = ?;",
+                        (quantidade, item_row["id"]),
+                    )
+                    self._insert_movement(
+                        conn,
+                        produto_id=produto_id,
+                        tipo=TipoMovimentacao.REMESSA_FULL_RETORNO,
+                        delta_fisico=quantidade,
+                        delta_indisponivel=0,
+                        quantidade_contada=None,
+                        motivo=normalize_whitespace(motivo) or f"Retorno de remessa {rem_row['codigo']}",
+                        referencia_tipo="recebimento",
+                        referencia_id=recebimento_id,
+                        ocorrido_em=received_iso,
+                    )
+                else:  # PERDA
+                    conn.execute(
+                        "UPDATE itens_remessa SET quantidade_perdida = quantidade_perdida + ? WHERE id = ?;",
+                        (quantidade, item_row["id"]),
+                    )
+
+                self._refresh_shipment_status(conn, remessa_id, now)
+                return self._fetch_shipment_summary(conn, remessa_id)
+        finally:
+            conn.close()
+
+    def record_full_position_lot(
+        self,
+        *,
+        referencia_em: datetime | str,
+        abrangencia: AbrangenciaLoteFull,
+        entries: Sequence[FullPositionEntry],
+        observacoes: str | None = None,
+    ) -> int:
+        """Persist a dated Full position lot with unique `codigo_ml` balances."""
+        ref_iso = format_iso_sao_paulo(referencia_em, field_name="referencia_em")
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                lot_cur = conn.execute(
+                    """
+                    INSERT INTO lotes_posicoes_full (referencia_em, abrangencia, observacoes, created_at)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (ref_iso, abrangencia.value, normalize_whitespace(observacoes) or None, now),
+                )
+                lot_id = int(lot_cur.lastrowid)
+
+                for entry in entries:
+                    code_ml = normalize_code(entry.codigo_ml)
+                    if not code_ml:
+                        raise ValidationError("codigo_ml is required in posicoes_full.")
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO posicoes_full (
+                                lote_id, codigo_ml, produto_id, sku_bruto,
+                                aptas_venda, nao_aptas_venda, temporariamente_nao_aptas,
+                                entrada_pendente, em_transferencia, devolvidas_comprador, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                lot_id,
+                                code_ml,
+                                entry.produto_id,
+                                normalize_code(entry.sku_bruto) or None,
+                                entry.aptas_venda,
+                                entry.nao_aptas_venda,
+                                entry.temporariamente_nao_aptas,
+                                entry.entrada_pendente,
+                                entry.em_transferencia,
+                                entry.devolvidas_comprador,
+                                now,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise DuplicateError(
+                            f"Duplicate codigo_ml {code_ml!r} in Full lot {lot_id}."
+                        ) from exc
+                return lot_id
+        finally:
+            conn.close()
+
+    def get_latest_full_positions(self) -> list[FullPositionSnapshot]:
+        """Return latest valid Full balance per `codigo_ml` respecting complete vs partial lots."""
+        conn = self._connect()
+        try:
+            latest_lot = conn.execute(
+                "SELECT * FROM lotes_posicoes_full ORDER BY referencia_em DESC, id DESC LIMIT 1;"
+            ).fetchone()
+            if latest_lot is None:
+                return []
+
+            if latest_lot["abrangencia"] == AbrangenciaLoteFull.COMPLETO.value:
+                rows = conn.execute(
+                    """
+                    SELECT p.*, l.referencia_em, l.abrangencia
+                    FROM posicoes_full p
+                    JOIN lotes_posicoes_full l ON l.id = p.lote_id
+                    WHERE p.lote_id = ?
+                    ORDER BY p.codigo_ml;
+                    """,
+                    (latest_lot["id"],),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT p.*, l.referencia_em, l.abrangencia
+                    FROM posicoes_full p
+                    JOIN lotes_posicoes_full l ON l.id = p.lote_id
+                    WHERE p.id = (
+                        SELECT p2.id
+                        FROM posicoes_full p2
+                        JOIN lotes_posicoes_full l2 ON l2.id = p2.lote_id
+                        WHERE p2.codigo_ml = p.codigo_ml
+                        ORDER BY l2.referencia_em DESC, l2.id DESC
+                        LIMIT 1
+                    )
+                    ORDER BY p.codigo_ml;
+                    """
+                ).fetchall()
+
+            return [
+                FullPositionSnapshot(
+                    codigo_ml=r["codigo_ml"],
+                    lote_id=int(r["lote_id"]),
+                    referencia_em=r["referencia_em"],
+                    abrangencia=AbrangenciaLoteFull(r["abrangencia"]),
+                    aptas_venda=int(r["aptas_venda"]),
+                    nao_aptas_venda=int(r["nao_aptas_venda"]),
+                    temporariamente_nao_aptas=int(r["temporariamente_nao_aptas"]),
+                    entrada_pendente=int(r["entrada_pendente"]),
+                    em_transferencia=int(r["em_transferencia"]),
+                    devolvidas_comprador=int(r["devolvidas_comprador"]),
+                    produto_id=int(r["produto_id"]) if r["produto_id"] is not None else None,
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Queries & Explanations
+    # ------------------------------------------------------------------
+
+    def get_stock_balance(self, produto_id: int) -> StockBalance:
+        """Compute physical, reserved (derived from active CASA items), damaged, available, and Full transit."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN;")
+            product = self._fetch_product(conn, produto_id)
+            return self._compute_stock_balance(conn, product)
+        finally:
+            conn.close()
+
+    def list_reserving_orders(self, produto_id: int) -> list[dict[str, object]]:
+        """Return active CASA `RESERVADO` order items reserving units of `produto_id`."""
+        conn = self._connect()
+        try:
+            self._fetch_product(conn, produto_id)
+            rows = conn.execute(
+                """
+                SELECT ip.*, ped.numero_venda, ped.data_venda
+                FROM itens_pedido ip
+                JOIN pedidos ped ON ped.id = ip.pedido_id
+                WHERE ip.canal = 'CASA'
+                  AND ip.estado_estoque = 'RESERVADO'
+                  AND ip.fora_de_escopo = 0
+                ORDER BY ped.data_venda, ip.id;
+                """
+            ).fetchall()
+            matches: list[dict[str, object]] = []
+            for r in rows:
+                expanded = dict(self._expand_order_item_row(conn, r))
+                qty = expanded.get(produto_id, 0)
+                if qty > 0:
+                    matches.append(
+                        {
+                            "numero_venda": r["numero_venda"],
+                            "chave_item_externa": r["chave_item_externa"],
+                            "data_venda": r["data_venda"],
+                            "quantidade_reservada": qty,
+                            "pertence_a_kit": bool(r["pertence_a_kit"]),
+                        }
+                    )
+            return matches
+        finally:
+            conn.close()
+
+    def list_movements(self, produto_id: int | None = None) -> list[MovementRecord]:
+        """List movements chronologically."""
+        conn = self._connect()
+        try:
+            if produto_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM movimentacoes ORDER BY ocorrido_em, id;"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM movimentacoes WHERE produto_id = ? ORDER BY ocorrido_em, id;",
+                    (produto_id,),
+                ).fetchall()
+            return [self._row_to_movement(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_pendencias(self, status: StatusPendencia | None = None) -> list[dict[str, object]]:
+        """List pending alerts/items (e.g. negative stock visibility alerts)."""
+        conn = self._connect()
+        try:
+            if status is None:
+                rows = conn.execute("SELECT * FROM pendencias ORDER BY id;").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pendencias WHERE status = ? ORDER BY id;",
+                    (status.value,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def explain_stock(self, produto_id: int) -> StockExplanation:
+        """Explain physical changes from opening or latest physical count up to the current balance."""
+        conn = self._connect()
+        try:
+            product = self._fetch_product(conn, produto_id)
+            balance = self._compute_stock_balance(conn, product)
+            rows = conn.execute(
+                """
+                SELECT * FROM movimentacoes
+                WHERE produto_id = ?
+                ORDER BY ocorrido_em, id;
+                """,
+                (produto_id,),
+            ).fetchall()
+
+            anchor_idx = 0
+            for idx, r in enumerate(rows):
+                if r["tipo"] in (TipoMovimentacao.ABERTURA.value, TipoMovimentacao.AJUSTE_CONTAGEM.value):
+                    anchor_idx = idx
+
+            if not rows:
+                return StockExplanation(
+                    produto_id=product.id,
+                    codigo_interno=product.codigo_interno,
+                    desde_em=None,
+                    saldo_inicial=0,
+                    deltas_por_tipo={},
+                    saldo_atual=balance.fisico,
+                    reservado_atual=balance.reservado,
+                    indisponivel_atual=balance.indisponivel,
+                    disponivel_atual=balance.disponivel,
+                    em_transito_full=balance.em_transito_full,
+                )
+
+            anchor = rows[anchor_idx]
+            saldo_inicial = sum(int(r["delta_fisico"]) for r in rows[: anchor_idx + 1])
+            deltas: dict[str, int] = defaultdict(int)
+            for r in rows[anchor_idx + 1 :]:
+                deltas[str(r["tipo"])] += int(r["delta_fisico"])
+
+            return StockExplanation(
+                produto_id=product.id,
+                codigo_interno=product.codigo_interno,
+                desde_em=str(anchor["ocorrido_em"]),
+                saldo_inicial=saldo_inicial,
+                deltas_por_tipo=dict(deltas),
+                saldo_atual=balance.fisico,
+                reservado_atual=balance.reservado,
+                indisponivel_atual=balance.indisponivel,
+                disponivel_atual=balance.disponivel,
+                em_transito_full=balance.em_transito_full,
+            )
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Internal Helpers
+    # ------------------------------------------------------------------
+
+    def _fetch_product(self, conn: sqlite3.Connection, produto_id: int) -> Product:
+        row = conn.execute("SELECT * FROM produtos WHERE id = ?;", (produto_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Product {produto_id} not found.")
+        return Product(
+            id=int(row["id"]),
+            codigo_interno=row["codigo_interno"],
+            nome=row["nome"],
+            modelo=row["modelo"],
+            cor=row["cor"],
+            tamanho=row["tamanho"],
+            categoria=row["categoria"],
+            eh_kit=bool(row["eh_kit"]),
+            controla_estoque=bool(row["controla_estoque"]),
+            fora_de_escopo=bool(row["fora_de_escopo"]),
+            ativo=bool(row["ativo"]),
+            origem_ods_aba=row["origem_ods_aba"],
+            origem_ods_bloco=row["origem_ods_bloco"],
+            origem_ods_rotulo=row["origem_ods_rotulo"],
+        )
+
+    def _fetch_kit_components(
+        self, conn: sqlite3.Connection, kit_produto_id: int
+    ) -> list[KitComponentSpec]:
+        rows = conn.execute(
+            "SELECT * FROM kits_componentes WHERE kit_produto_id = ? ORDER BY id;",
+            (kit_produto_id,),
+        ).fetchall()
+        return [
+            KitComponentSpec(
+                componente_produto_id=(
+                    int(r["componente_produto_id"])
+                    if r["componente_produto_id"] is not None
+                    else None
+                ),
+                quantidade=int(r["quantidade"]),
+                controla_estoque=bool(r["controla_estoque"]),
+                nome_acessorio=r["nome_acessorio"],
+            )
+            for r in rows
+        ]
+
+    def _fetch_external_link(self, conn: sqlite3.Connection, link_id: int) -> ExternalLink:
+        row = conn.execute("SELECT * FROM vinculos_externos WHERE id = ?;", (link_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"External link {link_id} not found.")
+        return self._row_to_external_link(row)
+
+    @staticmethod
+    def _row_to_external_link(row: sqlite3.Row) -> ExternalLink:
+        return ExternalLink(
+            id=int(row["id"]),
+            produto_id=int(row["produto_id"]) if row["produto_id"] is not None else None,
+            tipo_identificador=TipoIdentificadorExterno(row["tipo_identificador"]),
+            valor_identificador=row["valor_identificador"],
+            anuncio_id=row["anuncio_id"],
+            variacao_normalizada=row["variacao_normalizada"],
+            variacao_original=row["variacao_original"],
+            fator_quantidade=int(row["fator_quantidade"]),
+            fora_de_escopo=bool(row["fora_de_escopo"]),
+            confirmado=bool(row["confirmado"]),
+        )
+
+    @staticmethod
+    def _row_to_movement(row: sqlite3.Row) -> MovementRecord:
+        return MovementRecord(
+            id=int(row["id"]),
+            produto_id=int(row["produto_id"]),
+            tipo=TipoMovimentacao(row["tipo"]),
+            delta_fisico=int(row["delta_fisico"]),
+            delta_indisponivel=int(row["delta_indisponivel"]),
+            quantidade_contada=(
+                int(row["quantidade_contada"]) if row["quantidade_contada"] is not None else None
+            ),
+            motivo=row["motivo"],
+            referencia_tipo=row["referencia_tipo"],
+            referencia_id=int(row["referencia_id"]) if row["referencia_id"] is not None else None,
+            estorna_movimentacao_id=(
+                int(row["estorna_movimentacao_id"])
+                if row["estorna_movimentacao_id"] is not None
+                else None
+            ),
+            alerta_estoque_negativo=bool(row["alerta_estoque_negativo"]),
+            ocorrido_em=row["ocorrido_em"],
+        )
+
+    def _fetch_order_item(self, conn: sqlite3.Connection, item_id: int) -> OrderItemRecord:
+        row = conn.execute(
+            """
+            SELECT ip.*, ped.numero_venda
+            FROM itens_pedido ip
+            JOIN pedidos ped ON ped.id = ip.pedido_id
+            WHERE ip.id = ?;
+            """,
+            (item_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Order item {item_id} not found.")
+        return OrderItemRecord(
+            id=int(row["id"]),
+            pedido_id=int(row["pedido_id"]),
+            numero_venda=row["numero_venda"],
+            chave_item_externa=row["chave_item_externa"],
+            produto_id=int(row["produto_id"]) if row["produto_id"] is not None else None,
+            vinculo_id=int(row["vinculo_id"]) if row["vinculo_id"] is not None else None,
+            canal=CanalLogistico(row["canal"]),
+            quantidade_pedida=int(row["quantidade_pedida"]),
+            fator_quantidade=int(row["fator_quantidade"]),
+            estado_estoque=EstadoEstoqueItem(row["estado_estoque"]),
+            fora_de_escopo=bool(row["fora_de_escopo"]),
+            historico_pre_corte=bool(row["historico_pre_corte"]),
+            baixa_despacho_aplicada=bool(row["baixa_despacho_aplicada"]),
+            confirmacao_manual_despacho=bool(row["confirmacao_manual_despacho"]),
+            despachado_em=row["despachado_em"],
+            retorno_confirmado_em=row["retorno_confirmado_em"],
+            tipo_retorno=TipoRetorno(row["tipo_retorno"]) if row["tipo_retorno"] else None,
+        )
+
+    def _upsert_order(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        numero_venda: str,
+        data_venda: str,
+        canal: CanalLogistico,
+        pacote_id: str | None,
+        eh_pacote: bool,
+        status_ml_bruto: str | None,
+        now: str,
+    ) -> int:
+        row = conn.execute(
+            "SELECT id FROM pedidos WHERE numero_venda = ?;",
+            (numero_venda,),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                """
+                UPDATE pedidos
+                SET status_ml_bruto = COALESCE(?, status_ml_bruto),
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (status_ml_bruto, now, row["id"]),
+            )
+            return int(row["id"])
+
+        cur = conn.execute(
+            """
+            INSERT INTO pedidos (
+                numero_venda, data_venda, canal, pacote_id, eh_pacote,
+                status_ml_bruto, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                numero_venda,
+                data_venda,
+                canal.value,
+                pacote_id,
+                int(eh_pacote),
+                status_ml_bruto,
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def _expand_order_item_row(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> list[tuple[int, int]]:
+        if bool(row["fora_de_escopo"]) or row["produto_id"] is None:
+            return []
+        product = self._fetch_product(conn, int(row["produto_id"]))
+        components = self._fetch_kit_components(conn, product.id) if product.eh_kit else ()
+        return expand_kit_components(
+            product_id=product.id,
+            eh_kit=product.eh_kit,
+            controla_estoque=product.controla_estoque,
+            fora_de_escopo=product.fora_de_escopo,
+            components=components,
+            units=int(row["quantidade_pedida"]),
+            link_factor=int(row["fator_quantidade"]),
+        )
+
+    def _apply_dispatch_deduction(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        item_id: int,
+        ocorrido_em: str,
+        confirmacao_manual: bool,
+    ) -> None:
+        row = conn.execute("SELECT * FROM itens_pedido WHERE id = ?;", (item_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Order item {item_id} not found.")
+        if bool(row["baixa_despacho_aplicada"]) or bool(row["historico_pre_corte"]):
+            return
+
+        now = _now_iso()
+        # Mark dispatch applied BEFORE inserting movements so reserved derivation sees updated state
+        conn.execute(
+            """
+            UPDATE itens_pedido
+            SET baixa_despacho_aplicada = 1,
+                confirmacao_manual_despacho = CASE
+                    WHEN confirmacao_manual_despacho = 1 THEN 1
+                    ELSE ?
+                END,
+                despachado_em = COALESCE(despachado_em, ?),
+                updated_at = ?
+            WHERE id = ?;
+            """,
+            (int(confirmacao_manual), ocorrido_em, now, item_id),
+        )
+
+        components = self._expand_order_item_row(conn, row)
+        for comp_pid, qty in components:
+            self._insert_movement(
+                conn,
+                produto_id=comp_pid,
+                tipo=TipoMovimentacao.VENDA_LOJA_DESPACHO,
+                delta_fisico=-qty,
+                delta_indisponivel=0,
+                quantidade_contada=None,
+                motivo=f"Despacho pedido item {row['chave_item_externa']}",
+                referencia_tipo="item_pedido",
+                referencia_id=item_id,
+                ocorrido_em=ocorrido_em,
+            )
+
+    def _get_physical_totals(self, conn: sqlite3.Connection, produto_id: int) -> tuple[int, int]:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(delta_fisico), 0) AS fisico,
+                COALESCE(SUM(delta_indisponivel), 0) AS indisponivel
+            FROM movimentacoes
+            WHERE produto_id = ?;
+            """,
+            (produto_id,),
+        ).fetchone()
+        return int(row["fisico"]), int(row["indisponivel"])
+
+    def _get_reserved_total(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        rows = conn.execute(
+            """
+            SELECT * FROM itens_pedido
+            WHERE canal = 'CASA'
+              AND estado_estoque = 'RESERVADO'
+              AND fora_de_escopo = 0;
+            """
+        ).fetchall()
+        total = 0
+        for row in rows:
+            for comp_pid, qty in self._expand_order_item_row(conn, row):
+                if comp_pid == produto_id:
+                    total += qty
+        return total
+
+    def _get_in_transit_full(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        row = conn.execute(
+            """
+            SELECT COALESCE(
+                SUM(ir.quantidade_enviada - ir.quantidade_recebida - ir.quantidade_retornada - ir.quantidade_perdida),
+                0
+            ) AS em_transito
+            FROM itens_remessa ir
+            JOIN remessas r ON r.id = ir.remessa_id
+            WHERE ir.produto_id = ?
+              AND r.status != 'CANCELADA';
+            """,
+            (produto_id,),
+        ).fetchone()
+        return int(row["em_transito"])
+
+    def _compute_stock_balance(self, conn: sqlite3.Connection, product: Product) -> StockBalance:
+        fisico, indisponivel = self._get_physical_totals(conn, product.id)
+        reservado = self._get_reserved_total(conn, product.id)
+        disponivel = compute_available(fisico, indisponivel, reservado)
+        em_transito = self._get_in_transit_full(conn, product.id)
+        return StockBalance(
+            produto_id=product.id,
+            codigo_interno=product.codigo_interno,
+            nome=product.nome,
+            fisico=fisico,
+            reservado=reservado,
+            indisponivel=indisponivel,
+            disponivel=disponivel,
+            em_transito_full=em_transito,
+            alerta_estoque_negativo=(fisico < 0 or disponivel < 0),
+        )
+
+    def _insert_movement(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        produto_id: int,
+        tipo: TipoMovimentacao,
+        delta_fisico: int,
+        delta_indisponivel: int,
+        quantidade_contada: int | None,
+        motivo: str | None,
+        referencia_tipo: str | None,
+        referencia_id: int | None,
+        ocorrido_em: str,
+        estorna_movimentacao_id: int | None = None,
+    ) -> MovementRecord:
+        now = _now_iso()
+        prev_fisico, prev_indisp = self._get_physical_totals(conn, produto_id)
+        reservado = self._get_reserved_total(conn, produto_id)
+        new_fisico = prev_fisico + delta_fisico
+        new_indisp = prev_indisp + delta_indisponivel
+        new_disp = compute_available(new_fisico, new_indisp, reservado)
+        negative_alert = (new_fisico < 0) or (new_disp < 0)
+
+        cur = conn.execute(
+            """
+            INSERT INTO movimentacoes (
+                produto_id, tipo, delta_fisico, delta_indisponivel,
+                quantidade_contada, motivo, referencia_tipo, referencia_id,
+                estorna_movimentacao_id, alerta_estoque_negativo, ocorrido_em, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                produto_id,
+                tipo.value,
+                delta_fisico,
+                delta_indisponivel,
+                quantidade_contada,
+                motivo,
+                referencia_tipo,
+                referencia_id,
+                estorna_movimentacao_id,
+                int(negative_alert),
+                ocorrido_em,
+                now,
+            ),
+        )
+        mov_id = int(cur.lastrowid)
+
+        if negative_alert:
+            existing_alert = conn.execute(
+                """
+                SELECT id FROM pendencias
+                WHERE tipo = ? AND status = ? AND produto_id = ?
+                LIMIT 1;
+                """,
+                (TipoPendencia.ESTOQUE_NEGATIVO.value, StatusPendencia.ABERTA.value, produto_id),
+            ).fetchone()
+            if existing_alert is None:
+                conn.execute(
+                    """
+                    INSERT INTO pendencias (
+                        tipo, status, produto_id, descricao, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        TipoPendencia.ESTOQUE_NEGATIVO.value,
+                        StatusPendencia.ABERTA.value,
+                        produto_id,
+                        f"Negative stock alert (fisico={new_fisico}, disponivel={new_disp}) after {tipo.value}",
+                        now,
+                        now,
+                    ),
+                )
+
+        row = conn.execute("SELECT * FROM movimentacoes WHERE id = ?;", (mov_id,)).fetchone()
+        return self._row_to_movement(row)
+
+    def _reconcile_state_before_reversal(
+        self,
+        conn: sqlite3.Connection,
+        original: MovementRecord,
+        occurred_iso: str,
+    ) -> None:
+        now = _now_iso()
+        if original.tipo == TipoMovimentacao.VENDA_LOJA_DESPACHO and original.referencia_tipo == "item_pedido":
+            item_id = original.referencia_id
+            # Block if an unreversed return already exists for this order item
+            unreversed_return = conn.execute(
+                """
+                SELECT m.id FROM movimentacoes m
+                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                WHERE m.referencia_tipo = 'item_pedido'
+                  AND m.referencia_id = ?
+                  AND m.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+                  AND rev.id IS NULL
+                LIMIT 1;
+                """,
+                (item_id,),
+            ).fetchone()
+            if unreversed_return is not None:
+                raise ReversalError(
+                    "Cannot reverse dispatch movement while an unreversed return exists for this order item."
+                )
+
+            other_active_dispatch = conn.execute(
+                """
+                SELECT m.id FROM movimentacoes m
+                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                WHERE m.referencia_tipo = 'item_pedido'
+                  AND m.referencia_id = ?
+                  AND m.tipo = 'VENDA_LOJA_DESPACHO'
+                  AND m.id != ?
+                  AND rev.id IS NULL
+                LIMIT 1;
+                """,
+                (item_id, original.id),
+            ).fetchone()
+            if other_active_dispatch is None:
+                conn.execute(
+                    """
+                    UPDATE itens_pedido
+                    SET estado_estoque = 'RESERVADO',
+                        baixa_despacho_aplicada = 0,
+                        confirmacao_manual_despacho = 0,
+                        despachado_em = NULL,
+                        data_evento_efetivo = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (occurred_iso, now, item_id),
+                )
+
+        elif (
+            original.tipo in (TipoMovimentacao.DEVOLUCAO_CASA_OK, TipoMovimentacao.DEVOLUCAO_AVARIADA)
+            and original.referencia_tipo == "item_pedido"
+        ):
+            item_id = original.referencia_id
+            other_active_return = conn.execute(
+                """
+                SELECT m.id FROM movimentacoes m
+                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                WHERE m.referencia_tipo = 'item_pedido'
+                  AND m.referencia_id = ?
+                  AND m.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+                  AND m.id != ?
+                  AND rev.id IS NULL
+                LIMIT 1;
+                """,
+                (item_id, original.id),
+            ).fetchone()
+            if other_active_return is None:
+                conn.execute(
+                    """
+                    UPDATE itens_pedido
+                    SET estado_estoque = 'DEVOLUCAO_ABERTA',
+                        retorno_confirmado_em = NULL,
+                        tipo_retorno = NULL,
+                        data_evento_efetivo = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (occurred_iso, now, item_id),
+                )
+
+        elif original.tipo == TipoMovimentacao.REMESSA_FULL_SAIDA and original.referencia_tipo == "item_remessa":
+            item_row = conn.execute(
+                "SELECT * FROM itens_remessa WHERE id = ?;", (original.referencia_id,)
+            ).fetchone()
+            if item_row is not None:
+                settled = (
+                    int(item_row["quantidade_recebida"])
+                    + int(item_row["quantidade_retornada"])
+                    + int(item_row["quantidade_perdida"])
+                )
+                if settled > 0:
+                    raise ReversalError(
+                        "Cannot reverse shipment dispatch after receipts/returns/losses were recorded."
+                    )
+                conn.execute(
+                    "UPDATE remessas SET status = 'CANCELADA', updated_at = ? WHERE id = ?;",
+                    (now, item_row["remessa_id"]),
+                )
+
+        elif original.tipo == TipoMovimentacao.REMESSA_FULL_RETORNO and original.referencia_tipo == "recebimento":
+            rec_row = conn.execute(
+                "SELECT * FROM recebimentos WHERE id = ?;", (original.referencia_id,)
+            ).fetchone()
+            if rec_row is not None:
+                conn.execute(
+                    """
+                    UPDATE itens_remessa
+                    SET quantidade_retornada = quantidade_retornada - ?
+                    WHERE id = ?;
+                    """,
+                    (abs(original.delta_fisico), rec_row["item_remessa_id"]),
+                )
+                self._refresh_shipment_status(conn, int(rec_row["remessa_id"]), now)
+
+    def _refresh_shipment_status(self, conn: sqlite3.Connection, remessa_id: int, now: str) -> None:
+        agg = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(quantidade_enviada), 0) AS enviada,
+                COALESCE(SUM(quantidade_recebida), 0) AS recebida,
+                COALESCE(SUM(quantidade_retornada), 0) AS retornada,
+                COALESCE(SUM(quantidade_perdida), 0) AS perdida
+            FROM itens_remessa
+            WHERE remessa_id = ?;
+            """,
+            (remessa_id,),
+        ).fetchone()
+        enviada = int(agg["enviada"])
+        recebida = int(agg["recebida"])
+        retornada = int(agg["retornada"])
+        perdida = int(agg["perdida"])
+        settled = recebida + retornada + perdida
+
+        if settled == 0:
+            new_status = StatusRemessa.ABERTA
+        elif settled < enviada:
+            new_status = StatusRemessa.PARCIAL
+        elif retornada > 0 or perdida > 0:
+            new_status = StatusRemessa.ENCERRADA
+        else:
+            new_status = StatusRemessa.RECEBIDA
+
+        conn.execute(
+            "UPDATE remessas SET status = ?, updated_at = ? WHERE id = ?;",
+            (new_status.value, now, remessa_id),
+        )
+
+    def _fetch_shipment_summary(self, conn: sqlite3.Connection, remessa_id: int) -> ShipmentSummary:
+        rem = conn.execute("SELECT * FROM remessas WHERE id = ?;", (remessa_id,)).fetchone()
+        if rem is None:
+            raise NotFoundError(f"Shipment {remessa_id} not found.")
+        agg = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(quantidade_enviada), 0) AS enviada,
+                COALESCE(SUM(quantidade_recebida), 0) AS recebida,
+                COALESCE(SUM(quantidade_retornada), 0) AS retornada,
+                COALESCE(SUM(quantidade_perdida), 0) AS perdida
+            FROM itens_remessa
+            WHERE remessa_id = ?;
+            """,
+            (remessa_id,),
+        ).fetchone()
+        enviada = int(agg["enviada"])
+        recebida = int(agg["recebida"])
+        retornada = int(agg["retornada"])
+        perdida = int(agg["perdida"])
+        return ShipmentSummary(
+            id=int(rem["id"]),
+            codigo=rem["codigo"],
+            status=StatusRemessa(rem["status"]),
+            enviada_em=rem["enviada_em"],
+            total_enviada=enviada,
+            total_recebida=recebida,
+            total_retornada=retornada,
+            total_perdida=perdida,
+            total_pendente=enviada - recebida - retornada - perdida,
+        )
