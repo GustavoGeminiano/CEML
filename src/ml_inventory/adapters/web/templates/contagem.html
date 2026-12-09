@@ -2,8 +2,8 @@
 {% block content %}
 <div class="page-header">
   <div>
-    <h1 class="page-title">Conferir estoque (Contagem física)</h1>
-    <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O sistema calcula a diferença automaticamente e registra o motivo.</p>
+    <h1 class="page-title">Conferir estoque (Em casa)</h1>
+    <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O que não mudou pode ficar em branco.</p>
   </div>
 </div>
 
@@ -28,7 +28,7 @@
 
     {% if products %}
     <div class="table-wrap" style="margin-bottom: 12px;">
-      <table>
+      <table class="responsive-table">
         <thead>
           <tr>
             <th>Peça</th>
@@ -39,12 +39,12 @@
         <tbody>
           {% for p in products %}
           <tr>
-            <td><strong>{{ p.nome }}</strong> <span class="muted">({{ p.codigo_interno }})</span></td>
-            <td class="num">
+            <td class="cell-primary" data-label="Peça"><strong>{{ p.nome }}</strong> <span class="muted">({{ p.codigo_interno }})</span></td>
+            <td class="num" data-label="Físico contado">
               <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
               <input type="number" name="abertura_fisico" min="0" required>
             </td>
-            <td class="num">
+            <td class="num" data-label="Avariadas">
               <input type="number" name="abertura_indisponivel" min="0" value="0" required>
             </td>
           </tr>
@@ -59,20 +59,69 @@
   </form>
 </section>
 {% else %}
-<section class="status-strip" aria-label="Configuração de abertura">
-  <div class="status-pill">
-    <span class="label">Abertura da base (data de corte)</span>
-    <span class="value">{{ abertura_em | fmt_dt }}</span>
-  </div>
-  <div class="status-pill">
-    <span class="label">Modo da base</span>
-    <span class="value">{{ "Piloto / Teste" if modo_base == "PILOTO_TESTE" else "Base Real" }}</span>
-  </div>
+<section class="status-compact" aria-label="Configuração de abertura">
+  <div><strong>Abertura da base:</strong> {{ abertura_em | fmt_dt }}</div>
+  <div><strong>Modo:</strong> {{ "Piloto / Teste" if modo_base == "PILOTO_TESTE" else "Base Real" }}</div>
 </section>
+
+{% if stock_items %}
+<section class="card" id="conferencia-manha" style="border-color: var(--primary); background: #f8fbff;">
+  <h2>Conferência rápida da manhã (o que tem em casa)</h2>
+  <p class="muted">Digite o total físico contado apenas nas peças que mudaram. O sistema calcula a diferença sozinho.</p>
+  <form method="post" action="/contagem/lote">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="lote_dt">Data/hora da conferência</label>
+        <input type="datetime-local" id="lote_dt" name="ocorrido_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="lote_motivo">Motivo</label>
+        <input type="text" id="lote_motivo" name="motivo" value="Conferência da manhã" required>
+      </div>
+    </div>
+
+    <div class="table-wrap" style="margin-bottom: 14px;">
+      <table class="responsive-table">
+        <thead>
+          <tr>
+            <th>Peça</th>
+            <th class="num">Sistema espera (Físico)</th>
+            <th class="num" style="width: 190px;">Contado hoje em casa</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for entry in stock_items %}
+          {% set p = entry.product %}
+          {% set b = entry.balance %}
+          <tr>
+            <td class="cell-primary" data-label="Peça">
+              <strong>{{ p.nome }}</strong>
+              <span class="muted">({{ p.codigo_interno }})</span>
+            </td>
+            <td class="num" data-label="Sistema espera">{{ b.fisico }}</td>
+            <td class="num" data-label="Contado hoje em casa">
+              <input type="hidden" name="lote_produto_id" value="{{ p.id }}">
+              <input
+                type="number"
+                name="lote_qtd_{{ p.id }}"
+                min="0"
+                placeholder="Igual ({{ b.fisico }})"
+                aria-label="Quantidade contada de {{ p.nome }}"
+              >
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <button type="submit" class="btn btn-primary">Salvar contagem da manhã</button>
+  </form>
+</section>
+{% endif %}
 {% endif %}
 
 <section class="card">
-  <h2>Registrar contagem de prateleira</h2>
+  <h2>Ajustar uma peça específica</h2>
   {% if stock_items %}
   <form method="post" action="/contagem">
     <div class="grid-2">

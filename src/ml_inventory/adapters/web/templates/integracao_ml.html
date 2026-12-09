@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Conta do Mercado Livre</h1>
+    <p class="subtitle">Conecte a conta da loja uma única vez para buscar vendas e o estoque do Full automaticamente.</p>
+  </div>
+</div>
+
+<section class="card">
+  <div class="page-header" style="margin-bottom: 10px;">
+    <div>
+      <h2 style="margin-bottom: 4px;">
+        Status da conexão:
+        {% if ml_status.connected %}
+        <span class="badge badge-ok">Conectada</span>
+        {% elif ml_status.configured %}
+        <span class="badge badge-warn">Pronta para autorizar</span>
+        {% else %}
+        <span class="badge badge-muted">Não configurada</span>
+        {% endif %}
+      </h2>
+      {% if ml_status.connected %}
+      <p class="muted" style="margin: 0;">
+        Conta: <strong>{{ ml_status.seller_nickname }}</strong> (ID {{ ml_status.seller_id }})
+        · Última sincronização: {{ ml_status.last_sync_at | fmt_dt if ml_status.last_sync_at else "ainda não executada" }}
+      </p>
+      {% if ml_status.last_sync_summary %}
+      <p style="margin: 6px 0 0;"><strong>Resumo:</strong> {{ ml_status.last_sync_summary }}</p>
+      {% endif %}
+      {% if ml_status.last_sync_error %}
+      <p class="alert alert-error" style="margin: 8px 0 0;">{{ ml_status.last_sync_error }}</p>
+      {% endif %}
+      {% else %}
+      <p class="muted" style="margin: 0;">
+        Depois de conectar aqui, o aplicativo busca o estoque do Full e os pedidos automaticamente.
+        Se preferir, você ainda pode enviar planilhas manualmente pelo menu.
+      </p>
+      {% endif %}
+    </div>
+
+    {% if ml_status.connected %}
+    <div class="inline-form">
+      <form method="post" action="/integracoes/mercadolivre/sincronizar">
+        <input type="hidden" name="redirect_to" value="/integracoes/mercadolivre">
+        <button type="submit" class="btn btn-primary">Sincronizar agora</button>
+      </form>
+      <form method="post" action="/integracoes/mercadolivre/desconectar">
+        <button type="submit" class="btn btn-danger btn-sm">Desconectar conta</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Passo 1 — Dados do aplicativo (só configura 1 vez)</h2>
+    <p class="muted">
+      1. Entre no <a href="https://developers.mercadolivre.com.br/devcenter" target="_blank" rel="noopener noreferrer">DevCenter do Mercado Livre</a> com a conta da loja e crie um aplicativo pessoal (gratuito).<br>
+      2. Copie abaixo o <strong>App ID</strong>, a <strong>Client Secret</strong> e a <strong>URL de redirecionamento (HTTPS)</strong> cadastrada lá.
+    </p>
+    <form method="post" action="/integracoes/mercadolivre/config">
+      <div class="form-group">
+        <label for="ml_client_id">App ID (Client ID)</label>
+        <input
+          type="text"
+          id="ml_client_id"
+          name="client_id"
+          value="{{ ml_status.client_id }}"
+          placeholder="Ex.: 1234567890123456"
+          required
+        >
+      </div>
+      <div class="form-group">
+        <label for="ml_client_secret">
+          Client Secret
+          {% if ml_status.has_client_secret %}
+          <span class="badge badge-ok">Salva</span>
+          {% endif %}
+        </label>
+        <input
+          type="password"
+          id="ml_client_secret"
+          name="client_secret"
+          placeholder="{{ 'Deixe em branco para manter a chave atual' if ml_status.has_client_secret else 'Cole aqui a Client Secret do DevCenter' }}"
+          {% if not ml_status.has_client_secret %}required{% endif %}
+        >
+      </div>
+      <div class="form-group">
+        <label for="ml_redirect_uri">URL de redirecionamento (HTTPS)</label>
+        <input
+          type="url"
+          id="ml_redirect_uri"
+          name="redirect_uri"
+          value="{{ ml_status.redirect_uri }}"
+          placeholder="Ex.: https://seu-endereco.ngrok-free.app/integracoes/mercadolivre/callback"
+          required
+        >
+        <span class="muted">O Mercado Livre exige que esta URL comece com <code>https://</code> e seja idêntica à do DevCenter.</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="form-group">
+          <label for="ml_interval">Atualização automática</label>
+          <select id="ml_interval" name="sync_interval_minutes">
+            <option value="15" {% if ml_status.sync_interval_minutes == 15 %}selected{% endif %}>A cada 15 minutos</option>
+            <option value="30" {% if ml_status.sync_interval_minutes == 30 %}selected{% endif %}>A cada 30 minutos</option>
+            <option value="60" {% if ml_status.sync_interval_minutes == 60 %}selected{% endif %}>A cada 1 hora</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="ml_lookback">Buscar pedidos dos últimos (dias)</label>
+          <input
+            type="number"
+            id="ml_lookback"
+            name="sync_lookback_days"
+            min="1"
+            max="90"
+            value="{{ ml_status.sync_lookback_days or 14 }}"
+          >
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+          <input
+            type="checkbox"
+            name="auto_sync_enabled"
+            value="1"
+            style="width: 20px; min-height: 20px;"
+            {% if ml_status.auto_sync_enabled %}checked{% endif %}
+          >
+          <span>Sincronizar automaticamente em segundo plano enquanto o aplicativo estiver aberto</span>
+        </label>
+      </div>
+
+      <button type="submit" class="btn btn-primary">Salvar configurações</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Passo 2 — Autorizar a conta da loja</h2>
+    {% if ml_status.configured %}
+    <p class="muted">
+      Clique no botão abaixo para abrir a tela oficial do Mercado Livre, autorize o acesso e depois cole aqui o link (ou código <code>TG-...</code>) de retorno.
+    </p>
+    <form method="post" action="/integracoes/mercadolivre/iniciar" style="margin-bottom: 14px;">
+      <button type="submit" class="btn btn-primary">1. Gerar link de autorização</button>
+    </form>
+
+    {% if auth_url %}
+    <div class="alert alert-info">
+      <strong>Link gerado!</strong>
+      <a href="{{ auth_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="margin-left: 8px;">
+        Abrir página do Mercado Livre
+      </a>
+      <p class="muted" style="margin: 8px 0 0; word-break: break-all;">{{ auth_url }}</p>
+    </div>
+    {% endif %}
+
+    <form method="post" action="/integracoes/mercadolivre/concluir">
+      <div class="form-group">
+        <label for="codigo_ou_url">2. Cole o link completo ou código (TG-...) de retorno</label>
+        <input
+          type="text"
+          id="codigo_ou_url"
+          name="codigo_ou_url"
+          placeholder="Ex.: https://.../?code=TG-12345&state=... ou só TG-12345"
+          required
+        >
+      </div>
+      <button type="submit" class="btn btn-primary">Concluir conexão</button>
+    </form>
+    {% else %}
+    <div class="alert alert-info" style="margin-bottom: 0;">
+      Salve primeiro os dados do <strong>Passo 1</strong> ao lado para liberar a autorização da conta.
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

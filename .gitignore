@@ -22,6 +22,8 @@ dist/
 backups/
 manifest.json
 *.manifest.json
+ml_integration.json
+*ml_integration.json
 
 # Spreadsheets (keep personal/sales data out of git)
 *.xlsx

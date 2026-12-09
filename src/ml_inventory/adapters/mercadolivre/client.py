@@ -1,0 +1,430 @@
+"""HTTP & OAuth2 (PKCE) client for the official Mercado Livre API using Python stdlib only."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from ml_inventory.adapters.mercadolivre.credentials import (
+    MercadoLivreConfigStore,
+    MercadoLivreState,
+)
+from ml_inventory.domain.errors import InventoryError, ValidationError
+from ml_inventory.domain.normalization import SAO_PAULO_TZ, ensure_aware_sao_paulo
+
+ML_AUTH_URL = "https://auth.mercadolivre.com.br/authorization"
+ML_API_BASE = "https://api.mercadolibre.com"
+
+HttpTransport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]]
+
+
+class MercadoLivreAPIError(InventoryError):
+    """Raised when Mercado Livre OAuth or REST API requests fail."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Generate a `(code_verifier, code_challenge)` pair for OAuth2 PKCE S256."""
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def build_authorization_url(
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    state: str,
+) -> str:
+    """Build the Mercado Livre Brazil OAuth2 authorization URL with PKCE."""
+    query = urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id.strip(),
+            "redirect_uri": redirect_uri.strip(),
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+    )
+    return f"{ML_AUTH_URL}?{query}"
+
+
+def extract_code_from_input(raw_input: str, *, expected_state: str | None = None) -> str:
+    """Extract an OAuth authorization code from either a full redirect URL or a bare `TG-...` code."""
+    cleaned = (raw_input or "").strip()
+    if not cleaned:
+        raise ValidationError("Cole o link de retorno ou o código (TG-...) recebido do Mercado Livre.")
+
+    if "://" in cleaned or "?" in cleaned or "code=" in cleaned:
+        parsed = urllib.parse.urlparse(cleaned if "://" in cleaned else f"https://dummy.local/?{cleaned.lstrip('?')}")
+        params = urllib.parse.parse_qs(parsed.query)
+        if "error" in params:
+            err_desc = params.get("error_description", params["error"])[0]
+            raise MercadoLivreAPIError(f"Mercado Livre recusou a autorização: {err_desc}")
+        if expected_state:
+            returned_state = params.get("state", [None])[0]
+            if returned_state is not None and returned_state != expected_state:
+                raise ValidationError(
+                    "O código de verificação (state) da URL não confere com esta tentativa. "
+                    "Clique em abrir a autorização novamente e cole o link novo."
+                )
+        code_list = params.get("code")
+        if not code_list or not code_list[0].strip():
+            raise ValidationError("Não foi encontrado o parâmetro 'code=' no link colado.")
+        return code_list[0].strip()
+
+    if any(ch.isspace() for ch in cleaned):
+        raise ValidationError("Código de autorização inválido (contém espaços).")
+    return cleaned
+
+
+class MercadoLivreClient:
+    """Stateless-session REST & OAuth2 client backed by `MercadoLivreConfigStore`."""
+
+    def __init__(
+        self,
+        store: MercadoLivreConfigStore,
+        *,
+        http_request: HttpTransport | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.store = store
+        self.timeout = timeout
+        self._http_request: HttpTransport = http_request or self._default_http_request
+
+    def _default_http_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[int, bytes]:
+        req = urllib.request.Request(url=url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            return int(exc.code), payload
+        except urllib.error.URLError as exc:
+            raise MercadoLivreAPIError(
+                f"Falha de conexão com o Mercado Livre: {exc.reason}"
+            ) from exc
+
+    @staticmethod
+    def _decode_json_error(status_code: int, raw: bytes) -> str:
+        text = raw.decode("utf-8", errors="replace").strip()
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                msg = data.get("message") or data.get("error_description") or data.get("error")
+                if msg:
+                    return f"HTTP {status_code}: {msg}"
+        except json.JSONDecodeError:
+            pass
+        return f"HTTP {status_code}: {text[:240] or 'erro inesperado'}"
+
+    def _post_form_json(self, path: str, form_fields: dict[str, str]) -> dict[str, Any]:
+        encoded = urllib.parse.urlencode(form_fields).encode("utf-8")
+        status_code, body = self._http_request(
+            "POST",
+            f"{ML_API_BASE}{path}",
+            {
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            encoded,
+        )
+        if status_code >= 400:
+            raise MercadoLivreAPIError(
+                self._decode_json_error(status_code, body),
+                status_code=status_code,
+            )
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise MercadoLivreAPIError("Resposta inválida (não JSON) do Mercado Livre.") from exc
+        if not isinstance(parsed, dict):
+            raise MercadoLivreAPIError("Formato inesperado na resposta de autenticação do Mercado Livre.")
+        return parsed
+
+    def start_oauth(self) -> str:
+        """Create PKCE verifier + state, save them, and return the authorization URL."""
+        state = self.store.load()
+        if not state.configured:
+            raise ValidationError(
+                "Salve primeiro App ID, Client Secret e URL de redirecionamento (HTTPS) do aplicativo."
+            )
+        assert state.client_id and state.redirect_uri
+        verifier, challenge = generate_pkce_pair()
+        oauth_state = secrets.token_urlsafe(24)
+        self.store.update(pkce_verifier=verifier, oauth_state=oauth_state)
+        return build_authorization_url(
+            client_id=state.client_id,
+            redirect_uri=state.redirect_uri,
+            code_challenge=challenge,
+            state=oauth_state,
+        )
+
+    def exchange_code(self, code_or_url: str, *, state_param: str | None = None) -> MercadoLivreState:
+        """Exchange an authorization code (or full callback URL) for OAuth tokens and seller profile."""
+        cfg = self.store.load()
+        if not cfg.configured:
+            raise ValidationError("Configure App ID, Client Secret e URL de redirecionamento primeiro.")
+        assert cfg.client_id and cfg.client_secret and cfg.redirect_uri
+
+        if state_param is not None and cfg.oauth_state and state_param != cfg.oauth_state:
+            raise ValidationError(
+                "O estado de segurança (state) da autorização não confere. Tente conectar novamente."
+            )
+
+        code = extract_code_from_input(code_or_url, expected_state=cfg.oauth_state)
+        form = {
+            "grant_type": "authorization_code",
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+            "code": code,
+            "redirect_uri": cfg.redirect_uri,
+        }
+        if cfg.pkce_verifier:
+            form["code_verifier"] = cfg.pkce_verifier
+
+        token_data = self._post_form_json("/oauth/token", form)
+        access_token = str(token_data.get("access_token") or "").strip()
+        refresh_token = str(token_data.get("refresh_token") or "").strip()
+        expires_in = int(token_data.get("expires_in") or 21600)
+        if not access_token or not refresh_token:
+            raise MercadoLivreAPIError("O Mercado Livre não retornou access_token/refresh_token válidos.")
+
+        expires_at = (datetime.now(SAO_PAULO_TZ) + timedelta(seconds=expires_in)).isoformat()
+        self.store.update(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_expires_at=expires_at,
+            pkce_verifier=None,
+            oauth_state=None,
+            last_sync_error=None,
+        )
+
+        me = self.get_me()
+        seller_id = str(me.get("id") or token_data.get("user_id") or "").strip()
+        if not seller_id:
+            raise MercadoLivreAPIError("Não foi possível identificar o ID do vendedor em /users/me.")
+        seller_nickname = str(me.get("nickname") or f"Vendedor {seller_id}").strip()
+        return self.store.update(
+            seller_id=seller_id,
+            seller_nickname=seller_nickname,
+        )
+
+    def refresh_tokens(self) -> MercadoLivreState:
+        """Refresh access and rotated refresh tokens immediately."""
+        cfg = self.store.load()
+        if not cfg.configured or not cfg.refresh_token:
+            raise MercadoLivreAPIError("Conta do Mercado Livre não conectada ou sem refresh_token.")
+        assert cfg.client_id and cfg.client_secret
+
+        token_data = self._post_form_json(
+            "/oauth/token",
+            {
+                "grant_type": "refresh_token",
+                "client_id": cfg.client_id,
+                "client_secret": cfg.client_secret,
+                "refresh_token": cfg.refresh_token,
+            },
+        )
+        access_token = str(token_data.get("access_token") or "").strip()
+        refresh_token = str(token_data.get("refresh_token") or cfg.refresh_token).strip()
+        expires_in = int(token_data.get("expires_in") or 21600)
+        if not access_token:
+            raise MercadoLivreAPIError("Falha ao renovar access_token do Mercado Livre.")
+
+        expires_at = (datetime.now(SAO_PAULO_TZ) + timedelta(seconds=expires_in)).isoformat()
+        return self.store.update(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_expires_at=expires_at,
+        )
+
+    def ensure_valid_access_token(self) -> str:
+        """Return a valid bearer token, refreshing proactively when within 5 minutes of expiry."""
+        cfg = self.store.load()
+        if not cfg.access_token:
+            if cfg.refresh_token and cfg.configured:
+                cfg = self.refresh_tokens()
+            else:
+                raise MercadoLivreAPIError("Conta do Mercado Livre não está conectada.")
+
+        needs_refresh = False
+        if not cfg.token_expires_at:
+            needs_refresh = bool(cfg.refresh_token)
+        else:
+            try:
+                exp_dt = ensure_aware_sao_paulo(cfg.token_expires_at)
+                if exp_dt <= datetime.now(SAO_PAULO_TZ) + timedelta(minutes=5):
+                    needs_refresh = True
+            except ValueError:
+                needs_refresh = bool(cfg.refresh_token)
+
+        if needs_refresh and cfg.refresh_token:
+            cfg = self.refresh_tokens()
+
+        assert cfg.access_token
+        return cfg.access_token
+
+    def _api_get_json(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        retry_on_401: bool = True,
+    ) -> Any:
+        token = self.ensure_valid_access_token()
+        url = f"{ML_API_BASE}{path}"
+        if params:
+            encoded = urllib.parse.urlencode(
+                [(k, str(v)) for k, v in params.items() if v is not None]
+            )
+            if encoded:
+                url = f"{url}?{encoded}"
+
+        status_code, body = self._http_request(
+            "GET",
+            url,
+            {
+                "Accept": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            None,
+        )
+        if status_code == 401 and retry_on_401:
+            self.refresh_tokens()
+            return self._api_get_json(path, params=params, retry_on_401=False)
+
+        if status_code >= 400:
+            raise MercadoLivreAPIError(
+                self._decode_json_error(status_code, body),
+                status_code=status_code,
+            )
+        try:
+            return json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise MercadoLivreAPIError(f"Resposta não JSON em {path}.") from exc
+
+    def get_me(self) -> dict[str, Any]:
+        """Fetch authenticated seller profile (`GET /users/me`)."""
+        data = self._api_get_json("/users/me")
+        if not isinstance(data, dict):
+            raise MercadoLivreAPIError("Formato inesperado em /users/me.")
+        return data
+
+    def search_orders(
+        self,
+        seller_id: str,
+        *,
+        date_from_iso: str,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Paginate seller orders created since `date_from_iso`."""
+        all_orders: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = self._api_get_json(
+                "/orders/search",
+                params={
+                    "seller": seller_id,
+                    "order.date_created.from": date_from_iso,
+                    "sort": "date_desc",
+                    "limit": limit,
+                    "offset": offset,
+                },
+            )
+            results = page.get("results") if isinstance(page, dict) else None
+            if not isinstance(results, list) or not results:
+                break
+            all_orders.extend(r for r in results if isinstance(r, dict))
+            paging = page.get("paging") if isinstance(page, dict) else {}
+            total = int((paging or {}).get("total") or 0)
+            offset += len(results)
+            if offset >= total or len(results) < limit:
+                break
+        return all_orders
+
+    def get_shipment(self, shipping_id: str | int) -> dict[str, Any]:
+        """Fetch shipment logistics & delivery status (`GET /shipments/{id}`)."""
+        data = self._api_get_json(f"/shipments/{shipping_id}")
+        if not isinstance(data, dict):
+            raise MercadoLivreAPIError(f"Formato inesperado em /shipments/{shipping_id}.")
+        return data
+
+    def list_seller_item_ids(self, seller_id: str) -> list[str]:
+        """List active and paused listing IDs (`MLB...`) for the seller."""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for status in ("active", "paused"):
+            offset = 0
+            limit = 50
+            while True:
+                page = self._api_get_json(
+                    f"/users/{seller_id}/items/search",
+                    params={"status": status, "limit": limit, "offset": offset},
+                )
+                results = page.get("results") if isinstance(page, dict) else None
+                if not isinstance(results, list) or not results:
+                    break
+                for item_id in results:
+                    s_id = str(item_id).strip()
+                    if s_id and s_id not in seen:
+                        seen.add(s_id)
+                        ordered.append(s_id)
+                paging = page.get("paging") if isinstance(page, dict) else {}
+                total = int((paging or {}).get("total") or 0)
+                offset += len(results)
+                if offset >= total or len(results) < limit:
+                    break
+        return ordered
+
+    def get_items_details(self, item_ids: list[str]) -> list[dict[str, Any]]:
+        """Batch-fetch item payloads in chunks of 20 (`GET /items?ids=...`)."""
+        details: list[dict[str, Any]] = []
+        for start in range(0, len(item_ids), 20):
+            chunk = item_ids[start : start + 20]
+            if not chunk:
+                continue
+            resp = self._api_get_json("/items", params={"ids": ",".join(chunk)})
+            if not isinstance(resp, list):
+                continue
+            for entry in resp:
+                if isinstance(entry, dict) and entry.get("code") == 200 and isinstance(entry.get("body"), dict):
+                    details.append(entry["body"])
+                elif isinstance(entry, dict) and "id" in entry and "code" not in entry:
+                    details.append(entry)
+        return details
+
+    def get_fulfillment_stock(self, inventory_id: str) -> dict[str, Any]:
+        """Fetch official Fulfillment warehouse breakdown (`GET /inventories/{id}/stock/fulfillment`)."""
+        data = self._api_get_json(f"/inventories/{inventory_id}/stock/fulfillment")
+        if not isinstance(data, dict):
+            raise MercadoLivreAPIError(
+                f"Formato inesperado em /inventories/{inventory_id}/stock/fulfillment."
+            )
+        return data
+
+    def get_user_product_stock(self, user_product_id: str) -> dict[str, Any]:
+        """Fetch multi-location stock (`meli_facility` / `selling_address`) via User Products API."""
+        data = self._api_get_json(f"/user-products/{user_product_id}/stock")
+        if not isinstance(data, dict):
+            raise MercadoLivreAPIError(f"Formato inesperado em /user-products/{user_product_id}/stock.")
+        return data

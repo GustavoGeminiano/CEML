@@ -21,6 +21,13 @@ from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ml_inventory.adapters.mercadolivre import (
+    MercadoLivreAPIError,
+    MercadoLivreClient,
+    MercadoLivreConfigStore,
+    MercadoLivreSyncService,
+)
+from ml_inventory.adapters.mercadolivre.client import HttpTransport
 from ml_inventory.adapters.spreadsheets.xlsx_export import export_stock_workbook_bytes
 from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
 from ml_inventory.adapters.sqlite.migrations import migrate_database
@@ -45,7 +52,11 @@ from ml_inventory.domain.models import (
     ParsedVendasBrReport,
     ShipmentItemInput,
 )
-from ml_inventory.domain.normalization import SAO_PAULO_TZ, parse_portuguese_datetime_sao_paulo
+from ml_inventory.domain.normalization import (
+    SAO_PAULO_TZ,
+    ensure_aware_sao_paulo,
+    parse_portuguese_datetime_sao_paulo,
+)
 
 _MOV_LABELS = {
     TipoMovimentacao.ABERTURA.value: "Abertura",
@@ -199,6 +210,7 @@ def create_app(
     primary_backup_dir: str | Path | None = None,
     run_startup_tasks: bool = True,
     modo_base: str | ModoBase | None = None,
+    ml_http_transport: HttpTransport | None = None,
 ) -> FastAPI:
     """Create and configure the local FastAPI application for a SQLite database."""
     db_path_obj = Path(db_path)
@@ -207,8 +219,15 @@ def create_app(
         if primary_backup_dir is not None
         else db_path_obj.parent / "backups"
     )
+    ml_config_path = db_path_obj.parent / "ml_integration.json"
     resource_dir = resolve_web_resource_dir()
     write_lock = asyncio.Lock()
+
+    def _ml_services() -> tuple[MercadoLivreConfigStore, MercadoLivreClient, MercadoLivreSyncService]:
+        store = MercadoLivreConfigStore(ml_config_path)
+        client = MercadoLivreClient(store, http_request=ml_http_transport)
+        sync = MercadoLivreSyncService(db_path_obj, client, store)
+        return store, client, sync
 
     async def automatic_backups() -> None:
         backup = BackupService(db_path_obj, primary_backup_dir=backup_dir_obj)
@@ -226,6 +245,44 @@ def create_app(
                     logging.getLogger("ml_inventory.launcher").exception("Falha no backup automático")
             await asyncio.sleep(3600)
 
+    async def automatic_ml_sync() -> None:
+        await asyncio.sleep(5)
+        while True:
+            sleep_seconds = 1800
+            try:
+                store, _, sync_svc = _ml_services()
+                ml_state = await run_in_threadpool(store.load)
+                interval_mins = max(5, int(ml_state.sync_interval_minutes or 30))
+                sleep_seconds = interval_mins * 60
+                if ml_state.connected and ml_state.auto_sync_enabled:
+                    is_due = True
+                    if ml_state.last_sync_at:
+                        try:
+                            last_dt = ensure_aware_sao_paulo(ml_state.last_sync_at)
+                            elapsed = (datetime.now(SAO_PAULO_TZ) - last_dt).total_seconds()
+                            is_due = elapsed >= (interval_mins * 60)
+                        except ValueError:
+                            is_due = True
+                    if is_due:
+                        async with write_lock:
+                            try:
+                                await run_in_threadpool(sync_svc.sync_all)
+                            except (InventoryError, OSError, ValueError) as exc:
+                                logging.getLogger("ml_inventory.launcher").warning(
+                                    "Falha na sincronização automática do Mercado Livre: %s", exc
+                                )
+                                try:
+                                    await run_in_threadpool(
+                                        store.update,
+                                        last_sync_status="erro",
+                                        last_sync_error=str(exc),
+                                    )
+                                except OSError:
+                                    pass
+            except (InventoryError, OSError, ValueError):
+                logging.getLogger("ml_inventory.launcher").exception("Erro no ciclo de sincronização ML")
+            await asyncio.sleep(sleep_seconds)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if not run_startup_tasks:
@@ -235,12 +292,16 @@ def create_app(
         if modo_base is not None:
             await run_in_threadpool(InventoryService(db_path_obj).ensure_initial_modo_base, modo_base)
         worker = asyncio.create_task(automatic_backups())
+        ml_worker = asyncio.create_task(automatic_ml_sync())
         try:
             yield
         finally:
             worker.cancel()
+            ml_worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+            with suppress(asyncio.CancelledError):
+                await ml_worker
 
     app = FastAPI(
         title="Controle de Estoque ML & Full", lifespan=lifespan,
@@ -269,6 +330,7 @@ def create_app(
 
     app.state.db_path = db_path_obj
     app.state.primary_backup_dir = backup_dir_obj
+    app.state.ml_config_path = ml_config_path
     app.state.preview_store = _StagedPreviewStore()
 
     def _services() -> tuple[InventoryService, ImportService, BackupService]:
@@ -290,6 +352,8 @@ def create_app(
     ) -> dict[str, Any]:
         cfg = inv.get_config()
         open_count = len(inv.list_pendencias(StatusPendencia.ABERTA))
+        ml_store, _, _ = _ml_services()
+        ml_status = ml_store.get_public_status()
         return {
             "request": request,
             "active_nav": active_nav,
@@ -297,6 +361,8 @@ def create_app(
             "open_pendencias_count": open_count,
             "abertura_em": cfg.get("abertura_em"),
             "modo_base": cfg.get("modo_base") or ModoBase.REAL.value,
+            "ml_status": ml_status,
+            "ml_connected": bool(ml_status.get("connected")),
             "now_local": _now_local_input(),
             "ok_msg": ok_msg or request.query_params.get("ok"),
             "warn_msg": warn_msg or request.query_params.get("warn"),
@@ -1155,6 +1221,63 @@ def create_app(
         except (InventoryError, ValueError) as exc:
             return _render_contagem(request, error_msg=str(exc), status_code=400)
 
+    @app.post("/contagem/lote")
+    async def contagem_lote_submit(request: Request) -> Response:
+        inv, _, _ = _services()
+        form = await request.form()
+        raw_dt = str(form.get("ocorrido_em", "")).strip()
+        motivo = str(form.get("motivo", "")).strip() or "Conferência da manhã"
+        raw_pids = form.getlist("lote_produto_id")
+
+        try:
+            dt = (
+                _parse_form_datetime(raw_dt, field_label="Data/hora da conferência")
+                if raw_dt
+                else datetime.now(SAO_PAULO_TZ)
+            )
+            current_balances = {
+                entry["product"].id: entry["balance"].fisico
+                for entry in inv.list_stock_overview()
+            }
+            parsed_updates: list[tuple[int, int]] = []
+            unchanged = 0
+            for raw_pid in raw_pids:
+                pid = _parse_positive_int(str(raw_pid), field_label="Peça")
+                if pid not in current_balances:
+                    continue
+                raw_qty = str(form.get(f"lote_qtd_{pid}", "")).strip()
+                if not raw_qty:
+                    unchanged += 1
+                    continue
+                counted = _parse_non_negative_int(raw_qty, field_label="Contado hoje em casa")
+                if counted == current_balances[pid]:
+                    unchanged += 1
+                    continue
+                parsed_updates.append((pid, counted))
+
+            for pid, counted in parsed_updates:
+                inv.record_physical_count(
+                    produto_id=pid,
+                    quantidade_contada=counted,
+                    motivo=motivo,
+                    ocorrido_em=dt,
+                )
+
+            if not parsed_updates:
+                return _redirect_with_msg(
+                    "/estoque",
+                    ok="Conferência da manhã salva: nenhuma alteração no estoque de casa.",
+                )
+            return _redirect_with_msg(
+                "/estoque",
+                ok=(
+                    f"Conferência da manhã salva: {len(parsed_updates)} peça(s) atualizada(s), "
+                    f"{unchanged} sem alteração."
+                ),
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_contagem(request, error_msg=str(exc), status_code=400)
+
     @app.post("/configuracoes/abertura")
     async def configuracoes_abertura(request: Request) -> Response:
         inv, _, _ = _services()
@@ -1521,5 +1644,170 @@ def create_app(
             )
         except InventoryError as exc:
             return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Integração Mercado Livre (OAuth2 + PKCE + Sync Automático)
+    # ------------------------------------------------------------------
+
+    def _render_integracao_ml(
+        request: Request,
+        *,
+        auth_url: str | None = None,
+        ok_msg: str | None = None,
+        warn_msg: str | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="mercadolivre",
+            page_title="Conta do Mercado Livre",
+            ok_msg=ok_msg,
+            warn_msg=warn_msg,
+            error_msg=error_msg,
+        )
+        ctx["auth_url"] = auth_url
+        return templates.TemplateResponse(request, "integracao_ml.html", ctx, status_code=status_code)
+
+    @app.get("/integracoes/mercadolivre", response_class=HTMLResponse)
+    def integracao_ml_page(request: Request) -> HTMLResponse:
+        return _render_integracao_ml(request)
+
+    @app.post("/integracoes/mercadolivre/config")
+    def integracao_ml_config(
+        request: Request,
+        client_id: str = Form(...),
+        client_secret: str = Form(""),
+        redirect_uri: str = Form(...),
+        sync_interval_minutes: str = Form("30"),
+        sync_lookback_days: str = Form("14"),
+        auto_sync_enabled: str = Form(""),
+    ) -> Response:
+        store, _, _ = _ml_services()
+        try:
+            cid = client_id.strip()
+            ruri = redirect_uri.strip()
+            if not cid:
+                raise ValidationError("Informe o App ID (Client ID) do aplicativo no Mercado Livre.")
+            if not ruri.startswith("https://"):
+                raise ValidationError(
+                    "A URL de redirecionamento precisa começar com https:// (exigência do Mercado Livre)."
+                )
+            cur = store.load()
+            secret_to_save = client_secret.strip() or cur.client_secret
+            if not secret_to_save:
+                raise ValidationError("Informe a Client Secret do aplicativo no Mercado Livre.")
+            interval = _parse_positive_int(sync_interval_minutes, field_label="Intervalo de sincronização")
+            lookback = _parse_positive_int(sync_lookback_days, field_label="Dias para buscar pedidos")
+            store.update(
+                client_id=cid,
+                client_secret=secret_to_save,
+                redirect_uri=ruri,
+                auto_sync_enabled=(auto_sync_enabled == "1"),
+                sync_interval_minutes=max(5, interval),
+                sync_lookback_days=min(90, lookback),
+            )
+            return _redirect_with_msg(
+                "/integracoes/mercadolivre",
+                ok="Configurações da conta do Mercado Livre salvas com segurança.",
+            )
+        except (InventoryError, OSError, ValueError) as exc:
+            return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/integracoes/mercadolivre/iniciar")
+    def integracao_ml_iniciar(request: Request) -> Response:
+        _, client, _ = _ml_services()
+        try:
+            auth_url = client.start_oauth()
+            return _render_integracao_ml(
+                request,
+                auth_url=auth_url,
+                ok_msg="Link de autorização gerado. Abra a página do Mercado Livre, autorize e cole o retorno abaixo.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
+
+    @app.get("/integracoes/mercadolivre/callback")
+    def integracao_ml_callback(
+        request: Request,
+        code: str = "",
+        state: str = "",
+        error: str = "",
+        error_description: str = "",
+    ) -> Response:
+        _, client, _ = _ml_services()
+        if error:
+            return _render_integracao_ml(
+                request,
+                error_msg=f"Autorização cancelada ou recusada: {error_description or error}",
+                status_code=400,
+            )
+        try:
+            ml_state = client.exchange_code(code, state_param=state or None)
+            return _redirect_with_msg(
+                "/integracoes/mercadolivre",
+                ok=f"Conta {ml_state.seller_nickname} conectada com sucesso!",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/integracoes/mercadolivre/concluir")
+    def integracao_ml_concluir(
+        request: Request,
+        codigo_ou_url: str = Form(...),
+    ) -> Response:
+        _, client, _ = _ml_services()
+        try:
+            ml_state = client.exchange_code(codigo_ou_url)
+            return _redirect_with_msg(
+                "/integracoes/mercadolivre",
+                ok=f"Conta {ml_state.seller_nickname} conectada com sucesso! Agora você já pode sincronizar.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/integracoes/mercadolivre/sincronizar")
+    def integracao_ml_sincronizar(
+        request: Request,
+        redirect_to: str = Form("/integracoes/mercadolivre"),
+    ) -> Response:
+        store, _, sync_svc = _ml_services()
+        safe_redirect = (
+            redirect_to
+            if redirect_to.startswith("/") and not redirect_to.startswith("//")
+            else "/integracoes/mercadolivre"
+        )
+        try:
+            res = sync_svc.sync_all()
+            if res.skipped_sales_no_abertura:
+                return _redirect_with_msg(safe_redirect, warn=res.summary)
+            if res.status == "parcial":
+                return _redirect_with_msg(
+                    safe_redirect,
+                    warn=f"Sincronização parcial: {res.summary}",
+                )
+            if not res.success:
+                return _redirect_with_msg(safe_redirect, err=res.summary)
+            return _redirect_with_msg(
+                safe_redirect,
+                ok=f"Sincronização concluída: {res.summary}",
+            )
+        except (MercadoLivreAPIError, InventoryError, ValueError) as exc:
+            try:
+                store.update(last_sync_status="erro", last_sync_error=str(exc))
+            except OSError:
+                pass
+            return _redirect_with_msg(safe_redirect, err=str(exc))
+
+    @app.post("/integracoes/mercadolivre/desconectar")
+    def integracao_ml_desconectar(request: Request) -> Response:
+        store, _, _ = _ml_services()
+        store.disconnect(clear_app_credentials=False)
+        return _redirect_with_msg(
+            "/integracoes/mercadolivre",
+            ok="Conta do Mercado Livre desconectada.",
+        )
 
     return app

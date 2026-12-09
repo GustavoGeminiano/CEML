@@ -112,14 +112,13 @@ A tela principal deve responder de forma imediata:
 
 ---
 
-## 7. Interface de uso diário (focada no "Jeito 1")
+## 7. Interface de uso diário (limpa, responsiva e focada na rotina da manhã)
 
-Tela inicial direta com 3 ações principais visíveis e horário da última atualização de vendas e do Full:
-- **Importar planilhas** (`Vendas BR` / `Estoque Geral Full`) + fila simples de **Pendências** (vincular anúncios novos ou kits em poucos cliques).
-- **Estoque:** Busca instantânea (HTMX) por modelo, cor ou tamanho. Exibe `Físico`, `Reservado` (com clique para ver os pedidos aguardando envio), `Avariado`, `Disponível em Casa`, `Em Trânsito (Remessas)`, **`Devoluções em Trânsito`** (com clique para abrir os pedidos em devolução e confirmar **"Já chegou"** como **"Chegou certo"** ou **"Chegou com avaria"**, inclusive parcial) e `Full Oficial`. Ao clicar na peça, mostra o card **"Explicação desde a última contagem"** e botão **"Exportar estoque (.xlsx)"**.
-- **Remessas ao Full:** Registrar envio de caixa ao Full, confirmar recebimento (total ou parcial) e encerrar diferenças abertas.
-- **Lançamentos e Contagem:** Entrada de compra de fornecedor, retorno de peça do Full para casa, contagem física ("Contei X peças") e estorno guiado.
-- **Histórico e Backup:** Linha do tempo auditável por peça e status do último backup (local + pasta sincronizada em nuvem, ex.: OneDrive ou Google Drive).
+Interface responsiva com menu recolhível **`☰ Menu`** (separado em *Dia a dia* e *Conta e opções*) e apenas duas ações principais na tela inicial (`Conferir estoque` e `Registrar envio ao Full`), além do atalho de sincronização com a conta do Mercado Livre:
+- **Estoque:** Busca instantânea (HTMX) por modelo, cor ou tamanho, em 6 colunas limpas (e cartões empilhados em telas pequenas): `Peça`, `Em Casa (Disponível)` (com sub-resumo de `Físico`, `Reservado` clicável e `Avariado`), `No Full`, `Indo pro Full`, **`Devoluções em Trânsito`** (clicável para confirmar **"Já chegou"** como **"Chegou certo"** ou **"Chegou com avaria"**) e `Detalhes` ("Explicação desde a última contagem").
+- **Conferência rápida da manhã (`/contagem`):** Formulário em lote para digitar apenas o que mudou no estoque físico de casa em uma única passada.
+- **Conta do Mercado Livre (`/integracoes/mercadolivre`):** Conexão OAuth2 + PKCE uma única vez com busca automática em segundo plano (vendas + estoque oficial do Full) e botão **Sincronizar agora**, mantendo credenciais isoladas em `ml_integration.json` fora do SQLite e dos backups.
+- **Importar planilhas / Pendências / Remessas / Lançamentos / Estorno / Backup:** Acessíveis pelo menu `☰`, mantendo suporte completo a upload manual de `.xlsx` quando necessário.
 
 ---
 
@@ -132,7 +131,8 @@ Tela inicial direta com 3 ações principais visíveis e horário da última atu
 | **3. Remessas, UI Diária e Executável Windows** | Remessas/recebimentos parciais, devoluções/avarias, contagem pelo valor contado, estorno, HTMX, backup rotacionado e `.exe` Windows. | Cenário 10→6 (2 vendidas, 2 enviadas ao Full) e 10→9 no Full validados; `.exe` abre no Windows sem terminal, reabre mesma instância no 2º clique e exporta `.xlsx`. |
 | **4. Piloto Real no Windows** | Contagem física real de abertura (`abertura_em`), configuração da pasta OneDrive/Google Drive para backup e operação assistida. | Restauração de backup validada em base separada com saldos idênticos; vendedora executa importação, conferência de reservas e remessa sozinha. |
 | **5A. Devoluções em Trânsito ("Já chegou")** | Coluna `Devoluções em Trânsito`, painel HTMX/detalhe com botão **"Já chegou"** (`Chegou certo` vs `Chegou com avaria`), recebimento parcial/misto e estorno por recebimento (Schema v4). | Devoluções em aberto aparecem em trânsito; **Chegou certo** reduz o trânsito e soma no **Disponível em Casa**; **Chegou com avaria** reduz o trânsito, marca em **Avariado** e não soma no **Disponível**. |
-| **5B. Auditoria Avançada e Automação** | *Spike* da API oficial do ML (OAuth) vs. EchoFlow; importação opcional de `tabela 3`, `4` e `5`. | Coleta automática alimenta o mesmo fluxo validado da Fase 2/3, exibindo claramente horário da última coleta ou falha. |
+| **5B. UI Limpa/Responsiva e API Oficial do ML** | Menu lateral `☰`, tabela responsiva em 6 colunas, conferência rápida da manhã em lote e conector oficial Mercado Livre (OAuth2 + PKCE, busca automática de pedidos/Full e credenciais isoladas em `ml_integration.json`). | Tela enxuta sem poluição visual; contagem matinal atualiza só peças alteradas; API oficial alimenta o mesmo fluxo validado da Fase 2/3, exibindo horário da última sincronização ou falha. |
+| **5C. Auditoria Avançada (Opcional)** | Importação opcional de `tabela 3`, `4` e `5` ou coleta complementar via EchoFlow caso algum relatório extra seja necessário. | Relatórios complementares integrados sem quebrar a operação diária. |
 
 ### Suíte de testes automatizados obrigatórios (`pytest` em Linux e Windows antes do Piloto)
 1. **Explicação 10 → 6:** Abertura com 10, reserva de 2 em anúncios diferentes do mesmo `PRETO M`, despacho das 2 e envio de 2 ao Full = 6 em casa, 2 vendidas, 2 em trânsito; confirmação de recebimento zera trânsito.

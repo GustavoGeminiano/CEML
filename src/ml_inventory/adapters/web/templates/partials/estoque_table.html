@@ -1,17 +1,14 @@
 {% if rows %}
 <div class="table-wrap">
-  <table>
+  <table class="responsive-table">
     <thead>
       <tr>
-        <th>Peça (Modelo / Cor / Tam.)</th>
-        <th class="num">Físico em Casa</th>
-        <th class="num">Reservado</th>
-        <th class="num">Avariado</th>
-        <th class="num">Disponível em Casa</th>
-        <th class="num">Em Trânsito (Remessas)</th>
+        <th>Peça</th>
+        <th class="num">Em Casa (Disponível)</th>
+        <th class="num">No Full</th>
+        <th class="num">Indo pro Full</th>
         <th class="num">Devoluções em Trânsito</th>
-        <th class="num">Full Oficial (Data/Hora)</th>
-        <th>Ações</th>
+        <th>Detalhes</th>
       </tr>
     </thead>
     <tbody>
@@ -19,54 +16,63 @@
       {% set prod = item.product %}
       {% set bal = item.balance %}
       <tr class="{% if bal.alerta_estoque_negativo %}row-alert{% endif %}">
-        <td>
-          <a href="/produtos/{{ prod.id }}"><strong>{{ prod.nome }}</strong></a><br>
-          <span class="muted">
-            {{ prod.codigo_interno }}
-            {% if prod.modelo %} · {{ prod.modelo }}{% endif %}
-            {% if prod.cor %} · {{ prod.cor }}{% endif %}
-            {% if prod.tamanho %} · {{ prod.tamanho }}{% endif %}
-          </span>
+        <td class="cell-primary" data-label="Peça">
+          <a href="/produtos/{{ prod.id }}"><strong>{{ prod.nome }}</strong></a>
+          <div class="muted">
+            {% if prod.cor %}{{ prod.cor }}{% endif %}
+            {% if prod.tamanho %}{% if prod.cor %} · {% endif %}{{ prod.tamanho }}{% endif %}
+            {% if prod.cor or prod.tamanho %} · {% endif %}{{ prod.codigo_interno }}
+          </div>
         </td>
-        <td class="num">
-          <a href="/produtos/{{ prod.id }}" title="Ver explicação e histórico da peça"><strong>{{ bal.fisico }}</strong></a>
-        </td>
-        <td class="num">
-          {% if bal.reservado > 0 %}
-          <button
-            type="button"
-            class="link-btn"
-            hx-get="/estoque/{{ prod.id }}/reservas"
-            hx-target="#reservas-painel"
-            hx-swap="innerHTML"
-            title="Clique para ver os pedidos aguardando envio"
-          >{{ bal.reservado }}</button>
-          {% else %}
-          <span class="muted">0</span>
-          {% endif %}
-        </td>
-        <td class="num">
-          {% if bal.indisponivel > 0 %}
-          <span class="badge badge-warn">{{ bal.indisponivel }}</span>
-          {% else %}
-          <span class="muted">0</span>
-          {% endif %}
-        </td>
-        <td class="num">
+
+        <td class="num" data-label="Em Casa (Disponível)">
           {% if bal.disponivel < 0 %}
-          <span class="badge badge-danger">{{ bal.disponivel }}</span>
+          <span class="badge badge-danger stock-main-num">{{ bal.disponivel }}</span>
           {% else %}
-          <strong>{{ bal.disponivel }}</strong>
+          <span class="stock-main-num">{{ bal.disponivel }}</span>
+          {% endif %}
+          <div class="stock-submeta">
+            <span>Físico: {{ bal.fisico }}</span>
+            {% if bal.reservado > 0 %}
+            <button
+              type="button"
+              class="link-btn"
+              hx-get="/estoque/{{ prod.id }}/reservas"
+              hx-target="#reservas-painel"
+              hx-swap="innerHTML"
+              title="Clique para ver os pedidos aguardando envio"
+            >Reservado: {{ bal.reservado }}</button>
+            {% endif %}
+            {% if bal.indisponivel > 0 %}
+            <span class="badge badge-warn">Avariado: {{ bal.indisponivel }}</span>
+            {% endif %}
+          </div>
+        </td>
+
+        <td class="num" data-label="No Full">
+          {% if item.full_aptas_venda is not none %}
+            <strong>{{ item.full_aptas_venda }}</strong> apta(s)
+            <div class="muted">
+              {% for date in item.full_reference_dates %}
+                {{ date | fmt_dt }}{% if not loop.last %} / {% endif %}
+              {% endfor %}
+              {% if item.full_a_caminho %} · {{ item.full_a_caminho }} a caminho{% endif %}
+              {% if item.full_nao_aptas %} · {{ item.full_nao_aptas }} não apta(s){% endif %}
+            </div>
+          {% else %}
+            <span class="muted">—</span>
           {% endif %}
         </td>
-        <td class="num">
+
+        <td class="num" data-label="Indo pro Full">
           {% if bal.em_transito_full > 0 %}
           <a href="/remessas" class="badge badge-info">{{ bal.em_transito_full }}</a>
           {% else %}
-          <span class="muted">0</span>
+          <span class="muted">—</span>
           {% endif %}
         </td>
-        <td class="num">
+
+        <td class="num" data-label="Devoluções em Trânsito">
           {% if bal.devolucoes_em_transito > 0 %}
           <button
             type="button"
@@ -74,31 +80,15 @@
             hx-get="/estoque/{{ prod.id }}/devolucoes{% if query %}?q={{ query | urlencode }}{% endif %}"
             hx-target="#devolucoes-painel"
             hx-swap="innerHTML"
-            title="Clique para ver pedidos em devolução e confirmar recebimento"
+            title="Clique para confirmar devoluções que já chegaram"
           >{{ bal.devolucoes_em_transito }}</button>
           {% else %}
-          <span class="muted">0</span>
+          <span class="muted">—</span>
           {% endif %}
         </td>
-        <td class="num">
-          {% if item.full_aptas_venda is not none %}
-            <strong>{{ item.full_aptas_venda }}</strong> apta(s)<br>
-            <span class="muted">
-              {% for date in item.full_reference_dates %}
-                {{ date | fmt_dt }}{% if not loop.last %} / {% endif %}
-              {% endfor %}
-              {% if item.full_a_caminho %} · {{ item.full_a_caminho }} a caminho{% endif %}
-              {% if item.full_nao_aptas %} · {{ item.full_nao_aptas }} não apta(s){% endif %}
-            </span>
-          {% else %}
-            <span class="muted">Sem posição</span>
-          {% endif %}
-        </td>
-        <td>
-          <div class="inline-form">
-            <a href="/produtos/{{ prod.id }}" class="btn btn-sm">Detalhe</a>
-            <a href="/contagem?produto_id={{ prod.id }}" class="btn btn-sm">Contar</a>
-          </div>
+
+        <td data-label="Detalhes">
+          <a href="/produtos/{{ prod.id }}" class="btn btn-sm">Abrir</a>
         </td>
       </tr>
       {% endfor %}
