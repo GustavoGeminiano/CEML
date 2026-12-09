@@ -1,121 +1,143 @@
-# Planejamento do controle de estoque de calças
+# Planejamento Consensual do Controle de Estoque (Mercado Livre + Full)
+
+> **Status:** Plano único consolidado pelo Conselho (Astra, Sol, Neon e Carbon) e alinhado com os requisitos operacionais.
 
 ## 1. Objetivo e escopo
 
-Construir um aplicativo local para acompanhar as calças físicas que a loja mantém em casa, envia ao Mercado Livre Full e vende pelos dois canais de expedição. A tela deve responder quantas peças estão disponíveis, onde estão as demais e quais movimentações explicam a diferença entre duas contagens.
+Construir um aplicativo local em **executável Windows (`.exe`)** — com desenvolvimento e testes do núcleo também rodando no **Linux** — para acompanhar as calças de academia que a loja mantém em casa, envia ao Mercado Livre Fulfillment (Full) e vende pelos dois canais de expedição.
 
-A primeira versão cobre as calças que a vendedora acompanha na aba `ESTOQUE` de `controle-NOVEMB26 .ods`. A aba contém outros tipos de produto, então a migração terá uma seleção explícita das linhas de calças ativas. O aplicativo será usado em um computador Windows. O desenvolvimento e os testes do núcleo também deverão rodar no Linux.
+A tela principal deve responder de forma imediata:
+- Quantas peças estão **físicas**, **reservadas** (vendidas e aguardando envio), **indisponíveis** (avariadas) e **disponíveis** em casa;
+- Quantas estão **em trânsito** para o Full e qual a **última posição oficial no Full**;
+- **O que explica a diferença entre duas contagens** (ex.: *"10 no início − 2 vendas em casa − 2 enviadas ao Full = 6 em casa"*).
 
-O app começa com importação manual, registros feitos pela vendedora e backup local. A integração com o Mercado Livre será de leitura. Custos de armazenagem, precificação, atualização de anúncios, acesso por celular e Power BI ficam para uma eventual expansão.
+### Escopo da V1 (Piloto Enxuto)
+- **Catálogo inicial:** Calças ativas da aba `ESTOQUE` de `controle-NOVEMB26 .ods`, incluindo suporte aos **2 kits vendidos na loja**:
+  1. Kit com **2 calças** (baixa de 2 unidades físicas por venda);
+  2. Kit com **1 calça + 1 faixa fitness** (baixa de 1 calça por venda; a faixa pode ficar fora do escopo de controle ou ser tratada como item acessório sem travar o estoque de calças).
+- **Canais de venda:** Apenas Mercado Livre (Casa e Full). Não há vendas fora do Mercado Livre na V1, mantendo a interface enxuta sem tela de venda avulsa.
+- **Rotina diária ("Jeito 1" — uso ativo de reservas):** A vendedora importa o relatório `Vendas BR` **antes de embalar os pacotes** para saber o que está reservado/separado; a baixa física definitiva ocorre quando uma importação seguinte confirma o despacho (ou via confirmação manual na tela, quando necessário).
+- **Automação e expansão futura:** A V1 opera com importação manual de **2 planilhas principais** (`Vendas BR` e `Estoque Geral do Full`). Conciliação mensal (`tabela 3.xlsx`), triagens (`tabela 4.xlsx`), planejamento de envios (`tabela 5.xlsx`), API oficial do Mercado Livre e EchoFlow ficam para a fase pós-piloto.
+
+---
 
 ## 2. Fontes de dados
 
-| Arquivo | Uso no projeto |
-| --- | --- |
-| `controle-NOVEMB26 .ods`, aba `ESTOQUE` | Catálogo de partida e quantidades de exemplo. O estoque real de abertura virá de uma contagem atualizada. |
-| Relatório `Vendas BR` | Pedidos, itens, quantidades, indicação logística, status e campos de devolução. A exportação pode cobrir datas sobrepostas. |
-| Relatório geral de estoque do Full | Posição oficial por Código ML na data do relatório, incluindo unidades aptas, indisponíveis e a caminho conforme os campos publicados. |
-| `tabela 3.xlsx`, Consolidado de movimentações | Conferência mensal por Código ML a partir dos saldos e totais de vendas, devoluções, avarias, ajustes e outros movimentos. |
-| `tabela 4.xlsx`, `Triages` | Evidência de devolução no Full por pedido e resultado da revisão. Na amostra, a coluna `SKU` representa o Código ML, e há linhas idênticas que exigem conferência. |
-| `tabela 5.xlsx`, Planejamento de envios | Referência para uma tela futura de reposição, com quantidade sugerida e unidades a caminho. |
-| `tabela 1.xlsx` e `tabela 6.xlsx` | Referências para possíveis análises futuras de custos e reembolsos. |
+| Arquivo | Fase | Uso no projeto |
+| --- | --- | --- |
+| `controle-NOVEMB26 .ods` (aba `ESTOQUE`) | V1 (Bootstrap único) | Catálogo de partida via script único de migração (`python-calamine`). O saldo real de abertura virá de uma contagem física atualizada. |
+| Relatório `Vendas BR` (`.xlsx`) | V1 (Diário) | Pedidos, itens, pacotes, quantidades, canal logístico, status e devoluções. Suporta datas sobrepostas sem duplicar baixas. |
+| Relatório geral de estoque do Full (`.xlsx`) | V1 (Diário/Periódico) | Posição oficial datada por `Código ML` (aptas, indisponíveis e a caminho). |
+| `tabela 3.xlsx` (Consolidado de movimentações) | Pós-piloto (Fase 5) | Conferência mensal por `Código ML` (vendas, devoluções, avarias e ajustes). |
+| `tabela 4.xlsx` (`Triages`) | Pós-piloto (Fase 5) | Evidência de devolução no Full por pedido e resultado da revisão. |
+| `tabela 5.xlsx` (Planejamento de envios) | Pós-piloto (Fase 5) | Referência para painel futuro de sugestão de reposição. |
+| `tabela 1.xlsx` e `tabela 6.xlsx` | Futuro | Referências para análises futuras de custos e reembolsos. |
 
-O consolidado mensal mostra movimentos agrupados por produto. Para automatizar recebimentos por remessa, a fonte precisa identificar a remessa, o produto e a quantidade efetivamente recebida. Enquanto essa fonte estiver indisponível, o app oferece confirmação manual.
+---
 
-## 3. Identificação das peças
+## 3. Identificação das peças, múltiplos anúncios e kits
 
-- Criar um produto interno para cada variação física que compartilha o mesmo estoque. Usar modelo, cor e tamanho como atributos. Se duas peças físicas diferentes tiverem o mesmo rótulo de cor e tamanho, cadastrar produtos separados.
-- Vincular os identificadores externos ao produto interno. Um produto pode ter vários anúncios, variações, SKUs da loja e Códigos ML do Full. Preservar os códigos originais para rastrear divergências.
-- Na aba de estoque, ler os blocos de produtos, reconhecer cabeçalhos e subtotais e sinalizar rótulos repetidos e quantidades em branco. Confirmar se repetições representam lotes do mesmo produto ou peças diferentes.
-- Usar primeiro um vínculo confirmado para o anúncio e sua variação ou para o Código ML. Usar o SKU da loja quando o cadastro o identificar de forma inequívoca. Cor, tamanho e título geram sugestões para revisão. Um código desconhecido ou contraditório gera pendência.
-- Permitir marcar anúncios e itens fora do escopo. Diferenciar essa decisão de um anúncio com vínculo em aberto. Depois de revisar um vínculo, permitir reaplicar o item pendente com registro da origem e sem duplicar a importação.
+- **Produto interno físico:** Cada variação física única (modelo, cor e tamanho) tem um cadastro interno compartilhado. Se duas peças físicas diferentes tiverem o mesmo rótulo de cor e tamanho, são cadastradas como produtos separados.
+- **Vínculos externos (`vinculos_externos`):** Um produto físico pode estar ligado a vários anúncios, variações e `Códigos ML`. O vínculo guarda:
+  - `tipo_identificador`: suportando `(anuncio_id, variacao_normalizada)` e `sku_loja` (para os `.xlsx` atuais), `codigo_ml` (para o Full) e `variation_id` (preparado para a API oficial futura);
+  - `fator_quantidade` (padrão `1`; `2` para o kit de 2 calças, ou composição de kit);
+  - `fora_de_escopo` (para ignorar itens que não são calças, como a faixa fitness ou outros produtos da loja).
+- **Preservação e reaplicação:** Os campos brutos originais (anúncio, variação, SKU, Código ML — sem dados pessoais de compradores) ficam salvos nos itens importados e nas pendências, permitindo vincular um anúncio novo em 1 clique e **reaplicar pendências sem reenviar o arquivo**.
+- **Deduplicação no Full:** A posição oficial do Full é sempre agregada por `codigo_ml` único (nunca por anúncio), evitando somar em dobro quando dois anúncios compartilham o mesmo `Código ML`.
 
-O primeiro teste vincula os anúncios de `PRETO M` que usam a mesma peça ao mesmo cadastro. Uma venda em qualquer desses anúncios consome o mesmo estoque em casa quando a origem for a loja. Os Códigos ML do Full continuam identificáveis individualmente para conferência e aparecem agrupados por produto na consulta.
+---
 
 ## 4. Regras de estoque
 
-### Estoque em casa
-
-- **Contagem inicial e ajuste.** A abertura cria saldo com data e hora de referência. Uma contagem posterior gera um ajuste pela diferença, com motivo. Ela mantém o histórico de vendas e transferências.
-- **Entrada de mercadoria.** A chegada de compra soma ao físico em casa na data da entrada.
-- **Pedido da loja.** Um pedido elegível reserva as peças. O disponível para vender é o físico menos as reservas ativas. A confirmação de despacho reduz o físico e encerra a reserva na mesma operação. Mapear os estados efetivamente encontrados nas exportações. Status insuficiente ou contraditório gera pendência.
-- **Cancelamento e devolução.** Antes do despacho, o cancelamento libera a reserva. Após o despacho, a peça volta ao disponível quando for recebida e considerada vendável. Uma devolução avariada fica indisponível e identificada no histórico.
-- **Origem da expedição.** Uma venda Full entra no histórico de vendas do Full. Uma venda da loja segue o fluxo de reserva e despacho local. No relatório de vendas, a origem pode estar na linha principal de um pacote enquanto os itens estão nas linhas seguintes. Identificar a estrutura do pacote, usar as quantidades dos itens e pedir conferência se os campos não permitirem determinar a origem.
+### Estoque em casa (Físico, Reservado, Indisponível e Disponível)
+- **Separação estrita de cálculo:**
+  - A tabela `movimentacoes` registra **apenas alterações do físico em casa** (`ABERTURA`, `ENTRADA_COMPRA`, `VENDA_LOJA_DESPACHO`, `REMESSA_FULL_SAIDA`, `REMESSA_FULL_RETORNO`, `DEVOLUCAO_CASA_OK`, `DEVOLUCAO_AVARIADA`, `RETIRADA_FULL_CASA`, `AJUSTE_CONTAGEM`, `ESTORNO`).
+  - A quantidade **reservada** é derivada diretamente dos `itens_pedido` ativos da loja (`canal = CASA` e `estado_estoque = RESERVADO`), eliminando reservas fantasmas e permitindo listar exatamente quais pedidos estão reservando cada calça.
+  - Fórmula oficial: **`disponível em casa = físico em casa − indisponível em casa − reservado`**.
+- **Regra formal de Data de Corte na Abertura (`abertura_em`):**
+  - Ao iniciar a base real, salva-se o timestamp exato da contagem física (`abertura_em`).
+  - Pedidos importados **anteriores ao corte já despachados** entram apenas no histórico (`sem efeito no saldo`), pois a contagem física já os descontou.
+  - Pedidos **anteriores ao corte ainda não despachados** na hora da contagem abrem como `RESERVADO` e baixam o físico uma única vez quando saírem.
+- **Máquina de estados monotônica e saltos diretos:**
+  - Estados canônicos do item: `RESERVADO -> DESPACHADO -> ENTREGUE -> DEVOLUCAO_ABERTA -> DEVOLVIDO_FINAL` (além de `CANCELADO`).
+  - Como a importação é manual em lote, o motor aceita **salto direto** (`NOVO -> DESPACHADO` em uma única operação transacional).
+  - Se um pedido aparecer pela 1ª vez já como `Cancelado` ou `Devolvido`, o importador verifica evidência de envio prévio: pré-envio tem efeito zero; pós-envio aguarda confirmação física da vendedora; casos ambíguos vão para `pendencias`.
+  - **Confirmação manual vinculada:** Se um relatório for inconclusivo quanto ao despacho, a vendedora pode confirmar o despacho manualmente na pendência; importações futuras reconhecem essa confirmação pela identidade do item sem duplicar a baixa.
+- **Cancelamento, devolução e avaria:**
+  - Cancelamento antes do despacho libera a reserva.
+  - Após o despacho, a peça só volta ao físico disponível após confirmação física de recebimento em boas condições. Devolução avariada aumenta o `indisponível em casa` sem liberar para venda.
+- **Contagem física e estorno:**
+  - Na tela de ajuste, a vendedora informa **quantas peças contou na prateleira** (não o delta `+`/`-`); o app calcula a diferença e exige motivo.
+  - Lançamentos errados são corrigidos por **Estorno** (lançamento compensatório vinculado), mantendo trilha de auditoria.
+  - Se uma saída ocorrer antes do lançamento de uma entrada de compra, o sistema **alerta com destaque** (sem travar o trabalho), registrando divergência para conferência.
 
 ### Remessas ao Full
-
-1. Registrar a remessa com data, referência do Mercado Livre quando disponível, produto, Código ML quando conhecido e quantidade.
-2. Na saída física, reduzir o estoque em casa e abrir a quantidade em trânsito. Antes de efetivar a saída, conferir se há quantidade disponível além das reservas para pedidos.
-3. Registrar recebimentos por item da remessa, inclusive parciais. O recebimento reduz o trânsito acompanhado no app. A posição oficial disponível no Full será atualizada pelo relatório e poderá ser conferida após a próxima importação.
-4. Se uma remessa de 10 tiver 9 recebidas, manter 1 pendente. Encerrar a divergência com o desfecho confirmado, como complemento de recebimento, retorno à loja ou perda. Registrar a data, a quantidade e o motivo. Uma diferença entre relatórios, sozinha, não autoriza atribuir um recebimento a uma remessa.
+1. Na saída física de casa para o Full, reduz-se o estoque em casa e abre-se a quantidade **em trânsito** vinculada à remessa (em transação única).
+2. Recebimentos são registrados por item da remessa (inclusive parciais, limitados ao saldo restante em trânsito).
+3. Se uma remessa de 10 tiver 9 recebidas, 1 unidade permanece pendente até confirmação de recebimento complementar, retorno à loja ou perda registrada com motivo.
+4. **Regra de segurança:** Uma diferença entre relatórios do Full, sozinha, não dá baixa automática em remessa; porém, se um relatório do Full acusar `a_caminho == 0` para um `Código ML` com remessa aberta no app, a tela sugere um atalho para a vendedora confirmar o recebimento.
 
 ### Posição oficial do Full
+- Cada importação do `Estoque Geral do Full` é salva como um **lote datado com abrangência** (`completo` vs. `parcial`).
+- A tela exibe a última posição válida por `codigo_ml` com data/hora de referência. Ausência de um código no relatório só é tratada como zero quando o lote for completo.
+- Vendas e devoluções do Full ficam no histórico apenas para consulta e conciliação — **nunca** são subtraídas de um saldo oficial que já as reflete.
+- A interface **nunca soma** `Trânsito (App)` com `Saldo Full` em um único número enganoso; exibe lado a lado `Disponível em Casa`, `Em Trânsito (Remessas)` e `Disponível no Full (Data/Hora)`.
 
-- Usar a última posição válida do relatório geral para exibir o saldo oficial do Full, com horário de referência. Importar uma posição mais antiga como histórico sem substituir a mais recente. Preservar as categorias do relatório, distinguindo saldo apto, indisponibilidade e quantidades a caminho.
-- Registrar vendas e devoluções com vínculo às fontes para consulta e conciliação. Esses registros explicam a posição oficial e não são reaplicados sobre um saldo que já os inclui. Exibir divergências do consolidado como pendências. Os totais de fechamento são evidência para conciliação, não comprovantes de cada operação.
-- Mostrar o trânsito registrado por remessa e as quantidades a caminho informadas pelo Mercado Livre com a fonte e data de cada número. Evitar somá-los entre si ou tratar uma remessa confirmada como imediatamente vendável.
-- Exibir confirmação de devolução no Full conforme o resultado da triagem. Usar o relatório oficial para determinar o saldo disponível. Um reembolso financeiro, por si só, não confirma a entrada de uma peça no estoque.
+---
 
 ## 5. Arquitetura e modelo de dados
 
-A proposta é usar Python, SQLite e uma interface web local servida no próprio computador e aberta no navegador. A interface pode ser simples, com FastAPI e templates HTML. A leitura pode usar `openpyxl` para XLSX e `odfpy` para ODS. O núcleo das regras fica independente da interface e do formato de importação, para que a API e o EchoFlow possam ser adicionados depois. O servidor local deve ouvir apenas em `127.0.0.1` na primeira versão.
+- **Stack:** Python + FastAPI + Jinja2 + **HTMX servido localmente** (um único `.js` estático, sem Node/npm/build) + SQLite, ouvindo apenas em `127.0.0.1` (porta fixa `8765`).
+- **Leitura de planilhas:** `python-calamine` (lê `.ods` e `.xlsx` com wheels nativas para Windows/Linux e evita bugs de células repetidas do `odfpy`) + `openpyxl` (para exportação de relatórios).
+- **Configuração obrigatória do SQLite:**
+  - `PRAGMA journal_mode = WAL;`
+  - `PRAGMA foreign_keys = ON;`
+  - `PRAGMA busy_timeout = 5000;`
+  - Migrações de schema versionadas via `PRAGMA user_version`, executadas automaticamente **após** backup prévio.
+- **Empacotamento Windows (`.exe`):**
+  - Gerado com PyInstaller (`--noconsole` / sem janela preta de terminal), com verificação de **instância única** (se a vendedora clicar no atalho duas vezes, apenas abre/foca a aba no navegador) e dados persistidos em pasta gravável da usuária (`%LOCALAPPDATA%` ou pasta configurada).
+- **Principais tabelas:** `produtos`, `vinculos_externos`, `kits_componentes`, `pedidos`, `itens_pedido`, `remessas`, `itens_remessa`, `recebimentos`, `movimentacoes`, `posicoes_full` (lotes + saldos por `codigo_ml`), `importacoes`, `pendencias` e `configuracoes` (incluindo `abertura_em` e pasta de backup).
 
-| Estrutura | Conteúdo e regras |
-| --- | --- |
-| `produtos` e `vinculos_externos` | Variações físicas e seus identificadores de origem. Vínculos confirmados têm restrição de unicidade no contexto da fonte. |
-| `pedidos` e `itens_pedido` | Identificação, origem, status e quantidade por item. Guardar a relação com pacote quando houver. |
-| `remessas`, `itens_remessa` e `recebimentos` | Quantidades enviadas, confirmações parciais, diferenças e decisões de encerramento. |
-| `movimentacoes` | Entradas, reservas, despachos, transferências, devoluções e ajustes. Guardar produto, quantidade, data do evento, referência de origem e vínculo ao registro corrigido quando aplicável. |
-| `posicoes_full` e `consolidados_full` | Posições oficiais datadas e totais por período. Manter os Códigos ML para rastrear a origem antes de agregar pelo produto interno. |
-| `importacoes` e `pendencias` | Tipo, data e resultado da importação, referências às linhas relevantes e motivos para revisão. |
-
-Calcular o estoque em casa a partir do histórico e das reservas vigentes. Calcular o trânsito acompanhado a partir das remessas. Consultar o estoque oficial do Full pela posição válida mais recente. Manter quantidades inteiras, chaves estrangeiras e transações que gravem conjuntamente as alterações de uma operação. Corrigir lançamentos por movimentos vinculados e auditáveis. Exibir saldo insuficiente ou divergência importada para conferência, sem zerar valores automaticamente.
+---
 
 ## 6. Fluxo de importação
 
-1. **Reconhecer o arquivo.** Validar abas e cabeçalhos característicos. Tratar cabeçalhos agrupados, espaços em branco, datas em português, células vazias e identificadores tratados como texto. Se o formato mudou, explicar qual campo falta antes de gravar.
-2. **Pré-visualizar.** Mostrar o período, os totais de itens novos, já registrados, fora do escopo e pendentes. Informar a aba e a linha de origem dos erros. Exibir somente os campos necessários ao estoque e deixar CPF, endereço e demais dados de compradores fora da base.
-3. **Identificar cada registro.** Usar o conteúdo do arquivo para reconhecer reenvio idêntico. Para períodos sobrepostos, usar a identidade de cada pedido e item, complementada por anúncio ou variação quando a fonte permitir distingui-los. Se dois itens legítimos não puderem ser distinguidos, preservar ambos para revisão. Aplicar a mesma lógica aos casos ambíguos da triagem de devoluções.
-4. **Aplicar em transação.** Gravar as linhas válidas e a lista de pendências juntas. Para um pedido já conhecido, registrar uma nova transição legítima de status sem repetir reservas ou saídas. Usar a data de geração do relatório e as datas dos eventos para impedir que uma exportação antiga reverta um status mais recente. Reimportar após corrigir um vínculo deve afetar somente os itens ainda não processados.
-5. **Conciliar.** Comparar a posição do Full com as movimentações conhecidas e o consolidado quando houver períodos comparáveis. Mostrar divergências com produto, período e fontes. A aprovação de um ajuste deve ter motivo e rastreabilidade.
+1. **Upload único com auto-detecção:** A vendedora seleciona o `.xlsx` e o sistema detecta automaticamente se é `Vendas BR` ou `Estoque Geral do Full`, validando cabeçalhos antes de gravar.
+2. **Normalização e privacidade:**
+   - Datas em português e timestamps normalizados para `America/Sao_Paulo` (ISO-8601).
+   - Em pacotes/carrinhos no `Vendas BR`, a linha-mãe fornece a logística (Casa vs. Full) para as linhas-filhas e não gera item duplicado.
+   - Campos de comprador (CPF, nome, endereço) são **descartados** antes de gravar no banco.
+3. **Pré-visualização objetiva:** Mostra período detectado, contagens (novos, atualizados, já importados, fora do escopo e pendentes) e botão **"Confirmar importação"**.
+4. **Idempotência e proteção temporal:** Hash do arquivo detecta reenvio idêntico. Em períodos sobrepostos, a identidade do item + ordem monotônica de estados + data efetiva do evento impedem baixas duplicadas ou regressão de status por arquivos antigos.
 
-## 7. Interface de uso diário
+---
 
-| Tela | O que a vendedora faz |
-| --- | --- |
-| Estoque | Busca por produto, cor ou tamanho. Consulta físico, reservado, disponível em casa, trânsito e posição oficial do Full com data da última atualização. |
-| Lançamentos | Registra chegada de mercadoria, ajuste de contagem e retorno de devolução. |
-| Remessas | Registra envio, confirma recebimento parcial ou total e confere diferenças abertas. |
-| Importação e pendências | Seleciona arquivos, revisa vínculos sugeridos e corrige situações que o app não conseguiu classificar. |
-| Histórico e backup | Consulta as movimentações de uma peça e identifica a última cópia de segurança disponível. |
+## 7. Interface de uso diário (focada no "Jeito 1")
+
+Tela inicial direta com 3 ações principais visíveis e horário da última atualização de vendas e do Full:
+- **Importar planilhas** (`Vendas BR` / `Estoque Geral Full`) + fila simples de **Pendências** (vincular anúncios novos ou kits em poucos cliques).
+- **Estoque:** Busca instantânea (HTMX) por modelo, cor ou tamanho. Exibe `Físico`, `Reservado` (com clique para ver os pedidos aguardando envio), `Avariado`, `Disponível em Casa`, `Em Trânsito` e `Full Oficial`. Ao clicar na peça, mostra o card **"Explicação desde a última contagem"** e botão **"Exportar estoque (.xlsx)"**.
+- **Remessas ao Full:** Registrar envio de caixa ao Full, confirmar recebimento (total ou parcial) e encerrar diferenças abertas.
+- **Lançamentos e Contagem:** Entrada de compra de fornecedor, retorno de peça do Full para casa, contagem física ("Contei X peças") e estorno guiado.
+- **Histórico e Backup:** Linha do tempo auditável por peça e status do último backup (local + pasta sincronizada em nuvem, ex.: OneDrive ou Google Drive).
+
+---
 
 ## 8. Ordem de implementação e critérios de aceite
 
 | Fase | Entrega | Critério de aceite |
 | --- | --- | --- |
-| 1. Catálogo e SQLite | Leitor do ODS, seleção das calças e cadastro de vínculos. | Anúncios confirmados de `PRETO M` convergem para o mesmo produto. Subtotais, linhas ambíguas e produtos fora do escopo são tratados explicitamente. |
-| 2. Importação e vendas | Leitor de vendas, histórico, reservas, despachos e posição oficial do Full. | Uma venda local afeta casa. Uma venda Full aparece no histórico do canal correto. Importar arquivos iguais ou sobrepostos não repete baixas. |
-| 3. Remessas e conciliação | Envio, recebimento parcial, devoluções e conferência com os relatórios do Full. | Enviar 10 e receber 9 deixa 1 pendência. Relatório posterior não duplica a entrada, e uma devolução só volta ao disponível conforme confirmação da origem responsável. |
-| 4. Piloto no Windows | Instalação ou iniciador local, interface diária e rotina de backup. | A vendedora consegue operar com uma amostra de calças, consultar o histórico e restaurar uma cópia de teste. A base real começa com contagem e posições atualizadas. |
-| 5. Automação | Coleta pela API ou pelo EchoFlow e registro de falhas de atualização. | Uma nova coleta produz o mesmo resultado da importação manual equivalente. Falhas deixam visíveis o último horário válido e a possibilidade de reimportar. |
+| **1. Fundação, Catálogo e Bootstrap** | Schema SQLite (WAL, FKs, `abertura_em`, kits), núcleo de cálculo e script único de migração do `.ods`. | Anúncios confirmados de `PRETO M` e kits convergem para o mesmo produto físico; subtotais e fora de escopo do `.ods` tratados sem erros. |
+| **2. Motor de Vendas e Posição Full** | Auto-detecção e leitura de `Vendas BR` (pacotes, saltos, corte, reservas) e `Estoque Geral Full` (por `codigo_ml`), fila de pendências. | Vendas locais reservam e baixam no despacho; vendas Full não reduzem casa; reimportações sobrepostas ou antigas não duplicam nem regridem status. |
+| **3. Remessas, UI Diária e Executável Windows** | Remessas/recebimentos parciais, devoluções/avarias, contagem pelo valor contado, estorno, HTMX, backup rotacionado e `.exe` Windows. | Cenário 10→6 (2 vendidas, 2 enviadas ao Full) e 10→9 no Full validados; `.exe` abre no Windows sem terminal, reabre mesma instância no 2º clique e exporta `.xlsx`. |
+| **4. Piloto Real no Windows** | Contagem física real de abertura (`abertura_em`), configuração da pasta OneDrive/Google Drive para backup e operação assistida. | Restauração de backup validada em base separada com saldos idênticos; vendedora executa importação, conferência de reservas e remessa sozinha. |
+| **5. Auditoria Avançada e Automação** | *Spike* da API oficial do ML (OAuth) vs. EchoFlow; importação opcional de `tabela 3`, `4` e `5`. | Coleta automática alimenta o mesmo fluxo validado da Fase 2/3, exibindo claramente horário da última coleta ou falha. |
 
-### Cenários para validar antes do piloto
-
-- Começar com 10 peças em casa. Reservar 2 vendidas por anúncios diferentes da mesma peça, deixando 8 disponíveis. Após o despacho e o envio físico de 2 ao Full, conferir 6 em casa, 2 vendidas e 2 em trânsito. Ao confirmar a remessa, conferir trânsito zerado e validar a disponibilidade no próximo relatório do Full.
-- Importar um pacote com dois produtos expedidos pelo Full, com a origem somente na linha principal. Conferir as duas quantidades e a ausência de baixa em casa.
-- Cancelar antes do despacho e depois do despacho em pedidos distintos. Verificar que o primeiro libera reserva e que o segundo aguarda a confirmação de retorno.
-- Reimportar o mesmo período com um status mais recente, depois importar uma exportação antiga. Conferir que a transição válida é aplicada uma vez e que a versão antiga não a reverte.
-- Importar um SKU desconhecido, uma devolução com linhas idênticas e um relatório fora do formato esperado. Confirmar que os casos ficam rastreáveis e aguardam resolução antes de afetar quantidades.
-- Simular falha durante uma gravação e verificar que a transação não deixa uma venda ou remessa aplicada pela metade. Restaurar um backup em uma base de teste e comparar histórico e saldos.
-
-## 9. Entrada em produção e automação
-
-**Abertura do estoque real.** Confirmar o catálogo com a vendedora, contar o estoque em casa, baixar a posição do Full e identificar o que já estava em trânsito. Registrar o horário de cada fonte e reconciliar o intervalo se as coletas ocorrerem em horários diferentes. Conferir pedidos já reservados ou despachados na data de corte. Fazer backup antes de registrar a abertura e guardar a base do piloto separada da base real.
-
-**Backup e operação.** Criar cópia do SQLite antes de importações em lote e migrações, usando o mecanismo de backup do SQLite para copiar uma base em uso de forma consistente. Definir a pasta de destino com a vendedora. Registrar o horário da última cópia e validar uma restauração antes do uso real.
-
-**API oficial.** Solicitar acesso no DevCenter pela conta vendedora e testar a autorização OAuth com permissões de leitura. Validar com dados reais a cobertura de pedidos, itens, estoque e operações do Full. Proteger credenciais fora do código e da base de desenvolvimento. Sincronizar com intervalos sobrepostos, regras de atualização da fase 2 e registro da última execução bem-sucedida. A conciliação automática por remessa depende de a fonte fornecer a referência do envio e as quantidades recebidas. [Integração própria](https://developers.mercadolivre.com.br/desenvolvimento-in-house) · [Operações do Full](https://developers.mercadolivre.com.br/devcenter/envios-fulfillment)
-
-**EchoFlow como alternativa de coleta.** Se a API estiver indisponível ou cobrir apenas parte do fluxo, usar o EchoFlow para baixar os relatórios já disponíveis no painel. O app importa arquivos completos de uma pasta local pelo mesmo fluxo da importação manual. Falha no download ou sessão expirada aparece como atualização pendente. [EchoFlow](https://github.com/giuliagranado/EchoFlow)
-
-**Primeira entrega de desenvolvimento.** Criar o banco de teste, carregar as variações de calça identificadas na planilha e validar `PRETO M` do cadastro à venda e ao envio para o Full. Isso pode começar com os arquivos atuais. A contagem atualizada será usada na abertura da base real.
+### Suíte de testes automatizados obrigatórios (`pytest` em Linux e Windows antes do Piloto)
+1. **Explicação 10 → 6:** Abertura com 10, reserva de 2 em anúncios diferentes do mesmo `PRETO M`, despacho das 2 e envio de 2 ao Full = 6 em casa, 2 vendidas, 2 em trânsito; confirmação de recebimento zera trânsito.
+2. **Kits:** Venda de kit de 2 calças reduz 2 unidades; venda de kit 1 calça + 1 faixa reduz 1 calça sem erro.
+3. **Corte de abertura (`abertura_em`):** Importação mista com pedido despachado antes do corte (só histórico) e pedido aberto no corte (reserva + baixa única no despacho).
+4. **Salto direto e confirmação manual:** Pedido chegando pela 1ª vez já despachado; despacho confirmado manualmente e depois reconfirmado por `.xlsx` sem duplicar baixa.
+5. **Pacote (carrinho):** Pedido com 2 itens onde só a linha-mãe traz a logística Full/Casa.
+6. **Cancelamento e devolução avariada:** Cancelamento pré-despacho libera reserva; devolução avariada aumenta `físico` e `indisponível` mantendo `disponível` inalterado.
+7. **Proteção temporal, lotes Full e atomicidade:** Relatório antigo não reverte status; relatório Full parcial não zera códigos ausentes; falha no meio da importação faz rollback completo; backup restaurado preserva todos os saldos.
