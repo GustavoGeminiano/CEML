@@ -53,6 +53,7 @@ def export_stock_workbook_bytes(inv: InventoryService) -> bytes:
         "Full A Caminho (Relatório)",
         "Data Posição Full",
         "Alerta Estoque Negativo",
+        "Devoluções em Trânsito",
     ]
     ws.append(headers)
     header_row_idx = ws.max_row
@@ -90,6 +91,7 @@ def export_stock_workbook_bytes(inv: InventoryService) -> bytes:
                 full_ac if full_ac is not None else "",
                 full_ref,
                 "SIM" if bal.alerta_estoque_negativo else "Não",
+                bal.devolucoes_em_transito,
             ]
         )
         if bal.alerta_estoque_negativo:

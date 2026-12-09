@@ -9,6 +9,7 @@
         <th class="num">Avariado</th>
         <th class="num">Disponível em Casa</th>
         <th class="num">Em Trânsito (Remessas)</th>
+        <th class="num">Devoluções em Trânsito</th>
         <th class="num">Full Oficial (Data/Hora)</th>
         <th>Ações</th>
       </tr>
@@ -61,6 +62,20 @@
         <td class="num">
           {% if bal.em_transito_full > 0 %}
           <a href="/remessas" class="badge badge-info">{{ bal.em_transito_full }}</a>
+          {% else %}
+          <span class="muted">0</span>
+          {% endif %}
+        </td>
+        <td class="num">
+          {% if bal.devolucoes_em_transito > 0 %}
+          <button
+            type="button"
+            class="link-btn"
+            hx-get="/estoque/{{ prod.id }}/devolucoes{% if query %}?q={{ query | urlencode }}{% endif %}"
+            hx-target="#devolucoes-painel"
+            hx-swap="innerHTML"
+            title="Clique para ver pedidos em devolução e confirmar recebimento"
+          >{{ bal.devolucoes_em_transito }}</button>
           {% else %}
           <span class="muted">0</span>
           {% endif %}

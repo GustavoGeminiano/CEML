@@ -59,6 +59,8 @@ class SkuRestoreComparison:
     restored_full_referencia: str | None
     matches: bool
     diff_fields: tuple[str, ...]
+    active_devolucoes_em_transito: int | None = None
+    restored_devolucoes_em_transito: int | None = None
 
 
 @dataclass(frozen=True)
@@ -444,6 +446,10 @@ class BackupService:
                         diffs.append(f"avariado ({act_bal.indisponivel} vs {res_bal.indisponivel})")
                     if act_bal.em_transito_full != res_bal.em_transito_full:
                         diffs.append(f"transito ({act_bal.em_transito_full} vs {res_bal.em_transito_full})")
+                    if act_bal.devolucoes_em_transito != res_bal.devolucoes_em_transito:
+                        diffs.append(
+                            f"devolucoes_em_transito ({act_bal.devolucoes_em_transito} vs {res_bal.devolucoes_em_transito})"
+                        )
                     if (act_full_aptas, act_full_nao, act_full_ac, act_full_ref) != (
                         res_full_aptas,
                         res_full_nao,
@@ -478,6 +484,8 @@ class BackupService:
                         restored_full_referencia=res_full_ref,
                         matches=(len(diffs) == 0),
                         diff_fields=tuple(diffs),
+                        active_devolucoes_em_transito=act_bal.devolucoes_em_transito if act_bal else None,
+                        restored_devolucoes_em_transito=res_bal.devolucoes_em_transito if res_bal else None,
                     )
                 )
 

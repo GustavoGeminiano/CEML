@@ -75,6 +75,7 @@ class StockBalance:
     disponivel: int
     em_transito_full: int
     alerta_estoque_negativo: bool
+    devolucoes_em_transito: int = 0
 
 
 @dataclass(frozen=True)

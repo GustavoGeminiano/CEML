@@ -84,7 +84,7 @@
           <option value="">— Selecione o pedido —</option>
           {% for item in eligible_returns %}
           <option value="{{ item.chave_item_externa }}">
-            Venda {{ item.numero_venda }} — {{ item.produto_nome or item.chave_item_externa }} ({{ item.quantidade_pedida }}x, {{ item.estado_estoque }})
+            Venda {{ item.numero_venda }} — {{ item.produto_nome or item.chave_item_externa }} ({% if item.quantidade_recebida > 0 %}saldo {{ item.quantidade_pendente }} de {{ item.quantidade_total_fisica }}{% else %}{{ item.quantidade_total_fisica }}x{% endif %}, {{ item.estado_estoque }})
           </option>
           {% endfor %}
         </select>
@@ -96,8 +96,8 @@
       <div class="form-group">
         <label for="dev_tipo">Condição física recebida</label>
         <select id="dev_tipo" name="tipo_retorno" required>
-          <option value="VENDA_OK">Vendável (boa condição — volta ao disponível)</option>
-          <option value="AVARIADA">Avariada (soma no físico e no avariado, sem liberar venda)</option>
+          <option value="VENDA_OK">Chegou certo (soma no disponível em casa)</option>
+          <option value="AVARIADA">Chegou com avaria (marca como avariada, sem somar no disponível)</option>
         </select>
       </div>
       <div class="form-group">
@@ -138,7 +138,12 @@
           <td><span class="badge badge-muted">{{ m.tipo | fmt_mov_tipo }}</span></td>
           <td class="num"><strong>{{ "%+d"|format(m.delta_fisico) }}</strong></td>
           <td class="num">{{ "%+d"|format(m.delta_indisponivel) if m.delta_indisponivel else "0" }}</td>
-          <td>{{ m.motivo or "—" }}</td>
+          <td>
+            {% if m.numero_venda %}
+            <span class="badge badge-info">Venda {{ m.numero_venda }}</span>
+            {% endif %}
+            {{ m.motivo or "—" }}
+          </td>
         </tr>
         {% endfor %}
       </tbody>

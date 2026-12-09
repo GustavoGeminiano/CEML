@@ -370,6 +370,136 @@ def create_app(
             {"request": request, "product": product, "orders": orders},
         )
 
+    def _devolucoes_panel_ctx(
+        request: Request,
+        inv: InventoryService,
+        *,
+        produto_id: int,
+        query: str = "",
+        panel_ok_msg: str | None = None,
+        panel_error_msg: str | None = None,
+        include_table_oob: bool = False,
+    ) -> dict[str, Any]:
+        product = inv.get_product(produto_id)
+        balance = inv.get_stock_balance(produto_id)
+        orders = inv.list_open_return_orders(produto_id)
+        recent_receipts = inv.list_return_receipts(produto_id=produto_id, limit=10)
+        ctx: dict[str, Any] = {
+            "request": request,
+            "product": product,
+            "balance": balance,
+            "orders": orders,
+            "recent_receipts": recent_receipts,
+            "query": query,
+            "now_local": _now_local_input(),
+            "panel_ok_msg": panel_ok_msg,
+            "panel_error_msg": panel_error_msg,
+            "include_table_oob": include_table_oob,
+        }
+        if include_table_oob:
+            ctx["rows"] = inv.list_stock_overview(query=query or None)
+        return ctx
+
+    @app.get("/estoque/{produto_id}/devolucoes", response_class=HTMLResponse)
+    def estoque_devolucoes_partial(
+        request: Request, produto_id: int, q: str = ""
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        try:
+            ctx = _devolucoes_panel_ctx(request, inv, produto_id=produto_id, query=q)
+        except InventoryError:
+            return HTMLResponse("Peça não encontrada.", status_code=404)
+        return templates.TemplateResponse(request, "partials/devolucoes_modal.html", ctx)
+
+    @app.post("/estoque/{produto_id}/devolucoes/{item_pedido_id}/receber")
+    def estoque_devolucoes_receber(
+        request: Request,
+        produto_id: int,
+        item_pedido_id: int,
+        tipo_retorno: str = Form(""),
+        quantidade: str = Form("1"),
+        ocorrido_em: str = Form(""),
+        motivo: str = Form(""),
+        q: str = Form(""),
+        redirect_to: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        is_htmx = request.headers.get("HX-Request", "").lower() == "true"
+        safe_redirect = (
+            redirect_to
+            if redirect_to.startswith("/") and not redirect_to.startswith("//")
+            else "/estoque"
+        )
+        try:
+            qty = _parse_positive_int(quantidade, field_label="Quantidade")
+            if not tipo_retorno.strip():
+                raise ValidationError("Escolha se a peça chegou certa ou chegou com avaria.")
+            ret_enum = TipoRetorno(tipo_retorno.strip())
+            dt = (
+                _parse_form_datetime(ocorrido_em, field_label="Data/hora do recebimento")
+                if ocorrido_em.strip()
+                else datetime.now(SAO_PAULO_TZ)
+            )
+            item_rec = inv.record_return_receipt(
+                item_pedido_id=item_pedido_id,
+                produto_id=produto_id,
+                tipo_retorno=ret_enum,
+                quantidade=qty,
+                ocorrido_em=dt,
+                motivo=motivo or None,
+            )
+            if ret_enum == TipoRetorno.VENDA_OK:
+                ok_text = (
+                    f"Confirmado: {qty}x chegou certo (+{qty} disponível em casa) — "
+                    f"venda {item_rec.numero_venda}."
+                )
+            else:
+                ok_text = (
+                    f"Confirmado: {qty}x chegou com avaria (registrada em avariado, sem somar no disponível) — "
+                    f"venda {item_rec.numero_venda}."
+                )
+            if not is_htmx:
+                return _redirect_with_msg(safe_redirect, ok=ok_text)
+            ctx = _devolucoes_panel_ctx(
+                request,
+                inv,
+                produto_id=produto_id,
+                query=q,
+                panel_ok_msg=ok_text,
+                include_table_oob=True,
+            )
+            return templates.TemplateResponse(request, "partials/devolucoes_modal.html", ctx)
+        except (InventoryError, ValueError) as exc:
+            if is_htmx:
+                try:
+                    ctx = _devolucoes_panel_ctx(
+                        request,
+                        inv,
+                        produto_id=produto_id,
+                        query=q,
+                        panel_error_msg=str(exc),
+                        include_table_oob=False,
+                    )
+                    return templates.TemplateResponse(
+                        request, "partials/devolucoes_modal.html", ctx, status_code=400
+                    )
+                except InventoryError:
+                    return HTMLResponse(str(exc), status_code=404)
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="estoque",
+                page_title="Erro no recebimento de devolução",
+            )
+            ctx.update(
+                {
+                    "error_title": "Não foi possível registrar o recebimento",
+                    "error_message": str(exc),
+                    "back_url": safe_redirect,
+                }
+            )
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+
     @app.get("/estoque/exportar.xlsx")
     def estoque_exportar_xlsx() -> Response:
         inv, _, _ = _services()
@@ -406,6 +536,7 @@ def create_app(
                 "explanation": explanation,
                 "explanation_text": inv.format_stock_explanation_text(explanation),
                 "reserving_orders": inv.list_reserving_orders(produto_id),
+                "open_return_orders": inv.list_open_return_orders(produto_id),
                 "full_positions": full_positions,
                 "links": links,
                 "movements": inv.list_movements_enriched(produto_id=produto_id, limit=200),

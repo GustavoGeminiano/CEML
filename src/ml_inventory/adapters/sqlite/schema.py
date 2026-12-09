@@ -343,3 +343,39 @@ SCHEMA_V3_STATEMENTS: tuple[str, ...] = (
         CHECK (modo_base IN ('REAL', 'PILOTO_TESTE'))
     """,
 )
+
+SCHEMA_V4_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE itens_pedido_componentes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_pedido_id INTEGER NOT NULL REFERENCES itens_pedido(id) ON DELETE CASCADE,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        quantidade_total INTEGER NOT NULL CHECK (quantidade_total > 0),
+        quantidade_recebida_ok INTEGER NOT NULL DEFAULT 0 CHECK (quantidade_recebida_ok >= 0),
+        quantidade_recebida_avariada INTEGER NOT NULL DEFAULT 0 CHECK (quantidade_recebida_avariada >= 0),
+        CHECK (quantidade_recebida_ok + quantidade_recebida_avariada <= quantidade_total),
+        UNIQUE (item_pedido_id, produto_id)
+    )
+    """,
+    """
+    CREATE INDEX idx_itens_pedido_comp_prod
+        ON itens_pedido_componentes(produto_id, item_pedido_id)
+    """,
+    """
+    CREATE TABLE recebimentos_devolucao (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_pedido_id INTEGER NOT NULL REFERENCES itens_pedido(id) ON DELETE CASCADE,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE RESTRICT,
+        tipo_retorno TEXT NOT NULL CHECK (tipo_retorno IN ('VENDA_OK', 'AVARIADA')),
+        quantidade INTEGER NOT NULL CHECK (quantidade > 0),
+        recebido_em TEXT NOT NULL,
+        motivo TEXT,
+        estornado INTEGER NOT NULL DEFAULT 0 CHECK (estornado IN (0, 1)),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_rec_dev_item
+        ON recebimentos_devolucao(item_pedido_id, produto_id)
+    """,
+)

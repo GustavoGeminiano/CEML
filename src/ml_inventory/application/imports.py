@@ -1116,6 +1116,16 @@ class ImportService:
 
         current_state = EstadoEstoqueItem(existing["estado_estoque"])
         if current_state == EstadoEstoqueItem.DEVOLVIDO_FINAL or (
+            current_state == EstadoEstoqueItem.DEVOLUCAO_ABERTA
+            and row.estado_alvo == EstadoEstoqueItem.DEVOLUCAO_ABERTA
+            and (
+                existing["canal"] != CanalLogistico.CASA.value
+                or bool(existing["fora_de_escopo"])
+                or bool(existing["baixa_despacho_aplicada"])
+                or bool(existing["historico_pre_corte"])
+                or existing["despachado_em"] is not None
+            )
+        ) or (
             row.observado_em
             and any(
                 timestamp and ensure_aware_sao_paulo(row.observado_em) < ensure_aware_sao_paulo(timestamp)

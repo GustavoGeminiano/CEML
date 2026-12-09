@@ -33,6 +33,9 @@
           <td class="num"><strong>{{ "%+d"|format(mov.delta_fisico) }}</strong></td>
           <td class="num">{{ "%+d"|format(mov.delta_indisponivel) if mov.delta_indisponivel else "0" }}</td>
           <td>
+            {% if mov.numero_venda %}
+            <span class="badge badge-info">Venda {{ mov.numero_venda }}</span>
+            {% endif %}
             {{ mov.motivo or "—" }}
             {% if mov.orientacao_estorno %}
             <br><span class="muted">{{ mov.orientacao_estorno }}</span>

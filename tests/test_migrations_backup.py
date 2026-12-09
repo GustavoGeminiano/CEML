@@ -38,6 +38,8 @@ EXPECTED_TABLES = {
     "lotes_posicoes_full",
     "posicoes_full",
     "pendencias",
+    "itens_pedido_componentes",
+    "recebimentos_devolucao",
 }
 
 
@@ -77,7 +79,12 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type='index';"
             ).fetchall()
         }
-        assert {"idx_pendencias_aberta_chave", "idx_lotes_posicoes_full_ref"}.issubset(indexes)
+        assert {
+            "idx_pendencias_aberta_chave",
+            "idx_lotes_posicoes_full_ref",
+            "idx_itens_pedido_comp_prod",
+            "idx_rec_dev_item",
+        }.issubset(indexes)
     finally:
         conn.close()
 
@@ -100,11 +107,19 @@ def test_incremental_v1_to_v2_migration_preserves_data_and_creates_backup(tmp_pa
     assert res_v2.backup_path is not None and res_v2.backup_path.exists()
     assert svc.get_stock_balance(prod.id).fisico == 10
 
-    res_v3 = migrate_database(db_path)
+    res_v3 = migrate_database(db_path, target_version=3)
     assert res_v3.previous_version == 2
-    assert res_v3.current_version == LATEST_SCHEMA_VERSION
+    assert res_v3.current_version == 3
     assert res_v3.applied_versions == (3,)
     assert res_v3.backup_path is not None and res_v3.backup_path.exists()
+    assert svc.get_stock_balance(prod.id).fisico == 10
+    assert svc.get_config()["modo_base"] == "REAL"
+
+    res_v4 = migrate_database(db_path)
+    assert res_v4.previous_version == 3
+    assert res_v4.current_version == LATEST_SCHEMA_VERSION
+    assert res_v4.applied_versions == (4,)
+    assert res_v4.backup_path is not None and res_v4.backup_path.exists()
     assert svc.get_stock_balance(prod.id).fisico == 10
     assert svc.get_config()["modo_base"] == "REAL"
 

@@ -16,8 +16,11 @@ from ml_inventory.adapters.sqlite.schema import (
     SCHEMA_V1_STATEMENTS,
     SCHEMA_V2_STATEMENTS,
     SCHEMA_V3_STATEMENTS,
+    SCHEMA_V4_STATEMENTS,
 )
 from ml_inventory.domain.errors import MigrationError
+from ml_inventory.domain.models import KitComponentSpec
+from ml_inventory.domain.rules import expand_kit_components
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,93 @@ def _apply_v3(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def _apply_v4(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_V4_STATEMENTS:
+        conn.execute(stmt)
+
+    item_rows = conn.execute(
+        """
+        SELECT ip.id, ip.produto_id, ip.quantidade_pedida, ip.fator_quantidade,
+               ip.estado_estoque, ip.tipo_retorno,
+               p.eh_kit, p.controla_estoque, p.fora_de_escopo
+        FROM itens_pedido ip
+        JOIN produtos p ON p.id = ip.produto_id
+        WHERE ip.fora_de_escopo = 0 AND ip.produto_id IS NOT NULL
+        ORDER BY ip.id;
+        """
+    ).fetchall()
+
+    for item in item_rows:
+        eh_kit = bool(item["eh_kit"])
+        comp_specs: list[KitComponentSpec] = []
+        if eh_kit:
+            comp_rows = conn.execute(
+                "SELECT * FROM kits_componentes WHERE kit_produto_id = ? ORDER BY id;",
+                (item["produto_id"],),
+            ).fetchall()
+            comp_specs = [
+                KitComponentSpec(
+                    componente_produto_id=(
+                        int(cr["componente_produto_id"])
+                        if cr["componente_produto_id"] is not None
+                        else None
+                    ),
+                    quantidade=int(cr["quantidade"]),
+                    controla_estoque=bool(cr["controla_estoque"]),
+                    nome_acessorio=cr["nome_acessorio"],
+                )
+                for cr in comp_rows
+            ]
+            if not any(c.controla_estoque and c.componente_produto_id is not None for c in comp_specs):
+                continue
+
+        pairs = expand_kit_components(
+            product_id=int(item["produto_id"]),
+            eh_kit=eh_kit,
+            controla_estoque=bool(item["controla_estoque"]),
+            fora_de_escopo=bool(item["fora_de_escopo"]),
+            components=comp_specs,
+            units=int(item["quantidade_pedida"]),
+            link_factor=int(item["fator_quantidade"]),
+        )
+        for comp_pid, total_qty in pairs:
+            ok_qty = 0
+            av_qty = 0
+            if item["estado_estoque"] == "DEVOLVIDO_FINAL":
+                mov_rows = conn.execute(
+                    """
+                    SELECT m.tipo, COALESCE(SUM(m.delta_fisico), 0) AS qty
+                    FROM movimentacoes m
+                    LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                    WHERE m.referencia_tipo = 'item_pedido'
+                      AND m.referencia_id = ?
+                      AND m.produto_id = ?
+                      AND m.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+                      AND rev.id IS NULL
+                    GROUP BY m.tipo;
+                    """,
+                    (item["id"], comp_pid),
+                ).fetchall()
+                mov_map = {str(mr["tipo"]): max(0, int(mr["qty"])) for mr in mov_rows}
+                if mov_map:
+                    ok_qty = min(total_qty, mov_map.get("DEVOLUCAO_CASA_OK", 0))
+                    av_qty = min(total_qty - ok_qty, mov_map.get("DEVOLUCAO_AVARIADA", 0))
+                elif item["tipo_retorno"] == "AVARIADA":
+                    av_qty = total_qty
+                else:
+                    ok_qty = total_qty
+
+            conn.execute(
+                """
+                INSERT INTO itens_pedido_componentes (
+                    item_pedido_id, produto_id, quantidade_total,
+                    quantidade_recebida_ok, quantidade_recebida_avariada
+                ) VALUES (?, ?, ?, ?, ?);
+                """,
+                (item["id"], comp_pid, total_qty, ok_qty, av_qty),
+            )
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -69,6 +159,11 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         version=3,
         description="Phase 4 database environment mode (REAL vs PILOTO_TESTE)",
         apply=_apply_v3,
+    ),
+    MigrationStep(
+        version=4,
+        description="Phase 5 frozen order components and partial/mixed return receipts",
+        apply=_apply_v4,
     ),
 )
 

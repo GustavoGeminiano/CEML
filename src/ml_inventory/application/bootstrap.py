@@ -226,6 +226,8 @@ def _product_has_history(conn: sqlite3.Connection, produto_id: int) -> bool:
     for table, col in (
         ("movimentacoes", "produto_id"),
         ("itens_pedido", "produto_id"),
+        ("itens_pedido_componentes", "produto_id"),
+        ("recebimentos_devolucao", "produto_id"),
         ("itens_remessa", "produto_id"),
         ("kits_componentes", "componente_produto_id"),
     ):

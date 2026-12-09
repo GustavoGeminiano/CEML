@@ -871,6 +871,7 @@ class InventoryService:
                 ),
             )
             item_id = int(cur.lastrowid)
+            self._freeze_order_item_components_in_conn(conn, item_id)
             if apply_dispatch_now and not item_input.fora_de_escopo:
                 self._apply_dispatch_deduction(
                     conn,
@@ -1120,6 +1121,88 @@ class InventoryService:
         finally:
             conn.close()
 
+    def record_return_receipt(
+        self,
+        *,
+        item_pedido_id: int,
+        produto_id: int,
+        tipo_retorno: TipoRetorno,
+        quantidade: int,
+        ocorrido_em: datetime | str,
+        motivo: str | None = None,
+    ) -> OrderItemRecord:
+        """Confirm full or partial physical return receipt for a specific physical product on an order item."""
+        if quantidade <= 0:
+            raise ValidationError("A quantidade recebida deve ser maior que zero.")
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        now = _now_iso()
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    """
+                    SELECT ip.*, ped.numero_venda
+                    FROM itens_pedido ip
+                    JOIN pedidos ped ON ped.id = ip.pedido_id
+                    WHERE ip.id = ?;
+                    """,
+                    (item_pedido_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Item de pedido {item_pedido_id} não encontrado.")
+                if row["canal"] != CanalLogistico.CASA.value or bool(row["fora_de_escopo"]):
+                    raise StateTransitionError(
+                        "Recebimento de devolução em casa aplica-se apenas a pedidos do canal CASA dentro do escopo."
+                    )
+
+                current = EstadoEstoqueItem(row["estado_estoque"])
+                if current not in (
+                    EstadoEstoqueItem.DESPACHADO,
+                    EstadoEstoqueItem.ENTREGUE,
+                    EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+                ):
+                    raise StateTransitionError(
+                        f"Não é possível registrar recebimento de devolução no estado {current.value}."
+                    )
+
+                self._ensure_order_item_components_in_conn(conn, item_pedido_id)
+                comp_row = conn.execute(
+                    """
+                    SELECT * FROM itens_pedido_componentes
+                    WHERE item_pedido_id = ? AND produto_id = ?;
+                    """,
+                    (item_pedido_id, produto_id),
+                ).fetchone()
+                if comp_row is None:
+                    raise NotFoundError("A peça selecionada não faz parte deste pedido.")
+
+                pending = (
+                    int(comp_row["quantidade_total"])
+                    - int(comp_row["quantidade_recebida_ok"])
+                    - int(comp_row["quantidade_recebida_avariada"])
+                )
+                if quantidade > pending:
+                    raise ValidationError(
+                        f"A quantidade informada ({quantidade}) supera o saldo pendente de devolução ({pending})."
+                    )
+
+                self._apply_component_return_receipt_in_conn(
+                    conn,
+                    item_pedido_id=item_pedido_id,
+                    numero_venda=str(row["numero_venda"]),
+                    produto_id=produto_id,
+                    tipo_retorno=tipo_retorno,
+                    quantidade=quantidade,
+                    occurred_iso=occurred_iso,
+                    motivo=motivo,
+                    now=now,
+                )
+                self._refresh_order_item_return_status(conn, item_pedido_id, occurred_iso, now)
+                return self._fetch_order_item(conn, item_pedido_id)
+        finally:
+            conn.close()
+
     def _confirm_return_in_conn(
         self,
         conn: sqlite3.Connection,
@@ -1132,18 +1215,24 @@ class InventoryService:
         occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
         now = _now_iso()
         row = conn.execute(
-            "SELECT * FROM itens_pedido WHERE chave_item_externa = ?;",
+            """
+            SELECT ip.*, ped.numero_venda
+            FROM itens_pedido ip
+            JOIN pedidos ped ON ped.id = ip.pedido_id
+            WHERE ip.chave_item_externa = ?;
+            """,
             (chave_item_externa,),
         ).fetchone()
         if row is None:
             raise NotFoundError(f"Order item {chave_item_externa!r} not found.")
 
+        item_id = int(row["id"])
         current = EstadoEstoqueItem(row["estado_estoque"])
         if current == EstadoEstoqueItem.DEVOLVIDO_FINAL:
             if row["tipo_retorno"] == tipo_retorno.value:
-                return self._fetch_order_item(conn, int(row["id"]))
+                return self._fetch_order_item(conn, item_id)
             raise StateTransitionError(
-                f"Order item {chave_item_externa!r} already confirmed return as {row['tipo_retorno']}."
+                f"Order item {chave_item_externa!r} already confirmed return as {row['tipo_retorno'] or 'MISTA'}."
             )
 
         if current not in (
@@ -1156,30 +1245,36 @@ class InventoryService:
             )
 
         if row["canal"] == CanalLogistico.CASA.value and not bool(row["fora_de_escopo"]):
-            components = self._expand_order_item_row(conn, row)
-            mov_type = (
-                TipoMovimentacao.DEVOLUCAO_CASA_OK
-                if tipo_retorno == TipoRetorno.VENDA_OK
-                else TipoMovimentacao.DEVOLUCAO_AVARIADA
-            )
-            default_reason = (
-                "Devolução física confirmada em boas condições"
-                if tipo_retorno == TipoRetorno.VENDA_OK
-                else "Devolução física confirmada com avaria"
-            )
-            for comp_pid, qty in components:
-                self._insert_movement(
-                    conn,
-                    produto_id=comp_pid,
-                    tipo=mov_type,
-                    delta_fisico=qty,
-                    delta_indisponivel=qty if tipo_retorno == TipoRetorno.AVARIADA else 0,
-                    quantidade_contada=None,
-                    motivo=normalize_whitespace(motivo) or default_reason,
-                    referencia_tipo="item_pedido",
-                    referencia_id=int(row["id"]),
-                    ocorrido_em=occurred_iso,
+            self._ensure_order_item_components_in_conn(conn, item_id)
+            comp_rows = conn.execute(
+                """
+                SELECT * FROM itens_pedido_componentes
+                WHERE item_pedido_id = ?
+                ORDER BY produto_id;
+                """,
+                (item_id,),
+            ).fetchall()
+            for comp in comp_rows:
+                pending = (
+                    int(comp["quantidade_total"])
+                    - int(comp["quantidade_recebida_ok"])
+                    - int(comp["quantidade_recebida_avariada"])
                 )
+                if pending <= 0:
+                    continue
+                self._apply_component_return_receipt_in_conn(
+                    conn,
+                    item_pedido_id=item_id,
+                    numero_venda=str(row["numero_venda"]),
+                    produto_id=int(comp["produto_id"]),
+                    tipo_retorno=tipo_retorno,
+                    quantidade=pending,
+                    occurred_iso=occurred_iso,
+                    motivo=motivo,
+                    now=now,
+                )
+            self._refresh_order_item_return_status(conn, item_id, occurred_iso, now)
+            return self._fetch_order_item(conn, item_id)
 
         conn.execute(
             """
@@ -1191,9 +1286,151 @@ class InventoryService:
                 updated_at = ?
             WHERE id = ?;
             """,
-            (occurred_iso, tipo_retorno.value, occurred_iso, now, row["id"]),
+            (occurred_iso, tipo_retorno.value, occurred_iso, now, item_id),
         )
-        return self._fetch_order_item(conn, int(row["id"]))
+        return self._fetch_order_item(conn, item_id)
+
+    def _apply_component_return_receipt_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        item_pedido_id: int,
+        numero_venda: str,
+        produto_id: int,
+        tipo_retorno: TipoRetorno,
+        quantidade: int,
+        occurred_iso: str,
+        motivo: str | None,
+        now: str,
+    ) -> int:
+        clean_reason = normalize_whitespace(motivo)
+        rec_cur = conn.execute(
+            """
+            INSERT INTO recebimentos_devolucao (
+                item_pedido_id, produto_id, tipo_retorno, quantidade,
+                recebido_em, motivo, estornado, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?);
+            """,
+            (
+                item_pedido_id,
+                produto_id,
+                tipo_retorno.value,
+                quantidade,
+                occurred_iso,
+                clean_reason or None,
+                now,
+            ),
+        )
+        recebimento_id = int(rec_cur.lastrowid)
+
+        if tipo_retorno == TipoRetorno.VENDA_OK:
+            conn.execute(
+                """
+                UPDATE itens_pedido_componentes
+                SET quantidade_recebida_ok = quantidade_recebida_ok + ?
+                WHERE item_pedido_id = ? AND produto_id = ?;
+                """,
+                (quantidade, item_pedido_id, produto_id),
+            )
+            mov_type = TipoMovimentacao.DEVOLUCAO_CASA_OK
+            default_reason = f"Devolução física confirmada em boas condições (Venda {numero_venda})"
+        else:
+            conn.execute(
+                """
+                UPDATE itens_pedido_componentes
+                SET quantidade_recebida_avariada = quantidade_recebida_avariada + ?
+                WHERE item_pedido_id = ? AND produto_id = ?;
+                """,
+                (quantidade, item_pedido_id, produto_id),
+            )
+            mov_type = TipoMovimentacao.DEVOLUCAO_AVARIADA
+            default_reason = f"Devolução física confirmada com avaria (Venda {numero_venda})"
+
+        self._insert_movement(
+            conn,
+            produto_id=produto_id,
+            tipo=mov_type,
+            delta_fisico=quantidade,
+            delta_indisponivel=quantidade if tipo_retorno == TipoRetorno.AVARIADA else 0,
+            quantidade_contada=None,
+            motivo=clean_reason or default_reason,
+            referencia_tipo="recebimento_devolucao",
+            referencia_id=recebimento_id,
+            ocorrido_em=occurred_iso,
+        )
+        return recebimento_id
+
+    def _refresh_order_item_return_status(
+        self,
+        conn: sqlite3.Connection,
+        item_pedido_id: int,
+        occurred_iso: str,
+        now: str,
+        *,
+        reversal_event_iso: str | None = None,
+    ) -> None:
+        agg = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(quantidade_total), 0) AS total,
+                COALESCE(SUM(quantidade_recebida_ok), 0) AS ok_qty,
+                COALESCE(SUM(quantidade_recebida_avariada), 0) AS av_qty
+            FROM itens_pedido_componentes
+            WHERE item_pedido_id = ?;
+            """,
+            (item_pedido_id,),
+        ).fetchone()
+        total = int(agg["total"]) if agg is not None else 0
+        ok_qty = int(agg["ok_qty"]) if agg is not None else 0
+        av_qty = int(agg["av_qty"]) if agg is not None else 0
+        received = ok_qty + av_qty
+
+        if total > 0 and received >= total:
+            if ok_qty > 0 and av_qty == 0:
+                tipo_val: str | None = TipoRetorno.VENDA_OK.value
+            elif av_qty > 0 and ok_qty == 0:
+                tipo_val = TipoRetorno.AVARIADA.value
+            else:
+                tipo_val = None
+            conn.execute(
+                """
+                UPDATE itens_pedido
+                SET estado_estoque = 'DEVOLVIDO_FINAL',
+                    retorno_confirmado_em = ?,
+                    tipo_retorno = ?,
+                    data_evento_efetivo = ?,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (occurred_iso, tipo_val, occurred_iso, now, item_pedido_id),
+            )
+            return
+
+        if reversal_event_iso is not None and received == 0:
+            conn.execute(
+                """
+                UPDATE itens_pedido
+                SET estado_estoque = 'DEVOLUCAO_ABERTA',
+                    retorno_confirmado_em = NULL,
+                    tipo_retorno = NULL,
+                    data_evento_efetivo = ?,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (reversal_event_iso, now, item_pedido_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE itens_pedido
+                SET estado_estoque = 'DEVOLUCAO_ABERTA',
+                    retorno_confirmado_em = NULL,
+                    tipo_retorno = NULL,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (now, item_pedido_id),
+            )
 
     # ------------------------------------------------------------------
     # Full Shipments & Official Full Snapshots
@@ -2091,20 +2328,43 @@ class InventoryService:
         """List CASA order items eligible for physical return confirmation (`DESPACHADO`, `ENTREGUE`, `DEVOLUCAO_ABERTA`)."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                """
-                SELECT ip.*, ped.numero_venda, ped.data_venda,
-                       p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho
-                FROM itens_pedido ip
-                JOIN pedidos ped ON ped.id = ip.pedido_id
-                LEFT JOIN produtos p ON p.id = ip.produto_id
-                WHERE ip.canal = 'CASA'
-                  AND ip.fora_de_escopo = 0
-                  AND ip.estado_estoque IN ('DESPACHADO', 'ENTREGUE', 'DEVOLUCAO_ABERTA')
-                ORDER BY CASE ip.estado_estoque WHEN 'DEVOLUCAO_ABERTA' THEN 0 ELSE 1 END,
-                         ped.data_venda DESC, ip.id DESC;
-                """
-            ).fetchall()
+            has_comp_table = self._has_table(conn, "itens_pedido_componentes")
+            if has_comp_table:
+                rows = conn.execute(
+                    """
+                    SELECT ip.*, ped.numero_venda, ped.data_venda,
+                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           COALESCE(SUM(ipc.quantidade_total), 0) AS comp_total,
+                           COALESCE(SUM(ipc.quantidade_recebida_ok), 0) AS comp_ok,
+                           COALESCE(SUM(ipc.quantidade_recebida_avariada), 0) AS comp_av
+                    FROM itens_pedido ip
+                    JOIN pedidos ped ON ped.id = ip.pedido_id
+                    LEFT JOIN produtos p ON p.id = ip.produto_id
+                    LEFT JOIN itens_pedido_componentes ipc ON ipc.item_pedido_id = ip.id
+                    WHERE ip.canal = 'CASA'
+                      AND ip.fora_de_escopo = 0
+                      AND ip.estado_estoque IN ('DESPACHADO', 'ENTREGUE', 'DEVOLUCAO_ABERTA')
+                    GROUP BY ip.id
+                    ORDER BY CASE ip.estado_estoque WHEN 'DEVOLUCAO_ABERTA' THEN 0 ELSE 1 END,
+                             ped.data_venda DESC, ip.id DESC;
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ip.*, ped.numero_venda, ped.data_venda,
+                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           0 AS comp_total, 0 AS comp_ok, 0 AS comp_av
+                    FROM itens_pedido ip
+                    JOIN pedidos ped ON ped.id = ip.pedido_id
+                    LEFT JOIN produtos p ON p.id = ip.produto_id
+                    WHERE ip.canal = 'CASA'
+                      AND ip.fora_de_escopo = 0
+                      AND ip.estado_estoque IN ('DESPACHADO', 'ENTREGUE', 'DEVOLUCAO_ABERTA')
+                    ORDER BY CASE ip.estado_estoque WHEN 'DEVOLUCAO_ABERTA' THEN 0 ELSE 1 END,
+                             ped.data_venda DESC, ip.id DESC;
+                    """
+                ).fetchall()
             q_fold = strip_accents(normalize_whitespace(query)).casefold()
             result: list[dict[str, object]] = []
             for r in rows:
@@ -2122,8 +2382,117 @@ class InventoryService:
                     ).casefold()
                     if q_fold not in hay:
                         continue
-                result.append(dict(r))
+                d = dict(r)
+                comp_total = int(d.pop("comp_total", 0) or 0)
+                comp_ok = int(d.pop("comp_ok", 0) or 0)
+                comp_av = int(d.pop("comp_av", 0) or 0)
+                if comp_total == 0:
+                    comp_total = sum(qty for _, qty in self._expand_order_item_row(conn, r))
+                d["quantidade_total_fisica"] = comp_total
+                d["quantidade_recebida"] = comp_ok + comp_av
+                d["quantidade_pendente"] = max(0, comp_total - comp_ok - comp_av)
+                result.append(d)
             return result
+        finally:
+            conn.close()
+
+    def list_open_return_orders(self, produto_id: int) -> list[dict[str, object]]:
+        """Return CASA `DEVOLUCAO_ABERTA` order items with remaining pending physical units of `produto_id`."""
+        conn = self._connect()
+        try:
+            self._fetch_product(conn, produto_id)
+            rows = conn.execute(
+                """
+                SELECT ipc.item_pedido_id,
+                       ipc.produto_id,
+                       ipc.quantidade_total,
+                       ipc.quantidade_recebida_ok,
+                       ipc.quantidade_recebida_avariada,
+                       (ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada) AS quantidade_pendente,
+                       ip.pedido_id,
+                       ip.chave_item_externa,
+                       ip.produto_id AS produto_origem_id,
+                       ip.quantidade_pedida,
+                       ip.fator_quantidade,
+                       ip.pertence_a_kit,
+                       ip.anuncio_id_bruto,
+                       ip.variacao_bruta,
+                       ip.sku_bruto,
+                       ped.numero_venda,
+                       ped.data_venda,
+                       p_orig.codigo_interno AS produto_origem_codigo,
+                       p_orig.nome AS produto_origem_nome,
+                       p_orig.eh_kit AS produto_origem_eh_kit
+                FROM itens_pedido_componentes ipc
+                JOIN itens_pedido ip ON ip.id = ipc.item_pedido_id
+                JOIN pedidos ped ON ped.id = ip.pedido_id
+                LEFT JOIN produtos p_orig ON p_orig.id = ip.produto_id
+                WHERE ipc.produto_id = ?
+                  AND ip.canal = 'CASA'
+                  AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
+                  AND ip.fora_de_escopo = 0
+                  AND (ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada) > 0
+                ORDER BY ped.data_venda DESC, ip.id DESC;
+                """,
+                (produto_id,),
+            ).fetchall()
+            matches: list[dict[str, object]] = []
+            for r in rows:
+                d = dict(r)
+                d["quantidade_recebida"] = int(r["quantidade_recebida_ok"]) + int(
+                    r["quantidade_recebida_avariada"]
+                )
+                d["eh_kit"] = bool(r["pertence_a_kit"]) or bool(r["produto_origem_eh_kit"])
+                matches.append(d)
+            return matches
+        finally:
+            conn.close()
+
+    def list_return_receipts(
+        self,
+        *,
+        produto_id: int | None = None,
+        item_pedido_id: int | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        """List individual return receipts (`recebimentos_devolucao`) with order and reversal state."""
+        conn = self._connect()
+        try:
+            clauses: list[str] = []
+            params: list[object] = []
+            if produto_id is not None:
+                clauses.append("rd.produto_id = ?")
+                params.append(produto_id)
+            if item_pedido_id is not None:
+                clauses.append("rd.item_pedido_id = ?")
+                params.append(item_pedido_id)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT rd.*,
+                       ped.numero_venda,
+                       ip.chave_item_externa,
+                       ip.estado_estoque,
+                       p.codigo_interno,
+                       p.nome AS produto_nome,
+                       m.id AS movimento_id,
+                       rev.id AS estorno_id
+                FROM recebimentos_devolucao rd
+                JOIN itens_pedido ip ON ip.id = rd.item_pedido_id
+                JOIN pedidos ped ON ped.id = ip.pedido_id
+                JOIN produtos p ON p.id = rd.produto_id
+                LEFT JOIN movimentacoes m
+                  ON m.referencia_tipo = 'recebimento_devolucao' AND m.referencia_id = rd.id
+                LEFT JOIN movimentacoes rev
+                  ON rev.estorna_movimentacao_id = m.id
+                {where_sql}
+                ORDER BY rd.recebido_em DESC, rd.id DESC
+                LIMIT ?;
+                """,
+                tuple(params),
+            ).fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 
@@ -2136,14 +2505,41 @@ class InventoryService:
         """List movements with product labels, reversal status, and guided reversal hints."""
         conn = self._connect()
         try:
-            base_sql = """
-                SELECT m.*,
-                       p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
-                       rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo
-                FROM movimentacoes m
-                JOIN produtos p ON p.id = m.produto_id
-                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
-            """
+            has_rd_table = self._has_table(conn, "recebimentos_devolucao")
+            if has_rd_table:
+                base_sql = """
+                    SELECT m.*,
+                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo,
+                           COALESCE(ped_ip.numero_venda, ped_rd.numero_venda) AS numero_venda,
+                           COALESCE(ip_direct.id, ip_rd.id) AS item_pedido_id_ref,
+                           rd.id AS recebimento_devolucao_id
+                    FROM movimentacoes m
+                    JOIN produtos p ON p.id = m.produto_id
+                    LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                    LEFT JOIN itens_pedido ip_direct
+                      ON m.referencia_tipo = 'item_pedido' AND ip_direct.id = m.referencia_id
+                    LEFT JOIN pedidos ped_ip ON ped_ip.id = ip_direct.pedido_id
+                    LEFT JOIN recebimentos_devolucao rd
+                      ON m.referencia_tipo = 'recebimento_devolucao' AND rd.id = m.referencia_id
+                    LEFT JOIN itens_pedido ip_rd ON ip_rd.id = rd.item_pedido_id
+                    LEFT JOIN pedidos ped_rd ON ped_rd.id = ip_rd.pedido_id
+                """
+            else:
+                base_sql = """
+                    SELECT m.*,
+                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo,
+                           ped_ip.numero_venda AS numero_venda,
+                           ip_direct.id AS item_pedido_id_ref,
+                           NULL AS recebimento_devolucao_id
+                    FROM movimentacoes m
+                    JOIN produtos p ON p.id = m.produto_id
+                    LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                    LEFT JOIN itens_pedido ip_direct
+                      ON m.referencia_tipo = 'item_pedido' AND ip_direct.id = m.referencia_id
+                    LEFT JOIN pedidos ped_ip ON ped_ip.id = ip_direct.pedido_id
+                """
             if produto_id is not None:
                 rows = conn.execute(
                     base_sql + " WHERE m.produto_id = ? ORDER BY m.ocorrido_em DESC, m.id DESC LIMIT ?;",
@@ -2169,18 +2565,7 @@ class InventoryService:
                 elif ja_estornada:
                     orientacao = f"Já estornada pelo lançamento #{d['estorno_id']}."
                 elif d["tipo"] == TipoMovimentacao.VENDA_LOJA_DESPACHO.value and d["referencia_tipo"] == "item_pedido":
-                    unrev_ret = conn.execute(
-                        """
-                        SELECT m2.id FROM movimentacoes m2
-                        LEFT JOIN movimentacoes rev2 ON rev2.estorna_movimentacao_id = m2.id
-                        WHERE m2.referencia_tipo = 'item_pedido'
-                          AND m2.referencia_id = ?
-                          AND m2.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
-                          AND rev2.id IS NULL
-                        LIMIT 1;
-                        """,
-                        (d["referencia_id"],),
-                    ).fetchone()
+                    unrev_ret = self._find_unreversed_return_movement(conn, int(d["referencia_id"]))
                     if unrev_ret is not None:
                         pode_estornar = False
                         orientacao = (
@@ -2193,7 +2578,13 @@ class InventoryService:
                     TipoMovimentacao.DEVOLUCAO_CASA_OK.value,
                     TipoMovimentacao.DEVOLUCAO_AVARIADA.value,
                 ):
-                    orientacao = "Ao estornar, o item volta para DEVOLUCAO_ABERTA."
+                    if d["referencia_tipo"] == "recebimento_devolucao":
+                        orientacao = (
+                            "Ao estornar, este recebimento é revertido e o saldo volta para "
+                            "Devoluções em Trânsito (DEVOLUCAO_ABERTA)."
+                        )
+                    else:
+                        orientacao = "Ao estornar, o item volta para DEVOLUCAO_ABERTA."
                 elif d["tipo"] == TipoMovimentacao.REMESSA_FULL_SAIDA.value and d["referencia_tipo"] == "item_remessa":
                     ir = conn.execute(
                         "SELECT remessa_id FROM itens_remessa WHERE id = ?;",
@@ -2405,11 +2796,78 @@ class InventoryService:
         )
         return int(cur.lastrowid)
 
+    def _freeze_order_item_components_in_conn(
+        self, conn: sqlite3.Connection, item_id: int
+    ) -> list[tuple[int, int]]:
+        row = conn.execute("SELECT * FROM itens_pedido WHERE id = ?;", (item_id,)).fetchone()
+        if row is None or bool(row["fora_de_escopo"]) or row["produto_id"] is None:
+            return []
+        product = self._fetch_product(conn, int(row["produto_id"]))
+        components = self._fetch_kit_components(conn, product.id) if product.eh_kit else ()
+        pairs = expand_kit_components(
+            product_id=product.id,
+            eh_kit=product.eh_kit,
+            controla_estoque=product.controla_estoque,
+            fora_de_escopo=product.fora_de_escopo,
+            components=components,
+            units=int(row["quantidade_pedida"]),
+            link_factor=int(row["fator_quantidade"]),
+        )
+        for comp_pid, total_qty in pairs:
+            conn.execute(
+                """
+                INSERT INTO itens_pedido_componentes (
+                    item_pedido_id, produto_id, quantidade_total,
+                    quantidade_recebida_ok, quantidade_recebida_avariada
+                ) VALUES (?, ?, ?, 0, 0)
+                ON CONFLICT(item_pedido_id, produto_id) DO NOTHING;
+                """,
+                (item_id, comp_pid, total_qty),
+            )
+        return pairs
+
+    def _ensure_order_item_components_in_conn(
+        self, conn: sqlite3.Connection, item_id: int
+    ) -> list[tuple[int, int]]:
+        existing = conn.execute(
+            """
+            SELECT produto_id, quantidade_total
+            FROM itens_pedido_componentes
+            WHERE item_pedido_id = ?
+            ORDER BY produto_id;
+            """,
+            (item_id,),
+        ).fetchall()
+        if existing:
+            return [(int(r["produto_id"]), int(r["quantidade_total"])) for r in existing]
+        return self._freeze_order_item_components_in_conn(conn, item_id)
+
+    @staticmethod
+    def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1;",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
     def _expand_order_item_row(
         self, conn: sqlite3.Connection, row: sqlite3.Row
     ) -> list[tuple[int, int]]:
         if bool(row["fora_de_escopo"]) or row["produto_id"] is None:
             return []
+        if "id" in row.keys() and row["id"] is not None and self._has_table(conn, "itens_pedido_componentes"):
+            frozen = conn.execute(
+                """
+                SELECT produto_id, quantidade_total
+                FROM itens_pedido_componentes
+                WHERE item_pedido_id = ?
+                ORDER BY produto_id;
+                """,
+                (row["id"],),
+            ).fetchall()
+            if frozen:
+                return [(int(r["produto_id"]), int(r["quantidade_total"])) for r in frozen]
+
         product = self._fetch_product(conn, int(row["produto_id"]))
         components = self._fetch_kit_components(conn, product.id) if product.eh_kit else ()
         return expand_kit_components(
@@ -2513,11 +2971,82 @@ class InventoryService:
         ).fetchone()
         return int(row["em_transito"])
 
+    def _get_returns_in_transit(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        if not self._has_table(conn, "itens_pedido_componentes"):
+            rows = conn.execute(
+                """
+                SELECT * FROM itens_pedido
+                WHERE canal = 'CASA'
+                  AND estado_estoque = 'DEVOLUCAO_ABERTA'
+                  AND fora_de_escopo = 0;
+                """
+            ).fetchall()
+            total = 0
+            for row in rows:
+                for comp_pid, qty in self._expand_order_item_row(conn, row):
+                    if comp_pid == produto_id:
+                        total += qty
+            return total
+        row = conn.execute(
+            """
+            SELECT COALESCE(
+                SUM(ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada),
+                0
+            ) AS devolucoes_em_transito
+            FROM itens_pedido_componentes ipc
+            JOIN itens_pedido ip ON ip.id = ipc.item_pedido_id
+            WHERE ipc.produto_id = ?
+              AND ip.canal = 'CASA'
+              AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
+              AND ip.fora_de_escopo = 0;
+            """,
+            (produto_id,),
+        ).fetchone()
+        return int(row["devolucoes_em_transito"])
+
+    def _find_unreversed_return_movement(
+        self, conn: sqlite3.Connection, item_pedido_id: int
+    ) -> sqlite3.Row | None:
+        if not self._has_table(conn, "recebimentos_devolucao"):
+            return conn.execute(
+                """
+                SELECT m2.id
+                FROM movimentacoes m2
+                LEFT JOIN movimentacoes rev2 ON rev2.estorna_movimentacao_id = m2.id
+                WHERE m2.referencia_tipo = 'item_pedido'
+                  AND m2.referencia_id = ?
+                  AND m2.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+                  AND rev2.id IS NULL
+                ORDER BY m2.id
+                LIMIT 1;
+                """,
+                (item_pedido_id,),
+            ).fetchone()
+        return conn.execute(
+            """
+            SELECT m2.id
+            FROM movimentacoes m2
+            LEFT JOIN movimentacoes rev2 ON rev2.estorna_movimentacao_id = m2.id
+            LEFT JOIN recebimentos_devolucao rd
+              ON m2.referencia_tipo = 'recebimento_devolucao' AND rd.id = m2.referencia_id
+            WHERE m2.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+              AND rev2.id IS NULL
+              AND (
+                  (m2.referencia_tipo = 'item_pedido' AND m2.referencia_id = ?)
+                  OR (m2.referencia_tipo = 'recebimento_devolucao' AND rd.item_pedido_id = ?)
+              )
+            ORDER BY m2.id
+            LIMIT 1;
+            """,
+            (item_pedido_id, item_pedido_id),
+        ).fetchone()
+
     def _compute_stock_balance(self, conn: sqlite3.Connection, product: Product) -> StockBalance:
         fisico, indisponivel = self._get_physical_totals(conn, product.id)
         reservado = self._get_reserved_total(conn, product.id)
         disponivel = compute_available(fisico, indisponivel, reservado)
         em_transito = self._get_in_transit_full(conn, product.id)
+        devolucoes_em_transito = self._get_returns_in_transit(conn, product.id)
         return StockBalance(
             produto_id=product.id,
             codigo_interno=product.codigo_interno,
@@ -2528,6 +3057,7 @@ class InventoryService:
             disponivel=disponivel,
             em_transito_full=em_transito,
             alerta_estoque_negativo=(fisico < 0 or disponivel < 0),
+            devolucoes_em_transito=devolucoes_em_transito,
         )
 
     def _insert_movement(
@@ -2617,18 +3147,11 @@ class InventoryService:
         if original.tipo == TipoMovimentacao.VENDA_LOJA_DESPACHO and original.referencia_tipo == "item_pedido":
             item_id = original.referencia_id
             # Block if an unreversed return already exists for this order item
-            unreversed_return = conn.execute(
-                """
-                SELECT m.id FROM movimentacoes m
-                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
-                WHERE m.referencia_tipo = 'item_pedido'
-                  AND m.referencia_id = ?
-                  AND m.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
-                  AND rev.id IS NULL
-                LIMIT 1;
-                """,
-                (item_id,),
-            ).fetchone()
+            unreversed_return = (
+                self._find_unreversed_return_movement(conn, int(item_id))
+                if item_id is not None
+                else None
+            )
             if unreversed_return is not None:
                 raise ReversalError(
                     "Cannot reverse dispatch movement while an unreversed return exists for this order item."
@@ -2664,9 +3187,69 @@ class InventoryService:
 
         elif (
             original.tipo in (TipoMovimentacao.DEVOLUCAO_CASA_OK, TipoMovimentacao.DEVOLUCAO_AVARIADA)
+            and original.referencia_tipo == "recebimento_devolucao"
+        ):
+            rec_row = conn.execute(
+                "SELECT * FROM recebimentos_devolucao WHERE id = ?;",
+                (original.referencia_id,),
+            ).fetchone()
+            if rec_row is not None:
+                item_id = int(rec_row["item_pedido_id"])
+                conn.execute(
+                    "UPDATE recebimentos_devolucao SET estornado = 1 WHERE id = ?;",
+                    (rec_row["id"],),
+                )
+                if rec_row["tipo_retorno"] == TipoRetorno.VENDA_OK.value:
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido_componentes
+                        SET quantidade_recebida_ok = MAX(0, quantidade_recebida_ok - ?)
+                        WHERE item_pedido_id = ? AND produto_id = ?;
+                        """,
+                        (int(rec_row["quantidade"]), item_id, int(rec_row["produto_id"])),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido_componentes
+                        SET quantidade_recebida_avariada = MAX(0, quantidade_recebida_avariada - ?)
+                        WHERE item_pedido_id = ? AND produto_id = ?;
+                        """,
+                        (int(rec_row["quantidade"]), item_id, int(rec_row["produto_id"])),
+                    )
+                self._refresh_order_item_return_status(
+                    conn,
+                    item_id,
+                    occurred_iso,
+                    now,
+                    reversal_event_iso=occurred_iso,
+                )
+
+        elif (
+            original.tipo in (TipoMovimentacao.DEVOLUCAO_CASA_OK, TipoMovimentacao.DEVOLUCAO_AVARIADA)
             and original.referencia_tipo == "item_pedido"
         ):
             item_id = original.referencia_id
+            if item_id is not None:
+                qty_mag = abs(int(original.delta_fisico))
+                if original.tipo == TipoMovimentacao.DEVOLUCAO_CASA_OK:
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido_componentes
+                        SET quantidade_recebida_ok = MAX(0, quantidade_recebida_ok - ?)
+                        WHERE item_pedido_id = ? AND produto_id = ?;
+                        """,
+                        (qty_mag, item_id, original.produto_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE itens_pedido_componentes
+                        SET quantidade_recebida_avariada = MAX(0, quantidade_recebida_avariada - ?)
+                        WHERE item_pedido_id = ? AND produto_id = ?;
+                        """,
+                        (qty_mag, item_id, original.produto_id),
+                    )
             other_active_return = conn.execute(
                 """
                 SELECT m.id FROM movimentacoes m

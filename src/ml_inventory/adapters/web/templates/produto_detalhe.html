@@ -46,7 +46,105 @@
       <span class="stat-label">Em Trânsito (Full)</span>
       <span class="stat-val">{{ balance.em_transito_full }}</span>
     </div>
+    <div class="stat-box">
+      <span class="stat-label">Devoluções em Trânsito</span>
+      <span class="stat-val">{{ balance.devolucoes_em_transito }}</span>
+    </div>
   </div>
+</section>
+
+<section class="card" id="devolucoes-em-transito">
+  <h3>Devoluções em trânsito (em casa)</h3>
+  {% if open_return_orders %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>N.º da venda</th>
+          <th>Data</th>
+          <th>Origem</th>
+          <th class="num">Total</th>
+          <th class="num">Recebido</th>
+          <th class="num">Saldo pendente</th>
+          <th>Conferência</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ord in open_return_orders %}
+        <tr>
+          <td><strong>{{ ord.numero_venda }}</strong></td>
+          <td>{{ ord.data_venda | fmt_dt }}</td>
+          <td>
+            {% if ord.eh_kit %}
+              <span class="badge badge-info">Kit</span>
+              {% if ord.produto_origem_nome %}<br><span class="muted">{{ ord.produto_origem_nome }}</span>{% endif %}
+            {% else %}
+              Peça avulsa
+            {% endif %}
+          </td>
+          <td class="num">{{ ord.quantidade_total }}</td>
+          <td class="num">
+            {% if ord.quantidade_recebida > 0 %}
+              {% if ord.quantidade_recebida_ok > 0 %}
+              <span class="badge badge-ok">{{ ord.quantidade_recebida_ok }} OK</span>
+              {% endif %}
+              {% if ord.quantidade_recebida_avariada > 0 %}
+              <span class="badge badge-warn">{{ ord.quantidade_recebida_avariada }} avariada(s)</span>
+              {% endif %}
+            {% else %}
+              <span class="muted">0</span>
+            {% endif %}
+          </td>
+          <td class="num"><strong>{{ ord.quantidade_pendente }}</strong></td>
+          <td>
+            <details>
+              <summary class="btn btn-sm btn-primary" style="list-style: none; display: inline-flex;">Já chegou</summary>
+              <form
+                method="post"
+                action="/estoque/{{ product.id }}/devolucoes/{{ ord.item_pedido_id }}/receber"
+                style="margin-top: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #ffffff;"
+              >
+                <input type="hidden" name="redirect_to" value="/produtos/{{ product.id }}">
+                <div class="inline-form" style="margin-bottom: 8px;">
+                  <label style="font-size: 0.84rem; font-weight: 600;">Qtd.:</label>
+                  <input
+                    type="number"
+                    name="quantidade"
+                    min="1"
+                    max="{{ ord.quantidade_pendente }}"
+                    value="1"
+                    required
+                    style="width: 78px;"
+                  >
+                  <input
+                    type="datetime-local"
+                    name="ocorrido_em"
+                    value="{{ now_local }}"
+                    style="width: 180px;"
+                  >
+                  <input
+                    type="text"
+                    name="motivo"
+                    placeholder="Observação (opcional)"
+                    style="width: 170px;"
+                  >
+                </div>
+                <p class="muted" style="margin: 0 0 8px; font-size: 0.82rem;">Chegou certo soma no Disponível em Casa. Chegou com avaria marca como avariada e não soma no Disponível.</p>
+                <div class="inline-form">
+                  <button type="submit" name="tipo_retorno" value="VENDA_OK" class="btn btn-sm btn-primary">Chegou certo</button>
+                  <button type="submit" name="tipo_retorno" value="AVARIADA" class="btn btn-sm btn-danger">Chegou com avaria</button>
+                </div>
+              </form>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhuma devolução em trânsito pendente para esta peça.</p>
+  {% endif %}
 </section>
 
 <div class="grid-2">
@@ -168,6 +266,9 @@
           <td class="num"><strong>{{ "%+d"|format(mov.delta_fisico) }}</strong></td>
           <td class="num">{{ "%+d"|format(mov.delta_indisponivel) if mov.delta_indisponivel else "0" }}</td>
           <td>
+            {% if mov.numero_venda %}
+            <span class="badge badge-info">Venda {{ mov.numero_venda }}</span>
+            {% endif %}
             {{ mov.motivo or "—" }}
             {% if mov.orientacao_estorno %}
             <br><span class="muted">{{ mov.orientacao_estorno }}</span>

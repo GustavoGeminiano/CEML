@@ -92,7 +92,13 @@ Na tela inicial (**Estoque atual**), use os três botões no topo.
   3. O sistema calcula a diferença sozinho e guarda no histórico da peça.
 
 ### Outros recursos úteis
+- **Devoluções em Trânsito ("Já chegou"):** quando um cliente devolve uma calça comprada da loja (casa), a quantidade a caminho aparece na coluna **Devoluções em Trânsito** na tela de estoque.
+  1. Clique no número azul da coluna **Devoluções em Trânsito** (ou entre no detalhe da peça).
+  2. No pedido devolvido, clique no botão **Já chegou**, confira a quantidade que chegou e escolha uma das duas opções:
+     - **Chegou certo:** tira de trânsito e **soma no Disponível em Casa** (peça pronta para vender de novo).
+     - **Chegou com avaria:** tira de trânsito, marca na coluna **Avariado** e **não soma no Disponível em Casa** (para não vender peça com defeito).
+  3. Se o cliente devolveu mais de 1 peça e chegou só uma parte, informe a quantidade recebida que o restante continua em trânsito até chegar.
 - **Clicar no nome da peça** abre o card **"Explicação desde a última contagem"** (ex.: *10 no início − 2 vendas − 2 envios ao Full = 6 em casa*).
-- **Exportar estoque (`.xlsx`)** no canto superior direito gera uma planilha com o estoque em casa, pedidos reservados e remessas em aberto.
-- **Lançamentos** permite registrar entrada de compra de fornecedor, retirada de peça do Full para casa e devolução física (vendável ou avariada).
+- **Exportar estoque (`.xlsx`)** no canto superior direito gera uma planilha com o estoque em casa, pedidos reservados, devoluções em trânsito e remessas em aberto.
+- **Lançamentos** permite registrar entrada de compra de fornecedor, retirada de peça do Full para casa e devolução física (**Chegou certo** ou **Chegou com avaria**).
 - **Estorno** corrige algum lançamento feito por engano mantendo todo o histórico registrado.

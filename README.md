@@ -8,7 +8,7 @@ She sells fitness pants using both her own stock at home and Mercado Livre Fulfi
 
 - Keep a single source of truth in a local SQLite database instead of overwriting spreadsheet cells.
 - Map multiple Mercado Livre listings/variations (and kits) to the same physical piece of clothing.
-- Track home stock movements separately from Full shipments (in-transit vs. received) and Full's official stock snapshots.
+- Track home stock movements separately from Full shipments (in-transit vs. received), customer returns in transit (with one-click arrival confirmation as sellable or damaged, including partial receipts), and Full's official stock snapshots.
 - Import Mercado Livre exported spreadsheets (`Vendas BR` and Full stock reports) without duplicating orders.
 - Give her a simple local web UI on Windows (packaged as an executable) with automatic local backups.
 
@@ -93,3 +93,4 @@ Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável n
 - **Phase 2 implemented:** Auto-detecting `Vendas BR` / `Estoque Geral Full` `.xlsx` readers (`python-calamine`), PII stripping, read-only preview, transactional import engine, and pending resolution/reapplication queue.
 - **Phase 3 implemented:** Transactional Full shipment UI & manual `a_caminho == 0` receipt suggestions, FastAPI + Jinja2 + vendored HTMX daily UI (stock search, reserving orders drawer, piece explanation/history, `.xlsx` export, purchases, Full withdrawals, returns, physical counts, guided reversals), rotated automatic + secondary-copy SQLite backups & safe restore, single-instance launcher, and PyInstaller `.spec` (`ControleEstoqueML.spec`).
 - **Phase 4 implemented:** Windows CI and standalone executable, separate pilot and real databases, and isolated backup restore validation. [Pilot guide](./GUIA_PILOTO_WINDOWS.md)
+- **Phase 5A implemented:** Customer returns in transit tracking (`Devoluções em Trânsito`) and `"Já chegou"` confirmation (`Chegou certo` vs `Chegou com avaria`, partial/mixed receipts, per-receipt reversal, and schema v4 migration).

@@ -84,6 +84,7 @@
 {% endif %}
 
 <div id="reservas-painel"></div>
+<div id="devolucoes-painel"></div>
 
 <section class="card">
   <form method="get" action="/estoque" class="search-bar">
@@ -112,4 +113,12 @@
     {% include "partials/estoque_table.html" %}
   </div>
 </section>
+<script>
+  document.body.addEventListener("htmx:beforeSwap", function (evt) {
+    if (evt.detail.target && evt.detail.target.id === "devolucoes-painel" && evt.detail.xhr.status === 400) {
+      evt.detail.shouldSwap = true;
+      evt.detail.isError = false;
+    }
+  });
+</script>
 {% endblock %}
