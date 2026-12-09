@@ -20,9 +20,90 @@
   </div>
   <div class="status-pill">
     <span class="label">Cópia secundária (nuvem / outra pasta)</span>
-    <span class="value" style="font-size: 0.88rem; word-break: break-all;">{{ secondary_dir or "Não configurada" }}</span>
+    <span class="value" style="font-size: 0.88rem; word-break: break-all;">
+      {{ secondary_dir or "Não configurada" }}
+      {% if secondary_health.configured %}
+        {% if secondary_health.ok %}
+        <span class="badge badge-ok">Acessível</span>
+        {% else %}
+        <span class="badge badge-danger">Indisponível</span>
+        {% endif %}
+      {% endif %}
+    </span>
+    {% if secondary_health.error %}
+    <div class="muted" style="color: var(--danger); margin-top: 4px;">{{ secondary_health.error }}</div>
+    {% endif %}
   </div>
 </section>
+
+{% if restore_validation %}
+<section class="card" id="resultado-validacao" style="border-color: {% if restore_validation.matches_active_db %}var(--success){% else %}var(--warning){% endif %};">
+  <h2>Validação de restauração isolada (base ativa preservada)</h2>
+  <p>
+    <strong>Arquivo testado:</strong> <code>{{ restore_validation.backup_path.name }}</code> ·
+    <strong>Integridade SQLite:</strong> <span class="badge {% if restore_validation.integrity_ok and restore_validation.foreign_keys_ok %}badge-ok{% else %}badge-danger{% endif %}">{{ "OK" if (restore_validation.integrity_ok and restore_validation.foreign_keys_ok) else "FALHA" }}</span> ·
+    <strong>Confronto com base ativa:</strong> <span class="badge {% if restore_validation.matches_active_db %}badge-ok{% else %}badge-warn{% endif %}">{{ "Idêntico" if restore_validation.matches_active_db else "Divergente" }}</span>
+  </p>
+  <div class="stat-row">
+    <div class="stat-box"><span class="stat-label">SKUs conferidos</span><span class="stat-val">{{ restore_validation.skus_checked }}</span></div>
+    <div class="stat-box"><span class="stat-label">Códigos ML (Full)</span><span class="stat-val">{{ restore_validation.full_codes_checked }}</span></div>
+    <div class="stat-box"><span class="stat-label">Versão do schema</span><span class="stat-val">v{{ restore_validation.migrated_to_version }}</span></div>
+  </div>
+  {% if restore_validation.divergences %}
+  <div class="alert alert-warning">
+    <strong>Diferenças encontradas entre o backup e o estado atual:</strong>
+    <ul style="margin: 6px 0 0;">
+      {% for div in restore_validation.divergences %}
+      <li>{{ div }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if restore_validation.sku_comparisons %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>SKU</th>
+          <th>Peça</th>
+          <th class="num">Físico (Ativo / Backup)</th>
+          <th class="num">Reservado</th>
+          <th class="num">Avariado</th>
+          <th class="num">Trânsito Full</th>
+          <th class="num">Última Posição Full</th>
+          <th>Situação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in restore_validation.sku_comparisons %}
+        <tr {% if not c.matches %}class="row-alert"{% endif %}>
+          <td><code>{{ c.codigo_interno }}</code></td>
+          <td>{{ c.nome }}</td>
+          <td class="num">{{ c.active_fisico if c.active_fisico is not none else "—" }} / {{ c.restored_fisico if c.restored_fisico is not none else "—" }}</td>
+          <td class="num">{{ c.active_reservado if c.active_reservado is not none else "—" }} / {{ c.restored_reservado if c.restored_reservado is not none else "—" }}</td>
+          <td class="num">{{ c.active_indisponivel if c.active_indisponivel is not none else "—" }} / {{ c.restored_indisponivel if c.restored_indisponivel is not none else "—" }}</td>
+          <td class="num">{{ c.active_em_transito if c.active_em_transito is not none else "—" }} / {{ c.restored_em_transito if c.restored_em_transito is not none else "—" }}</td>
+          <td class="num">
+            {{ c.active_full_aptas if c.active_full_aptas is not none else "—" }} / {{ c.restored_full_aptas if c.restored_full_aptas is not none else "—" }}
+            {% if c.restored_full_referencia %}
+            <div class="muted">{{ c.restored_full_referencia | fmt_dt }}</div>
+            {% endif %}
+          </td>
+          <td>
+            {% if c.matches %}
+            <span class="badge badge-ok">Idêntico</span>
+            {% else %}
+            <span class="badge badge-warn">{{ c.diff_fields | join("; ") }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
 
 <div class="grid-2">
   <section class="card">
@@ -79,6 +160,10 @@
           <td>
             <div class="inline-form">
               <a href="/backup/baixar?caminho={{ b.path | urlencode }}" class="btn btn-sm">Baixar</a>
+              <form method="post" action="/backup/validar-restauracao" class="inline-form">
+                <input type="hidden" name="caminho" value="{{ b.path }}">
+                <button type="submit" class="btn btn-sm">Testar restauração</button>
+              </form>
               <form method="post" action="/backup/restaurar" class="inline-form">
                 <input type="hidden" name="caminho" value="{{ b.path }}">
                 <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Restaurar este backup? Um backup de segurança será criado antes.')">
@@ -120,12 +205,18 @@
           <td>{{ b.modified_at | fmt_dt }}</td>
           <td class="num">{{ (b.size_bytes / 1024) | round(1) }} KB</td>
           <td>
-            <form method="post" action="/backup/restaurar" class="inline-form">
-              <input type="hidden" name="caminho" value="{{ b.path }}">
-              <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Restaurar a partir da cópia secundária?')">
-                Restaurar
-              </button>
-            </form>
+            <div class="inline-form">
+              <form method="post" action="/backup/validar-restauracao" class="inline-form">
+                <input type="hidden" name="caminho" value="{{ b.path }}">
+                <button type="submit" class="btn btn-sm">Testar restauração</button>
+              </form>
+              <form method="post" action="/backup/restaurar" class="inline-form">
+                <input type="hidden" name="caminho" value="{{ b.path }}">
+                <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Restaurar a partir da cópia secundária?')">
+                  Restaurar
+                </button>
+              </form>
+            </div>
           </td>
         </tr>
         {% endfor %}

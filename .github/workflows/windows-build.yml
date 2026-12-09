@@ -1,0 +1,115 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies (dev + build)
+        run: uv sync --frozen --extra dev --extra build
+
+      - name: Run full pytest suite on Windows
+        run: uv run --frozen --extra dev --extra build pytest -v
+
+      - name: Build Windows executable with PyInstaller
+        run: |
+          uv run --frozen --extra dev --extra build pyinstaller --noconfirm ControleEstoqueML.spec
+          if (-not (Test-Path "dist\ControleEstoqueML.exe")) {
+            throw "Expected executable dist\ControleEstoqueML.exe was not generated."
+          }
+
+      - name: Smoke test packaged Windows binary
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "smoke_pilot"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $exePath = Resolve-Path "dist\ControleEstoqueML.exe"
+          $launchArgs = @("--no-browser", "--port", "18765", "--data-dir", ('"{0}"' -f $smokeDir))
+          $proc = Start-Process -FilePath $exePath -ArgumentList $launchArgs -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18765/health" -TimeoutSec 2
+                if ($resp.status -eq "ok" -and $resp.app -eq "controle-estoque-ml") {
+                  $ready = $true
+                  break
+                }
+              } catch {
+              }
+            }
+            if (-not $ready) {
+              throw "Smoke test failed: /health did not respond in time."
+            }
+
+            $homeResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/estoque" -UseBasicParsing -TimeoutSec 5
+            if ($homeResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /estoque returned $($homeResp.StatusCode)"
+            }
+
+            $htmxResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/static/htmx.min.js" -UseBasicParsing -TimeoutSec 5
+            if ($htmxResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /static/htmx.min.js returned $($htmxResp.StatusCode)"
+            }
+
+            $exportPath = Join-Path $smokeDir "estoque.xlsx"
+            Invoke-WebRequest -Uri "http://127.0.0.1:18765/estoque/exportar.xlsx" -OutFile $exportPath -TimeoutSec 10
+            $workbook = [System.IO.Compression.ZipFile]::OpenRead($exportPath)
+            try {
+              if (-not $workbook.GetEntry("xl/workbook.xml")) {
+                throw "Smoke test failed: stock export is not a valid XLSX workbook."
+              }
+            } finally {
+              $workbook.Dispose()
+            }
+
+            $second = Start-Process -FilePath $exePath -ArgumentList $launchArgs -PassThru
+            try {
+              if (-not $second.WaitForExit(30000) -or $second.ExitCode -ne 0) {
+                throw "Secondary launch failed to attach and exit successfully."
+              }
+            } finally {
+              if (-not $second.HasExited) {
+                taskkill.exe /PID $second.Id /T /F
+              }
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              taskkill.exe /PID $proc.Id /T /F
+            }
+          }
+
+      - name: Upload Windows bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ControleEstoqueML-windows
+          path: dist/ControleEstoqueML.exe
+          if-no-files-found: error
+          retention-days: 30

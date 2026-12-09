@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -22,10 +23,13 @@ from typing import Callable, Sequence
 import uvicorn
 
 from ml_inventory.adapters.web.app import create_app
-from ml_inventory.adapters.web.paths import resolve_data_dir, resolve_db_path
+from ml_inventory.adapters.web.paths import normalize_modo_base, resolve_data_dir, resolve_db_path
+from ml_inventory.domain.enums import ModoBase
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+PILOT_PORT = 8766
+INSTANCE_HEADER = "x-controle-estoque-instance"
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class LaunchResult:
     db_path: Path
     data_dir: Path
     browser_opened: bool
+    modo_base: str = ModoBase.REAL.value
 
 
 class SingleInstanceFileLock:
@@ -114,7 +119,9 @@ def _configure_file_logging(data_dir: Path) -> logging.Logger:
     return logger
 
 
-def is_server_healthy(host: str, port: int, *, timeout: float = 0.8) -> bool:
+def is_server_healthy(
+    host: str, port: int, *, timeout: float = 0.8, instance_id: str | None = None
+) -> bool:
     """Return True iff `http://<host>:<port>/health` answers HTTP 200 with status ok."""
     if port <= 0:
         return False
@@ -122,7 +129,9 @@ def is_server_healthy(host: str, port: int, *, timeout: float = 0.8) -> bool:
     url = f"http://{host}:{port}/health"
     try:
         with opener.open(url, timeout=timeout) as resp:
-            if resp.status != 200:
+            if resp.status != 200 or (
+                instance_id is not None and resp.headers.get(INSTANCE_HEADER) != instance_id
+            ):
                 return False
             payload = json.loads(resp.read().decode("utf-8"))
             return payload == {"status": "ok", "app": "controle-estoque-ml"}
@@ -159,9 +168,10 @@ def _bind_local_socket(host: str, port: int) -> socket.socket:
 def launch_app(
     *,
     host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    port: int | None = None,
     data_dir: str | Path | None = None,
     db_path: str | Path | None = None,
+    modo: str | ModoBase | None = None,
     open_browser: bool = True,
     browser_opener: Callable[[str], object] | None = None,
     wait_timeout: float = 15.0,
@@ -176,9 +186,19 @@ def launch_app(
     """
     if host != DEFAULT_HOST:
         raise ValueError("O Controle de Estoque só pode iniciar em 127.0.0.1.")
-    resolved_data_dir = resolve_data_dir(data_dir)
+    effective_modo = normalize_modo_base(
+        modo if modo is not None else os.environ.get("CONTROLE_ESTOQUE_MODO")
+    )
+    if port is None:
+        port = PILOT_PORT if effective_modo == ModoBase.PILOTO_TESTE else DEFAULT_PORT
+
+    resolved_data_dir = resolve_data_dir(data_dir, modo=effective_modo)
     resolved_data_dir.mkdir(parents=True, exist_ok=True)
-    resolved_db = resolve_db_path(db_path, explicit_data_dir=resolved_data_dir)
+    resolved_db = resolve_db_path(
+        db_path, explicit_data_dir=resolved_data_dir, modo=effective_modo
+    )
+    canonical_db = os.path.normcase(str(resolved_db.resolve()))
+    instance_id = hashlib.sha256(f"{effective_modo.value}:{canonical_db}".encode()).hexdigest()
     primary_backup_dir = resolved_data_dir / "backups"
 
     logger = _configure_file_logging(resolved_data_dir)
@@ -191,7 +211,7 @@ def launch_app(
         # Another instance owns the lock (either booting right now or already serving).
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
-            if port > 0 and is_server_healthy(host, port, timeout=0.5):
+            if is_server_healthy(host, port, timeout=0.5, instance_id=instance_id):
                 url = f"http://{host}:{port}/"
                 opened = False
                 if open_browser:
@@ -205,6 +225,7 @@ def launch_app(
                     db_path=resolved_db,
                     data_dir=resolved_data_dir,
                     browser_opened=opened,
+                    modo_base=effective_modo.value,
                 )
             if lock.acquire():
                 acquired = True
@@ -222,7 +243,7 @@ def launch_app(
     server_thread = None
     previous_handlers = {}
     try:
-        if port > 0 and is_server_healthy(host, port, timeout=0.5):
+        if is_server_healthy(host, port, timeout=0.5, instance_id=instance_id):
             url = f"http://{host}:{port}/"
             opened = False
             if open_browser:
@@ -235,9 +256,13 @@ def launch_app(
                 db_path=resolved_db,
                 data_dir=resolved_data_dir,
                 browser_opened=opened,
+                modo_base=effective_modo.value,
             )
 
-        sock = _bind_local_socket(host, port)
+        try:
+            sock = _bind_local_socket(host, port)
+        except OSError as exc:
+            raise RuntimeError(f"Não foi possível abrir a porta local {port} para esta base.") from exc
         actual_port = int(sock.getsockname()[1])
         url = f"http://{host}:{actual_port}/"
 
@@ -245,6 +270,7 @@ def launch_app(
             resolved_db,
             primary_backup_dir=primary_backup_dir,
             run_startup_tasks=True,
+            modo_base=effective_modo,
         )
         config = uvicorn.Config(
             app=app,
@@ -252,6 +278,7 @@ def launch_app(
             port=actual_port,
             log_config=None,  # Required for PyInstaller --noconsole where sys.stderr is None
             access_log=False,
+            headers=[(INSTANCE_HEADER, instance_id)],
         )
         server = uvicorn.Server(config)
         server_errors: list[BaseException] = []
@@ -322,6 +349,7 @@ def launch_app(
             db_path=resolved_db,
             data_dir=resolved_data_dir,
             browser_opened=opened,
+            modo_base=effective_modo.value,
         )
     finally:
         if not release_in_watcher:
@@ -356,11 +384,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Inicia a interface local do Controle de Estoque (127.0.0.1:8765).",
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help="Host local (padrão: 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Porta local (padrão: 8765).")
+    parser.add_argument("--port", type=int, help="Porta local (padrão: 8765 real, 8766 piloto).")
     parser.add_argument("--data-dir", help="Pasta de dados (substitui padrão do sistema/env).")
     parser.add_argument("--db", help="Caminho explícito do banco SQLite.")
+    parser.add_argument(
+        "--modo",
+        choices=["real", "piloto"],
+        help="Separação entre base real ('real') e piloto/teste ('piloto').",
+    )
+    parser.add_argument(
+        "--piloto",
+        action="store_true",
+        help="Atalho para --modo piloto (pasta e banco isolados da operação real).",
+    )
     parser.add_argument("--no-browser", action="store_true", help="Não abrir navegador automaticamente.")
     args = parser.parse_args(argv)
+
+    chosen_mode = "piloto" if args.piloto else args.modo
 
     try:
         launch_app(
@@ -368,6 +408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             data_dir=args.data_dir,
             db_path=args.db,
+            modo=chosen_mode,
             open_browser=not args.no_browser,
             block=True,
         )

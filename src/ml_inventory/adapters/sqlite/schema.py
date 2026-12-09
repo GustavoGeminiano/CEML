@@ -336,3 +336,10 @@ SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
         ON lotes_posicoes_full(referencia_em DESC, id DESC)
     """,
 )
+
+SCHEMA_V3_STATEMENTS: tuple[str, ...] = (
+    """
+    ALTER TABLE configuracoes ADD COLUMN modo_base TEXT NOT NULL DEFAULT 'REAL'
+        CHECK (modo_base IN ('REAL', 'PILOTO_TESTE'))
+    """,
+)

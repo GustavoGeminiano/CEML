@@ -110,3 +110,10 @@ class StatusPendencia(StrEnum):
     ABERTA = "ABERTA"
     RESOLVIDA = "RESOLVIDA"
     IGNORADA = "IGNORADA"
+
+
+class ModoBase(StrEnum):
+    """Operating mode separating real store data from pilot/testing databases."""
+
+    REAL = "REAL"
+    PILOTO_TESTE = "PILOTO_TESTE"

@@ -93,12 +93,20 @@ def test_incremental_v1_to_v2_migration_preserves_data_and_creates_backup(tmp_pa
     prod = svc.register_product(codigo_interno="SYN-V1-M", nome="Calça V1 M", cor="PRETO", tamanho="M")
     svc.record_opening(abertura_em="2026-12-09T09:00:00-03:00", physical_counts=[(prod.id, 10)])
 
-    res_v2 = migrate_database(db_path)
+    res_v2 = migrate_database(db_path, target_version=2)
     assert res_v2.previous_version == 1
     assert res_v2.current_version == 2
     assert res_v2.applied_versions == (2,)
     assert res_v2.backup_path is not None and res_v2.backup_path.exists()
     assert svc.get_stock_balance(prod.id).fisico == 10
+
+    res_v3 = migrate_database(db_path)
+    assert res_v3.previous_version == 2
+    assert res_v3.current_version == LATEST_SCHEMA_VERSION
+    assert res_v3.applied_versions == (3,)
+    assert res_v3.backup_path is not None and res_v3.backup_path.exists()
+    assert svc.get_stock_balance(prod.id).fisico == 10
+    assert svc.get_config()["modo_base"] == "REAL"
 
 
 def test_upgrade_creates_consistent_pre_migration_backup_and_rolls_back_on_error(
@@ -189,7 +197,7 @@ def test_restore_rejects_same_file_and_aliases_without_hanging(tmp_path: Path) -
         restore_database(db_path, db_path)
 
     alias_path = tmp_path / "alias.db"
-    alias_path.symlink_to(db_path)
+    alias_path.hardlink_to(db_path)
     with pytest.raises(MigrationError, match="different files"):
         restore_database(db_path, alias_path)
 

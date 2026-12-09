@@ -30,6 +30,7 @@ from ml_inventory.application.imports import ImportService
 from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
+    ModoBase,
     StatusPendencia,
     TipoIdentificadorExterno,
     TipoMovimentacao,
@@ -197,6 +198,7 @@ def create_app(
     *,
     primary_backup_dir: str | Path | None = None,
     run_startup_tasks: bool = True,
+    modo_base: str | ModoBase | None = None,
 ) -> FastAPI:
     """Create and configure the local FastAPI application for a SQLite database."""
     db_path_obj = Path(db_path)
@@ -216,6 +218,10 @@ def create_app(
                     result = await run_in_threadpool(backup.run_automatic_backup_if_due)
                     if result and result.secondary_error:
                         logging.getLogger("ml_inventory.launcher").warning(result.secondary_error)
+                    if result and result.restore_validation and not result.restore_validation.matches_active_db:
+                        logging.getLogger("ml_inventory.launcher").warning(
+                            "Backup automático difere da base atual: %s", result.primary_path
+                        )
                 except (InventoryError, OSError):
                     logging.getLogger("ml_inventory.launcher").exception("Falha no backup automático")
             await asyncio.sleep(3600)
@@ -226,6 +232,8 @@ def create_app(
             yield
             return
         await run_in_threadpool(migrate_database, db_path_obj, backup_dir=backup_dir_obj)
+        if modo_base is not None:
+            await run_in_threadpool(InventoryService(db_path_obj).ensure_initial_modo_base, modo_base)
         worker = asyncio.create_task(automatic_backups())
         try:
             yield
@@ -288,6 +296,7 @@ def create_app(
             "page_title": page_title,
             "open_pendencias_count": open_count,
             "abertura_em": cfg.get("abertura_em"),
+            "modo_base": cfg.get("modo_base") or ModoBase.REAL.value,
             "now_local": _now_local_input(),
             "ok_msg": ok_msg or request.query_params.get("ok"),
             "warn_msg": warn_msg or request.query_params.get("warn"),
@@ -974,7 +983,11 @@ def create_app(
         ctx.update(
             {
                 "stock_items": inv.list_stock_overview(),
-                "products": inv.list_products(include_inactive=False, include_kits=False, include_oos=False),
+                "products": [
+                    product
+                    for product in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+                    if product.controla_estoque
+                ],
                 "selected_produto_id": selected_produto_id,
             }
         )
@@ -1031,6 +1044,13 @@ def create_app(
                 f_val = _parse_non_negative_int(str(raw_f), field_label="Físico contado")
                 i_val = _parse_non_negative_int(str(raw_i), field_label="Avariadas")
                 counts.append((pid, f_val, i_val))
+            expected_ids = {
+                product.id
+                for product in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+                if product.controla_estoque
+            }
+            if {pid for pid, _, _ in counts} != expected_ids:
+                raise ValidationError("Confira as quantidades de todas as peças cadastradas.")
             inv.record_opening(abertura_em=dt, physical_counts=counts, motivo=motivo)
             return _redirect_with_msg("/estoque", ok="Contagem inicial de abertura registrada com sucesso.")
         except (InventoryError, ValueError) as exc:
@@ -1213,19 +1233,30 @@ def create_app(
     def _render_backup(
         request: Request,
         *,
+        ok_msg: str | None = None,
+        warn_msg: str | None = None,
         error_msg: str | None = None,
+        restore_validation: object | None = None,
         status_code: int = 200,
     ) -> HTMLResponse:
         inv, _, bak = _services()
         sec_dir = bak.get_secondary_backup_dir()
         ctx = _base_ctx(
-            request, inv, active_nav="backup", page_title="Backup e Restauração", error_msg=error_msg
+            request,
+            inv,
+            active_nav="backup",
+            page_title="Backup e Restauração",
+            ok_msg=ok_msg,
+            warn_msg=warn_msg,
+            error_msg=error_msg,
         )
         ctx.update(
             {
                 "primary_dir": str(bak.primary_backup_dir),
                 "secondary_dir": str(sec_dir) if sec_dir else None,
+                "secondary_health": bak.check_secondary_folder_health(),
                 "backups": bak.list_backups(),
+                "restore_validation": restore_validation,
             }
         )
         return templates.TemplateResponse(request, "backup.html", ctx, status_code=status_code)
@@ -1240,7 +1271,7 @@ def create_app(
         pasta_backup: str = Form(""),
         limpar: str = Form(""),
     ) -> Response:
-        inv, _, _ = _services()
+        inv, _, bak = _services()
         try:
             if limpar == "1":
                 inv.clear_backup_folder()
@@ -1248,9 +1279,16 @@ def create_app(
             cleaned = pasta_backup.strip()
             if not cleaned:
                 raise ValidationError("Informe o caminho da pasta secundária ou clique em desativar.")
-            Path(cleaned).mkdir(parents=True, exist_ok=True)
-            inv.configure_backup_folder(cleaned)
-            return _redirect_with_msg("/backup", ok=f"Pasta secundária configurada: {cleaned}")
+            resolved_target = Path(cleaned).expanduser().resolve()
+            if resolved_target in {
+                bak.primary_backup_dir.resolve(),
+                db_path_obj.parent.resolve(),
+            }:
+                raise ValidationError(
+                    "Escolha uma pasta externa de nuvem (OneDrive/Google Drive) diferente da pasta local do banco."
+                )
+            cfg = inv.configure_backup_folder(cleaned)
+            return _redirect_with_msg("/backup", ok=f"Pasta secundária configurada e verificada: {cfg['pasta_backup']}")
         except (InventoryError, OSError, ValueError) as exc:
             return _render_backup(request, error_msg=str(exc), status_code=400)
 
@@ -1258,11 +1296,47 @@ def create_app(
     def backup_executar(request: Request) -> Response:
         _, _, bak = _services()
         try:
-            res = bak.run_backup(kind="manual", rotate=True)
+            res = bak.run_backup(kind="manual", rotate=True, verify_restore=True)
             msg = f"Backup criado e verificado: {res.primary_path.name}."
+            if res.restore_validation and res.restore_validation.matches_active_db:
+                msg += (
+                    f" Restauração isolada validada ({res.restore_validation.skus_checked} SKU(s) "
+                    "e posições Full idênticos)."
+                )
             if res.secondary_path:
                 msg += f" Cópia secundária salva em {res.secondary_path.parent}."
-            return _redirect_with_msg("/backup", ok=msg, warn=res.secondary_error)
+            warnings = [res.secondary_error] if res.secondary_error else []
+            if res.restore_validation and not res.restore_validation.matches_active_db:
+                warnings.append("O teste de restauração encontrou diferenças em relação à base atual.")
+            return _redirect_with_msg("/backup", ok=msg, warn=" ".join(warnings))
+        except (InventoryError, OSError) as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/backup/validar-restauracao")
+    def backup_validar_restauracao(request: Request, caminho: str = Form(...)) -> Response:
+        _, _, bak = _services()
+        try:
+            resolved = bak.resolve_allowed_backup_path(caminho)
+            validation = bak.verify_backup_restore_isolated(resolved)
+            if validation.matches_active_db:
+                ok_msg = (
+                    f"Teste de restauração isolada concluído para {resolved.name}: "
+                    f"todos os {validation.skus_checked} SKU(s) e posições Full coincidem com a base ativa "
+                    "(base ativa não foi alterada)."
+                )
+                warn_msg = None
+            else:
+                ok_msg = None
+                warn_msg = (
+                    f"Backup {resolved.name} é íntegro (FKs ok), porém diverge do estado atual em "
+                    f"{len(validation.divergences)} ponto(s) (normal se houve movimentações após o backup)."
+                )
+            return _render_backup(
+                request,
+                ok_msg=ok_msg,
+                warn_msg=warn_msg,
+                restore_validation=validation,
+            )
         except InventoryError as exc:
             return _render_backup(request, error_msg=str(exc), status_code=400)
 

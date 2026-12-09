@@ -104,6 +104,34 @@ def test_launcher_single_instance_simultaneous_clicks_and_browser_after_ready(
         stop_event.set()
 
 
+def test_launcher_refuses_to_attach_to_a_different_profile_on_same_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CONTROLE_ESTOQUE_DB_PATH", raising=False)
+    real_port = _find_free_port()
+    stop_event = threading.Event()
+    try:
+        real = launch_app(
+            modo="real", port=real_port, data_dir=tmp_path / "real",
+            open_browser=False, block=False, stop_event=stop_event,
+        )
+        with pytest.raises(RuntimeError, match="porta local"):
+            launch_app(
+                modo="piloto", port=real_port, data_dir=tmp_path / "piloto",
+                browser_opener=lambda url: pytest.fail(f"Opened the real base: {url}"),
+                block=False, stop_event=stop_event,
+            )
+        pilot = launch_app(
+            modo="piloto", port=0, data_dir=tmp_path / "piloto",
+            open_browser=False, block=False, stop_event=stop_event,
+        )
+        assert real.db_path != pilot.db_path
+        assert real.url != pilot.url
+        assert pilot.modo_base == "PILOTO_TESTE"
+    finally:
+        stop_event.set()
+
+
 def test_pyinstaller_spec_contains_noconsole_assets_and_tzdata() -> None:
     spec_path = Path(__file__).resolve().parents[1] / "ControleEstoqueML.spec"
     assert spec_path.exists()

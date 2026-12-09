@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from ml_inventory.adapters.sqlite.connection import (
     backup_database,
@@ -21,8 +21,10 @@ from ml_inventory.adapters.sqlite.migrations import (
     migrate_database,
 )
 from ml_inventory.application.services import InventoryService
+from ml_inventory.domain.enums import ModoBase
 from ml_inventory.domain.errors import MigrationError, ValidationError
 from ml_inventory.domain.normalization import SAO_PAULO_TZ
+
 
 @dataclass(frozen=True)
 class BackupFileInfo:
@@ -36,6 +38,48 @@ class BackupFileInfo:
 
 
 @dataclass(frozen=True)
+class SkuRestoreComparison:
+    """Per-SKU confrontation between active DB and an isolated restored backup."""
+
+    codigo_interno: str
+    nome: str
+    present_in_active: bool
+    present_in_restored: bool
+    active_fisico: int | None
+    restored_fisico: int | None
+    active_reservado: int | None
+    restored_reservado: int | None
+    active_indisponivel: int | None
+    restored_indisponivel: int | None
+    active_em_transito: int | None
+    restored_em_transito: int | None
+    active_full_aptas: int | None
+    restored_full_aptas: int | None
+    active_full_referencia: str | None
+    restored_full_referencia: str | None
+    matches: bool
+    diff_fields: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RestoreValidationResult:
+    """Result of validating a backup via isolated temporary restore without altering active DB."""
+
+    backup_path: Path
+    integrity_ok: bool
+    foreign_keys_ok: bool
+    migrated_to_version: int
+    abertura_em_matches: bool
+    modo_base_matches: bool
+    skus_checked: int
+    full_codes_checked: int
+    matches_active_db: bool
+    sku_comparisons: tuple[SkuRestoreComparison, ...]
+    divergences: tuple[str, ...]
+    checked_at: str
+
+
+@dataclass(frozen=True)
 class BackupRunResult:
     """Result of executing a primary + optional secondary backup."""
 
@@ -46,6 +90,7 @@ class BackupRunResult:
     removed_primary: tuple[Path, ...]
     removed_secondary: tuple[Path, ...]
     created_at: str
+    restore_validation: RestoreValidationResult | None = None
 
 
 @dataclass(frozen=True)
@@ -142,8 +187,39 @@ class BackupService:
             return None
         return Path(str(raw).strip())
 
-    def run_backup(self, *, kind: str = "manual", rotate: bool = True) -> BackupRunResult:
-        """Create a verified primary SQLite backup, rotate old files, and copy to secondary folder."""
+    def check_secondary_folder_health(self) -> dict[str, object]:
+        """Verify whether the configured secondary folder exists and is writable."""
+        sec_dir = self.get_secondary_backup_dir()
+        if sec_dir is None:
+            return {"configured": False, "ok": False, "path": None, "error": None}
+        try:
+            if sec_dir.exists() and not sec_dir.is_dir():
+                return {
+                    "configured": True,
+                    "ok": False,
+                    "path": str(sec_dir),
+                    "error": "O caminho configurado não é uma pasta válida.",
+                }
+            with NamedTemporaryFile(dir=sec_dir, prefix=".controle_estoque_") as probe:
+                probe.write(b"ok")
+                probe.flush()
+            return {"configured": True, "ok": True, "path": str(sec_dir), "error": None}
+        except OSError as exc:
+            return {
+                "configured": True,
+                "ok": False,
+                "path": str(sec_dir),
+                "error": f"Pasta secundária inacessível ({exc}).",
+            }
+
+    def run_backup(
+        self,
+        *,
+        kind: str = "manual",
+        rotate: bool = True,
+        verify_restore: bool = True,
+    ) -> BackupRunResult:
+        """Create a verified primary SQLite backup, rotate old files, copy to secondary, and test isolated restore."""
         if kind not in {"manual", "auto", "pre_restore"}:
             raise ValidationError(f"Tipo de backup inválido: {kind!r}")
 
@@ -151,6 +227,9 @@ class BackupService:
             self.db_path,
             self.primary_backup_dir,
             prefix=kind,
+        )
+        restore_validation = (
+            self.verify_backup_restore_isolated(primary_path) if verify_restore else None
         )
         removed_primary = self.rotate_folder(self.primary_backup_dir) if rotate else ()
 
@@ -186,6 +265,7 @@ class BackupService:
             removed_primary=removed_primary,
             removed_secondary=removed_secondary,
             created_at=datetime.now(SAO_PAULO_TZ).isoformat(),
+            restore_validation=restore_validation,
         )
 
     def run_automatic_backup_if_due(
@@ -278,7 +358,188 @@ class BackupService:
             raise ValidationError("Selecione um backup, não o arquivo em uso.")
         return resolved
 
-    def restore_from_backup(self, backup_path: str | Path) -> RestoreResult:
+    def verify_backup_restore_isolated(
+        self, backup_path: str | Path
+    ) -> RestoreValidationResult:
+        """Restore `backup_path` into an isolated temporary DB and confront all SKUs & Full positions against active DB."""
+        src_path = Path(backup_path)
+        if not src_path.exists() or not src_path.is_file():
+            raise ValidationError("Arquivo de backup não encontrado.")
+        if src_path.resolve() == self.db_path.resolve() or (
+            self.db_path.exists() and os.path.samefile(src_path, self.db_path)
+        ):
+            raise MigrationError("Selecione um arquivo de backup, não o banco ativo em uso.")
+
+        _validate_inventory_backup(src_path)
+        with TemporaryDirectory(prefix=".tmp_verify_restore_") as temp_dir:
+            isolated_db = Path(temp_dir) / "isolated_restore.db"
+            restore_database(src_path, isolated_db)
+            mig = migrate_database(isolated_db, backup_dir=Path(temp_dir))
+            _validate_inventory_backup(isolated_db)
+
+            active_inv = self.inventory
+            restored_inv = InventoryService(isolated_db)
+
+            active_cfg = active_inv.get_config() if self.db_path.exists() else {}
+            restored_cfg = restored_inv.get_config()
+            abertura_match = active_cfg.get("abertura_em") == restored_cfg.get("abertura_em")
+            modo_match = (active_cfg.get("modo_base") or ModoBase.REAL.value) == (
+                restored_cfg.get("modo_base") or ModoBase.REAL.value
+            )
+
+            active_rows = (
+                {entry["product"].codigo_interno: entry for entry in active_inv.list_stock_overview(include_inactive=True)}
+                if self.db_path.exists() and self.db_path.stat().st_size > 0
+                else {}
+            )
+            restored_rows = {
+                entry["product"].codigo_interno: entry for entry in restored_inv.list_stock_overview(include_inactive=True)
+            }
+
+            divergences: list[str] = []
+            if not abertura_match:
+                divergences.append(
+                    f"abertura_em divergente: ativo={active_cfg.get('abertura_em')!r}, backup={restored_cfg.get('abertura_em')!r}"
+                )
+            if not modo_match:
+                divergences.append(
+                    f"modo_base divergente: ativo={active_cfg.get('modo_base')!r}, backup={restored_cfg.get('modo_base')!r}"
+                )
+
+            all_skus = sorted(set(active_rows) | set(restored_rows))
+            comparisons: list[SkuRestoreComparison] = []
+            for sku in all_skus:
+                act = active_rows.get(sku)
+                res = restored_rows.get(sku)
+                act_bal = act["balance"] if act is not None else None
+                res_bal = res["balance"] if res is not None else None
+                act_full_aptas = act["full_aptas_venda"] if act is not None else None
+                res_full_aptas = res["full_aptas_venda"] if res is not None else None
+                act_full_nao = act["full_nao_aptas"] if act is not None else None
+                res_full_nao = res["full_nao_aptas"] if res is not None else None
+                act_full_ac = act["full_a_caminho"] if act is not None else None
+                res_full_ac = res["full_a_caminho"] if res is not None else None
+                act_full_ref = (
+                    " / ".join(act["full_reference_dates"])
+                    if act is not None and act["full_reference_dates"]
+                    else None
+                )
+                res_full_ref = (
+                    " / ".join(res["full_reference_dates"])
+                    if res is not None and res["full_reference_dates"]
+                    else None
+                )
+
+                diffs: list[str] = []
+                if act is None:
+                    diffs.append("ausente na base ativa")
+                elif res is None:
+                    diffs.append("ausente no backup")
+                else:
+                    if act_bal.fisico != res_bal.fisico:
+                        diffs.append(f"fisico ({act_bal.fisico} vs {res_bal.fisico})")
+                    if act_bal.reservado != res_bal.reservado:
+                        diffs.append(f"reservado ({act_bal.reservado} vs {res_bal.reservado})")
+                    if act_bal.indisponivel != res_bal.indisponivel:
+                        diffs.append(f"avariado ({act_bal.indisponivel} vs {res_bal.indisponivel})")
+                    if act_bal.em_transito_full != res_bal.em_transito_full:
+                        diffs.append(f"transito ({act_bal.em_transito_full} vs {res_bal.em_transito_full})")
+                    if (act_full_aptas, act_full_nao, act_full_ac, act_full_ref) != (
+                        res_full_aptas,
+                        res_full_nao,
+                        res_full_ac,
+                        res_full_ref,
+                    ):
+                        diffs.append(
+                            f"posicao_full ({act_full_aptas}@{act_full_ref} vs {res_full_aptas}@{res_full_ref})"
+                        )
+
+                if diffs:
+                    divergences.append(f"{sku}: {', '.join(diffs)}")
+
+                nome = (act["product"].nome if act is not None else res["product"].nome)  # type: ignore[union-attr]
+                comparisons.append(
+                    SkuRestoreComparison(
+                        codigo_interno=sku,
+                        nome=nome,
+                        present_in_active=act is not None,
+                        present_in_restored=res is not None,
+                        active_fisico=act_bal.fisico if act_bal else None,
+                        restored_fisico=res_bal.fisico if res_bal else None,
+                        active_reservado=act_bal.reservado if act_bal else None,
+                        restored_reservado=res_bal.reservado if res_bal else None,
+                        active_indisponivel=act_bal.indisponivel if act_bal else None,
+                        restored_indisponivel=res_bal.indisponivel if res_bal else None,
+                        active_em_transito=act_bal.em_transito_full if act_bal else None,
+                        restored_em_transito=res_bal.em_transito_full if res_bal else None,
+                        active_full_aptas=act_full_aptas,
+                        restored_full_aptas=res_full_aptas,
+                        active_full_referencia=act_full_ref,
+                        restored_full_referencia=res_full_ref,
+                        matches=(len(diffs) == 0),
+                        diff_fields=tuple(diffs),
+                    )
+                )
+
+            active_full_codes = (
+                {s.codigo_ml: s for s in active_inv.get_latest_full_positions()}
+                if self.db_path.exists() and self.db_path.stat().st_size > 0
+                else {}
+            )
+            restored_full_codes = {
+                s.codigo_ml: s for s in restored_inv.get_latest_full_positions()
+            }
+            all_codes_ml = sorted(set(active_full_codes) | set(restored_full_codes))
+            for code_ml in all_codes_ml:
+                a_snap = active_full_codes.get(code_ml)
+                r_snap = restored_full_codes.get(code_ml)
+                if a_snap is None or r_snap is None:
+                    divergences.append(
+                        f"Código ML {code_ml}: presente apenas em {'backup' if a_snap is None else 'base ativa'}"
+                    )
+                    continue
+                a_sig = (
+                    a_snap.referencia_em,
+                    a_snap.abrangencia.value,
+                    a_snap.aptas_venda,
+                    a_snap.nao_aptas_venda,
+                    a_snap.temporariamente_nao_aptas,
+                    a_snap.entrada_pendente,
+                    a_snap.em_transferencia,
+                    a_snap.devolvidas_comprador,
+                )
+                r_sig = (
+                    r_snap.referencia_em,
+                    r_snap.abrangencia.value,
+                    r_snap.aptas_venda,
+                    r_snap.nao_aptas_venda,
+                    r_snap.temporariamente_nao_aptas,
+                    r_snap.entrada_pendente,
+                    r_snap.em_transferencia,
+                    r_snap.devolvidas_comprador,
+                )
+                if a_sig != r_sig:
+                    divergences.append(f"Código ML {code_ml}: posição oficial Full divergente ({a_sig} vs {r_sig})")
+
+            return RestoreValidationResult(
+                backup_path=src_path,
+                integrity_ok=True,
+                foreign_keys_ok=True,
+                migrated_to_version=mig.current_version,
+                abertura_em_matches=abertura_match,
+                modo_base_matches=modo_match,
+                skus_checked=len(all_skus),
+                full_codes_checked=len(all_codes_ml),
+                matches_active_db=not divergences,
+                sku_comparisons=tuple(comparisons),
+                divergences=tuple(divergences),
+                checked_at=datetime.now(SAO_PAULO_TZ).isoformat(),
+            )
+
+    def restore_from_backup(
+        self,
+        backup_path: str | Path,
+    ) -> RestoreResult:
         """Validate backup integrity/schema, snapshot current DB, and restore safely."""
         src_path = Path(backup_path)
         if src_path.resolve() == self.db_path.resolve() or (
@@ -292,7 +553,18 @@ class BackupService:
         with TemporaryDirectory(prefix=".tmp_restore_", dir=self.primary_backup_dir) as temp_dir:
             staged = restore_database(src_path, Path(temp_dir) / self.db_path.name)
             _validate_inventory_backup(staged)
-            mig = migrate_database(staged)
+            mig = migrate_database(staged, backup_dir=Path(temp_dir))
+
+            if self.db_path.exists() and self.db_path.stat().st_size > 0:
+                active_cfg = self.inventory.get_config()
+                staged_cfg = InventoryService(staged).get_config()
+                active_mode = active_cfg.get("modo_base") or ModoBase.REAL.value
+                staged_mode = staged_cfg.get("modo_base") or ModoBase.REAL.value
+                if active_mode != staged_mode:
+                    raise MigrationError(
+                        f"Este backup pertence ao modo {staged_mode} e não pode sobrescrever uma base {active_mode}."
+                    )
+
             if self.db_path.exists() and self.db_path.stat().st_size > 0:
                 pre_restore = backup_database(
                     self.db_path,

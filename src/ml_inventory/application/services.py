@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Sequence
 
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
@@ -14,6 +15,7 @@ from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
     CanalLogistico,
     EstadoEstoqueItem,
+    ModoBase,
     StatusPendencia,
     StatusRemessa,
     TipoIdentificadorExterno,
@@ -83,24 +85,74 @@ class InventoryService:
         """Return the singleton `configuracoes` row if present."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT abertura_em, pasta_backup, timezone FROM configuracoes WHERE id = 1;"
-            ).fetchone()
+            row = conn.execute("SELECT * FROM configuracoes WHERE id = 1;").fetchone()
             if row is None:
-                return {"abertura_em": None, "pasta_backup": None, "timezone": "America/Sao_Paulo"}
+                return {
+                    "abertura_em": None,
+                    "pasta_backup": None,
+                    "timezone": "America/Sao_Paulo",
+                    "modo_base": ModoBase.REAL.value,
+                }
+            keys = set(row.keys())
+            modo = row["modo_base"] if "modo_base" in keys and row["modo_base"] else ModoBase.REAL.value
             return {
                 "abertura_em": row["abertura_em"],
                 "pasta_backup": row["pasta_backup"],
                 "timezone": row["timezone"],
+                "modo_base": modo,
             }
         finally:
             conn.close()
 
+    def ensure_initial_modo_base(self, modo_base: ModoBase | str) -> dict[str, str | None]:
+        """Initialize `modo_base` if `configuracoes` has no row yet; reject conflicting mode."""
+        mode = ModoBase(str(modo_base).strip().upper())
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                existing = conn.execute(
+                    "SELECT * FROM configuracoes WHERE id = 1;"
+                ).fetchone()
+                if existing is None:
+                    if mode == ModoBase.PILOTO_TESTE and conn.execute(
+                        "SELECT EXISTS(SELECT 1 FROM produtos) OR EXISTS(SELECT 1 FROM importacoes);"
+                    ).fetchone()[0]:
+                        raise ValidationError("Esta base já contém dados. Abra o Piloto em uma base separada.")
+                    conn.execute(
+                        """
+                        INSERT INTO configuracoes (id, modo_base, created_at, updated_at)
+                        VALUES (1, ?, ?, ?);
+                        """,
+                        (mode.value, now, now),
+                    )
+                else:
+                    keys = set(existing.keys())
+                    current = existing["modo_base"] if "modo_base" in keys else ModoBase.REAL.value
+                    if current != mode.value:
+                        raise ValidationError(
+                            f"Este banco está marcado como {current} e não pode ser aberto como {mode.value}."
+                        )
+            return self.get_config()
+        finally:
+            conn.close()
+
     def configure_backup_folder(self, pasta_backup: str) -> dict[str, str | None]:
-        """Set `configuracoes.pasta_backup`."""
+        """Validate writability and set `configuracoes.pasta_backup`."""
         cleaned = str(pasta_backup).strip()
         if not cleaned:
-            raise ValidationError("pasta_backup must not be empty.")
+            raise ValidationError("Informe o caminho da pasta de backup.")
+        target = Path(cleaned).expanduser()
+        if target.exists() and not target.is_dir():
+            raise ValidationError("O caminho informado não é uma pasta válida.")
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=target, prefix=".controle_estoque_") as probe:
+                probe.write(b"ok")
+                probe.flush()
+        except OSError as exc:
+            raise ValidationError(f"Sem permissão para gravar na pasta {target}: {exc}") from exc
+
         now = _now_iso()
         conn = self._connect()
         try:
@@ -113,7 +165,7 @@ class InventoryService:
                         pasta_backup = excluded.pasta_backup,
                         updated_at = excluded.updated_at;
                     """,
-                    (cleaned, now, now),
+                    (str(target), now, now),
                 )
             return self.get_config()
         finally:
@@ -484,7 +536,7 @@ class InventoryService:
         try:
             with transaction(conn):
                 existing_cfg = conn.execute(
-                    "SELECT abertura_em, pasta_backup FROM configuracoes WHERE id = 1;"
+                    "SELECT * FROM configuracoes WHERE id = 1;"
                 ).fetchone()
                 if existing_cfg is not None and existing_cfg["abertura_em"]:
                     raise DuplicateError(
@@ -1851,11 +1903,15 @@ class InventoryService:
         finally:
             conn.close()
 
-    def list_stock_overview(self, query: str | None = None) -> list[dict[str, object]]:
-        """Return active physical products with home balances, transit, and dated Full positions (never summed)."""
+    def list_stock_overview(
+        self, query: str | None = None, *, include_inactive: bool = False
+    ) -> list[dict[str, object]]:
+        """Return tracked physical products with home balances, transit, and dated Full positions."""
         conn = self._connect()
         try:
-            products = self.list_products(query=None, include_inactive=False, include_kits=False, include_oos=False)
+            products = self.list_products(
+                include_inactive=include_inactive, include_kits=False, include_oos=False
+            )
             conn.execute("BEGIN;")
             full_snaps = self._get_official_positions_for_stock(conn)
             links_rows = conn.execute(

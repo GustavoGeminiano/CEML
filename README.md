@@ -83,7 +83,7 @@ uv sync --extra build
 .venv\Scripts\pyinstaller.exe --noconfirm ControleEstoqueML.spec
 ```
 
-Abra `dist\ControleEstoqueML\ControleEstoqueML.exe`. O aplicativo abre no navegador sem uma janela de terminal. Se for copiá-lo para outro computador, mantenha a pasta `ControleEstoqueML` inteira, incluindo `_internal`.
+Abra `dist\ControleEstoqueML.exe`. O aplicativo abre no navegador sem uma janela de terminal. O GitHub Actions também publica o executável após rodar os testes no Windows. [Guia do piloto no Windows](./GUIA_PILOTO_WINDOWS.md)
 
 Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável novamente, ele abre o aplicativo no navegador usando a instância que já está rodando. Na tela **Backup**, você pode configurar uma segunda pasta, por exemplo no OneDrive ou no Google Drive, e criar ou restaurar cópias.
 
@@ -92,4 +92,4 @@ Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável n
 - **Phase 1 implemented:** SQLite schema & migrations (`WAL`, `foreign_keys`, `user_version`), native backup/restore, pure stock rules & services (cutoffs, reservations, kits, returns, physical counts, reversals, Full shipments/lots), and ODS catalog bootstrap CLI.
 - **Phase 2 implemented:** Auto-detecting `Vendas BR` / `Estoque Geral Full` `.xlsx` readers (`python-calamine`), PII stripping, read-only preview, transactional import engine, and pending resolution/reapplication queue.
 - **Phase 3 implemented:** Transactional Full shipment UI & manual `a_caminho == 0` receipt suggestions, FastAPI + Jinja2 + vendored HTMX daily UI (stock search, reserving orders drawer, piece explanation/history, `.xlsx` export, purchases, Full withdrawals, returns, physical counts, guided reversals), rotated automatic + secondary-copy SQLite backups & safe restore, single-instance launcher, and PyInstaller `.spec` (`ControleEstoqueML.spec`).
-- **Next:** Phase 4 real pilot on Windows — see [planejamento-controle-estoque.md](./planejamento-controle-estoque.md) (written in Portuguese).
+- **Phase 4 implemented:** Windows CI and standalone executable, separate pilot and real databases, and isolated backup restore validation. [Pilot guide](./GUIA_PILOTO_WINDOWS.md)

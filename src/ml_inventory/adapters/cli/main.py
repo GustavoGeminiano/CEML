@@ -14,6 +14,7 @@ from ml_inventory.adapters.spreadsheets.ods_estoque import (
 )
 from ml_inventory.adapters.sqlite.connection import backup_database, restore_database
 from ml_inventory.adapters.sqlite.migrations import migrate_database
+from ml_inventory.application.backups import BackupService
 from ml_inventory.application.bootstrap import (
     apply_bootstrap_manifest,
     generate_bootstrap_manifest,
@@ -47,6 +48,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = sub.add_parser("restore", help="Restore SQLite database from backup.")
     p_res.add_argument("--backup", required=True, help="Backup .db file path.")
     p_res.add_argument("--db", required=True, help="Target SQLite database path.")
+
+    p_vr = sub.add_parser(
+        "verify-restore",
+        help="Validate backup restore in an isolated temporary DB against active DB by SKU and Full positions.",
+    )
+    p_vr.add_argument("--backup", required=True, help="Backup .db file path.")
+    p_vr.add_argument("--db", required=True, help="Active SQLite database path to confront against.")
+    p_vr.add_argument(
+        "--strict-match",
+        action="store_true",
+        help="Exit with non-zero status if restored balances diverge from active DB.",
+    )
 
     p_ods = sub.add_parser(
         "inspect-ods",
@@ -183,7 +196,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--db", help="Optional explicit path to SQLite database.")
     p_srv.add_argument("--data-dir", help="Optional explicit data directory.")
     p_srv.add_argument("--host", default="127.0.0.1", help="Local bind host (default: 127.0.0.1).")
-    p_srv.add_argument("--port", type=int, default=8765, help="Local port (default: 8765).")
+    p_srv.add_argument("--port", type=int, help="Local port (default: 8765 real, 8766 pilot).")
+    p_srv.add_argument(
+        "--modo",
+        choices=["real", "piloto"],
+        help="Separação entre base real ('real') e piloto/teste ('piloto').",
+    )
+    p_srv.add_argument(
+        "--piloto",
+        action="store_true",
+        help="Atalho para --modo piloto.",
+    )
     p_srv.add_argument("--no-browser", action="store_true", help="Do not auto-open browser.")
 
     return parser
@@ -219,6 +242,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "restore":
             target = restore_database(args.backup, args.db)
             print(json.dumps({"restored_db": str(target)}, indent=2))
+            return 0
+
+        if args.command == "verify-restore":
+            res = BackupService(args.db).verify_backup_restore_isolated(args.backup)
+            print(
+                json.dumps(
+                    {
+                        "backup_path": str(res.backup_path),
+                        "integrity_ok": res.integrity_ok,
+                        "foreign_keys_ok": res.foreign_keys_ok,
+                        "migrated_to_version": res.migrated_to_version,
+                        "abertura_em_matches": res.abertura_em_matches,
+                        "modo_base_matches": res.modo_base_matches,
+                        "skus_checked": res.skus_checked,
+                        "full_codes_checked": res.full_codes_checked,
+                        "matches_active_db": res.matches_active_db,
+                        "divergences": list(res.divergences),
+                        "checked_at": res.checked_at,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            if not res.integrity_ok or not res.foreign_keys_ok:
+                return 2
+            if args.strict_match and not res.matches_active_db:
+                return 3
             return 0
 
         if args.command == "inspect-ods":
@@ -499,6 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 port=args.port,
                 data_dir=args.data_dir,
                 db_path=args.db,
+                modo="piloto" if args.piloto else args.modo,
                 open_browser=not args.no_browser,
                 block=True,
             )

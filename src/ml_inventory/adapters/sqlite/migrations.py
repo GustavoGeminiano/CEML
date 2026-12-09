@@ -15,6 +15,7 @@ from ml_inventory.adapters.sqlite.connection import (
 from ml_inventory.adapters.sqlite.schema import (
     SCHEMA_V1_STATEMENTS,
     SCHEMA_V2_STATEMENTS,
+    SCHEMA_V3_STATEMENTS,
 )
 from ml_inventory.domain.errors import MigrationError
 
@@ -48,6 +49,11 @@ def _apply_v2(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def _apply_v3(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_V3_STATEMENTS:
+        conn.execute(stmt)
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -58,6 +64,11 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         version=2,
         description="Phase 2 pending queue reference keys and Full snapshot index",
         apply=_apply_v2,
+    ),
+    MigrationStep(
+        version=3,
+        description="Phase 4 database environment mode (REAL vs PILOTO_TESTE)",
+        apply=_apply_v3,
     ),
 )
 
