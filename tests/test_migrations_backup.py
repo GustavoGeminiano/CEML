@@ -47,7 +47,7 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
 
     assert result.previous_version == 0
     assert result.current_version == LATEST_SCHEMA_VERSION
-    assert result.applied_versions == (1,)
+    assert result.applied_versions == tuple(m.version for m in DEFAULT_MIGRATIONS)
     assert result.backup_path is None  # fresh DB needs no pre-upgrade backup
 
     conn = connect_sqlite(db_path)
@@ -55,7 +55,7 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
         assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
-        assert get_user_version(conn) == 1
+        assert get_user_version(conn) == LATEST_SCHEMA_VERSION
 
         tables = {
             row[0]
@@ -64,8 +64,41 @@ def test_sqlite_pragmas_and_schema_tables(tmp_path: Path) -> None:
             ).fetchall()
         }
         assert EXPECTED_TABLES.issubset(tables)
+
+        pend_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(pendencias);").fetchall()
+        }
+        assert {"chave_referencia", "origem_relatorio"}.issubset(pend_cols)
+
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index';"
+            ).fetchall()
+        }
+        assert {"idx_pendencias_aberta_chave", "idx_lotes_posicoes_full_ref"}.issubset(indexes)
     finally:
         conn.close()
+
+
+def test_incremental_v1_to_v2_migration_preserves_data_and_creates_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "upgrade_v1_v2.db"
+    backup_dir = tmp_path / "backups"
+    res_v1 = migrate_database(db_path, backup_dir=backup_dir, target_version=1)
+    assert res_v1.current_version == 1
+
+    svc = InventoryService(db_path)
+    svc.configure_backup_folder(str(backup_dir))
+    prod = svc.register_product(codigo_interno="SYN-V1-M", nome="Calça V1 M", cor="PRETO", tamanho="M")
+    svc.record_opening(abertura_em="2026-12-09T09:00:00-03:00", physical_counts=[(prod.id, 10)])
+
+    res_v2 = migrate_database(db_path)
+    assert res_v2.previous_version == 1
+    assert res_v2.current_version == 2
+    assert res_v2.applied_versions == (2,)
+    assert res_v2.backup_path is not None and res_v2.backup_path.exists()
+    assert svc.get_stock_balance(prod.id).fisico == 10
 
 
 def test_upgrade_creates_consistent_pre_migration_backup_and_rolls_back_on_error(
@@ -80,28 +113,30 @@ def test_upgrade_creates_consistent_pre_migration_backup_and_rolls_back_on_error
     prod = svc.register_product(codigo_interno="SYN-PRETO-M", nome="Calça Preta M", cor="PRETO", tamanho="M")
     svc.record_opening(abertura_em="2026-12-09T09:00:00-03:00", physical_counts=[(prod.id, 10)])
 
-    def failing_v2(conn: sqlite3.Connection) -> None:
-        conn.execute("CREATE TABLE temp_v2_test (id INTEGER PRIMARY KEY);")
+    next_ver = LATEST_SCHEMA_VERSION + 1
+
+    def failing_next(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE temp_next_test (id INTEGER PRIMARY KEY);")
         raise RuntimeError("Simulated mid-migration failure")
 
-    migrations_v2 = (
+    migrations_next = (
         *DEFAULT_MIGRATIONS,
-        MigrationStep(version=2, description="Failing v2 test", apply=failing_v2),
+        MigrationStep(version=next_ver, description="Failing next test", apply=failing_next),
     )
 
     with pytest.raises(MigrationError, match="rolled back"):
-        migrate_database(db_path, migrations=migrations_v2)
+        migrate_database(db_path, migrations=migrations_next)
 
     # Pre-upgrade backup must exist inside configured backup_dir
-    backups = list(backup_dir.glob("inventory_pre_v1_to_v2_*.db"))
+    backups = list(backup_dir.glob(f"inventory_pre_v{LATEST_SCHEMA_VERSION}_to_v{next_ver}_*.db"))
     assert len(backups) == 1
 
-    # Database must remain cleanly at v1 with no partial v2 table and data intact
+    # Database must remain cleanly at LATEST_SCHEMA_VERSION with no partial table and data intact
     conn = connect_sqlite(db_path)
     try:
-        assert get_user_version(conn) == 1
+        assert get_user_version(conn) == LATEST_SCHEMA_VERSION
         partial = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_v2_test';"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_next_test';"
         ).fetchone()
         assert partial is None
     finally:
@@ -170,18 +205,19 @@ def test_concurrent_migrations_serialize_version_check_and_premigration_backup(
     prod = svc.register_product(codigo_interno="SYN-CONC-1", nome="Calça Concorrência")
     svc.record_opening(abertura_em="2026-12-09T09:00:00-03:00", physical_counts=[(prod.id, 4)])
 
-    entered_v2 = threading.Event()
-    v2_calls: list[int] = []
+    next_ver = LATEST_SCHEMA_VERSION + 1
+    entered_next = threading.Event()
+    next_calls: list[int] = []
 
-    def step_v2(conn: sqlite3.Connection) -> None:
-        v2_calls.append(1)
-        entered_v2.set()
+    def step_next(conn: sqlite3.Connection) -> None:
+        next_calls.append(1)
+        entered_next.set()
         time.sleep(0.15)
-        conn.execute("CREATE TABLE v2_audit (id INTEGER PRIMARY KEY);")
+        conn.execute("CREATE TABLE next_audit (id INTEGER PRIMARY KEY);")
 
-    migrations_v2 = (
+    migrations_next = (
         *DEFAULT_MIGRATIONS,
-        MigrationStep(version=2, description="Concurrent v2 step", apply=step_v2),
+        MigrationStep(version=next_ver, description="Concurrent next step", apply=step_next),
     )
 
     results: list[object] = []
@@ -189,14 +225,14 @@ def test_concurrent_migrations_serialize_version_check_and_premigration_backup(
 
     def run_upgrade() -> None:
         try:
-            res = migrate_database(db_path, backup_dir=backup_dir, migrations=migrations_v2)
+            res = migrate_database(db_path, backup_dir=backup_dir, migrations=migrations_next)
             results.append(res)
         except BaseException as exc:  # pragma: no cover - captured for assertion
             errors.append(exc)
 
     t1 = threading.Thread(target=run_upgrade)
     t1.start()
-    assert entered_v2.wait(timeout=2.0)
+    assert entered_next.wait(timeout=2.0)
 
     # Start second concurrent upgrade AND concurrent writer while t1 holds the writer lock
     t2 = threading.Thread(target=run_upgrade)
@@ -222,13 +258,13 @@ def test_concurrent_migrations_serialize_version_check_and_premigration_backup(
 
     assert not errors
     assert writer_done.is_set()
-    assert len(v2_calls) == 1
+    assert len(next_calls) == 1
     assert len(results) == 2
 
     applied_sets = sorted(r.applied_versions for r in results)  # type: ignore[attr-defined]
-    assert applied_sets == [(), (2,)]
+    assert applied_sets == [(), (next_ver,)]
 
-    backups = list(backup_dir.glob("concurrent_pre_v1_to_v2_*.db"))
+    backups = list(backup_dir.glob(f"concurrent_pre_v{LATEST_SCHEMA_VERSION}_to_v{next_ver}_*.db"))
     assert len(backups) == 1
     # Pre-migration backup must reflect pre-upgrade state (fisico == 4, before concurrent purchase)
     assert InventoryService(backups[0]).get_stock_balance(prod.id).fisico == 4

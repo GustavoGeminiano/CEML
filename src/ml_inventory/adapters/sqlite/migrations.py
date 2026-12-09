@@ -12,7 +12,10 @@ from ml_inventory.adapters.sqlite.connection import (
     connect_sqlite,
     transaction,
 )
-from ml_inventory.adapters.sqlite.schema import SCHEMA_V1_STATEMENTS
+from ml_inventory.adapters.sqlite.schema import (
+    SCHEMA_V1_STATEMENTS,
+    SCHEMA_V2_STATEMENTS,
+)
 from ml_inventory.domain.errors import MigrationError
 
 
@@ -40,11 +43,21 @@ def _apply_v1(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+def _apply_v2(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_V2_STATEMENTS:
+        conn.execute(stmt)
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
         description="Initial Phase 1 schema with all core inventory tables",
         apply=_apply_v1,
+    ),
+    MigrationStep(
+        version=2,
+        description="Phase 2 pending queue reference keys and Full snapshot index",
+        apply=_apply_v2,
     ),
 )
 

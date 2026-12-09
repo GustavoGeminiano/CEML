@@ -10,6 +10,7 @@ from ml_inventory.domain.enums import (
     EstadoEstoqueItem,
     StatusRemessa,
     TipoIdentificadorExterno,
+    TipoImportacao,
     TipoMovimentacao,
     TipoRetorno,
 )
@@ -144,6 +145,8 @@ class OrderItemInput:
     descricao_status_bruto: str | None = None
     data_evento_efetivo: str | None = None
     confirmacao_manual: bool = False
+    despachado_em: str | None = None
+    observado_em: str | None = None
 
 
 @dataclass(frozen=True)
@@ -216,3 +219,112 @@ class FullPositionSnapshot:
     em_transferencia: int
     devolvidas_comprador: int
     produto_id: int | None
+
+
+@dataclass(frozen=True)
+class ParsedVendasBrRow:
+    """Normalized, PII-free order line extracted from a `Vendas BR` spreadsheet."""
+
+    row_number: int
+    numero_venda: str
+    chave_item_externa: str
+    data_venda: str
+    canal: CanalLogistico | None
+    quantidade_pedida: int
+    estado_alvo: EstadoEstoqueItem | None
+    is_ambiguous_status: bool = False
+    ambiguity_reason: str | None = None
+    dispatch_evidence: bool = False
+    return_evidence: bool = False
+    pacote_id: str | None = None
+    eh_pacote: bool = False
+    pertence_a_kit: bool = False
+    anuncio_id_bruto: str | None = None
+    titulo_anuncio_bruto: str | None = None
+    variacao_bruta: str | None = None
+    sku_bruto: str | None = None
+    variation_id_bruto: str | None = None
+    status_ml_bruto: str | None = None
+    descricao_status_bruto: str | None = None
+    data_evento_efetivo: str | None = None
+    despachado_em: str | None = None
+    observado_em: str | None = None
+
+
+@dataclass(frozen=True)
+class ParsedVendasBrReport:
+    """Complete sanitized parse result for a `Vendas BR` XLSX file."""
+
+    nome_arquivo: str
+    arquivo_hash: str
+    data_referencia: str | None
+    periodo_inicio: str | None
+    periodo_fim: str | None
+    total_linhas_lidas: int
+    pacotes_pai_ignorados: int
+    items: tuple[ParsedVendasBrRow, ...]
+
+
+@dataclass(frozen=True)
+class ParsedEstoqueFullReport:
+    """Complete sanitized parse result for an `Estoque Geral Full` XLSX file."""
+
+    nome_arquivo: str
+    arquivo_hash: str
+    referencia_em: str
+    total_linhas_lidas: int
+    entries: tuple[FullPositionEntry, ...]
+
+
+@dataclass(frozen=True)
+class ImportPreviewResult:
+    """Read-only preview summary before confirming a spreadsheet import."""
+
+    tipo: TipoImportacao
+    nome_arquivo: str
+    arquivo_hash: str
+    ja_importado_identico: bool
+    data_referencia: str | None
+    periodo_inicio: str | None
+    periodo_fim: str | None
+    abrangencia: AbrangenciaLoteFull | None
+    total_itens: int
+    novos: int
+    atualizados: int
+    ja_importados: int
+    fora_escopo: int
+    pendentes: int
+    pacotes_pai_ignorados: int = 0
+    detalhes_pendentes: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class ImportExecutionResult:
+    """Transactional result returned after confirming a spreadsheet import."""
+
+    importacao_id: int
+    tipo: TipoImportacao
+    nome_arquivo: str
+    arquivo_hash: str
+    data_referencia: str | None
+    periodo_inicio: str | None
+    periodo_fim: str | None
+    abrangencia: AbrangenciaLoteFull | None
+    lote_full_id: int | None
+    novos_aplicados: int
+    atualizados_aplicados: int
+    ja_importados_ignorados: int
+    fora_escopo_registrados: int
+    pendencias_abertas: int
+    pacotes_pai_ignorados: int = 0
+    sugestoes_recebimento_full: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class ReapplyResult:
+    """Summary of reapplying open sanitized pending items without the original spreadsheet."""
+
+    resolvidas: int
+    ainda_abertas: int
+    itens_aplicados: int
+    lotes_full_vinculados: int

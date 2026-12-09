@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
 
@@ -17,7 +18,11 @@ from ml_inventory.domain.errors import (
     ValidationError,
 )
 from ml_inventory.domain.models import KitComponentSpec, MovementRecord
-from ml_inventory.domain.normalization import ensure_aware_sao_paulo
+from ml_inventory.domain.normalization import (
+    ensure_aware_sao_paulo,
+    normalize_whitespace,
+    strip_accents,
+)
 
 # Monotonic lifecycle rank for forward progression of order items.
 _CANONICAL_RANK: dict[EstadoEstoqueItem, int] = {
@@ -215,3 +220,214 @@ def compute_reversal_deltas(
     if already_reversed:
         raise ReversalError(f"Movement {original.id} has already been reversed.")
     return -original.delta_fisico, -original.delta_indisponivel
+
+
+@dataclass(frozen=True)
+class VendasBrStatusClassification:
+    """Result of mapping a `Vendas BR` row's status & shipping/return columns."""
+
+    target_state: EstadoEstoqueItem | None
+    dispatch_evidence: bool
+    return_evidence: bool
+    is_ambiguous: bool
+    ambiguity_reason: str | None = None
+
+
+_PRE_DISPATCH_PREFIXES = (
+    "etiqueta impressa",
+    "etiqueta pronta",
+    "etiqueta pendente",
+    "pronto para enviar",
+    "pronto para despachar",
+    "vamos enviar",
+    "voce deve despachar",
+    "voce precisa despachar",
+    "em preparacao",
+    "aguardando envio",
+    "envio pendente",
+    "a combinar",
+    "acordar entrega",
+    "pagamento aprovado",
+    "atrasado",
+    "despacho atrasado",
+    "pendente",
+    "aguardando disponibilidade",
+    "em processamento",
+)
+
+_DISPATCHED_PREFIXES = (
+    "a caminho",
+    "em transito",
+    "enviado",
+    "despachado",
+    "chegando",
+    "chegara",
+    "saiu para entrega",
+    "pronto para retirada",
+    "na agencia",
+    "esperando retirada",
+    "reprogramado",
+    "nao entregue",
+    "em rota",
+)
+
+_DELIVERED_PREFIXES = (
+    "entregue",
+    "entrega concluida",
+    "comprador retirou",
+)
+
+_RETURN_TOKENS = (
+    "devolucao",
+    "devolvido",
+    "devolvida",
+    "em devolucao",
+    "troca",
+)
+
+_CANCEL_TOKENS = (
+    "cancelado",
+    "cancelada",
+    "reembolsado",
+    "reembolsada",
+)
+
+
+def classify_vendas_br_channel(
+    *,
+    deposito: str | None,
+    forma_entrega: str | None,
+    inherited_channel: CanalLogistico | None = None,
+) -> CanalLogistico | None:
+    """Resolve `CASA` vs `FULL` from `Depósito`, `Envios -> Forma de entrega`, or package parent."""
+    dep_fold = strip_accents(normalize_whitespace(deposito)).casefold()
+    forma_fold = strip_accents(normalize_whitespace(forma_entrega)).casefold()
+
+    if dep_fold:
+        if "full" in dep_fold:
+            return CanalLogistico.FULL
+        if any(tok in dep_fold for tok in ("loja", "casa", "proprio", "vendedor", "seller")):
+            return CanalLogistico.CASA
+
+    if forma_fold:
+        if "full" in forma_fold:
+            return CanalLogistico.FULL
+        return CanalLogistico.CASA
+
+    return inherited_channel
+
+
+def classify_vendas_br_status(
+    *,
+    estado_ml: str | None,
+    descricao_status: str | None = None,
+    has_shipped_date: bool = False,
+    has_delivered_date: bool = False,
+    has_return_activity: bool = False,
+) -> VendasBrStatusClassification:
+    """Map Mercado Livre `Vendas BR` status + shipping/return signals to canonical item state."""
+    estado_fold = strip_accents(normalize_whitespace(estado_ml)).casefold()
+    desc_fold = strip_accents(normalize_whitespace(descricao_status)).casefold()
+    explicitly_not_shipped = any(
+        token in desc_fold
+        for token in ("nao foi enviad", "nao foi despachad", "antes do envio", "antes do despacho")
+    )
+
+    if has_return_activity or any(tok in estado_fold for tok in _RETURN_TOKENS):
+        had_dispatch = has_shipped_date or has_delivered_date or has_return_activity
+        if explicitly_not_shipped and not had_dispatch:
+            return VendasBrStatusClassification(EstadoEstoqueItem.CANCELADO, False, False, False)
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+            dispatch_evidence=had_dispatch,
+            return_evidence=True,
+            is_ambiguous=not had_dispatch,
+        )
+
+    if any(tok in estado_fold for tok in _CANCEL_TOKENS):
+        has_post_dispatch_signal = (
+            has_shipped_date
+            or has_delivered_date
+            or (
+                not explicitly_not_shipped
+                and any(
+                    tok in desc_fold
+                    for tok in ("a caminho", "devolv", "entregue", "despachad", "postad")
+                )
+            )
+        )
+        if has_post_dispatch_signal:
+            return VendasBrStatusClassification(
+                target_state=EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+                dispatch_evidence=True,
+                return_evidence=False,
+                is_ambiguous=True,
+                ambiguity_reason="Cancelamento com evidência de envio prévio aguardando confirmação física",
+            )
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.CANCELADO,
+            dispatch_evidence=False,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+
+    if any(estado_fold.startswith(prefix) for prefix in _DELIVERED_PREFIXES):
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.ENTREGUE,
+            dispatch_evidence=True,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+
+    if any(estado_fold.startswith(prefix) for prefix in _DISPATCHED_PREFIXES):
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.ENTREGUE if has_delivered_date else EstadoEstoqueItem.DESPACHADO,
+            dispatch_evidence=True,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+
+    if any(estado_fold.startswith(prefix) for prefix in _PRE_DISPATCH_PREFIXES):
+        if has_delivered_date:
+            return VendasBrStatusClassification(
+                target_state=EstadoEstoqueItem.ENTREGUE,
+                dispatch_evidence=True,
+                return_evidence=False,
+                is_ambiguous=False,
+            )
+        if has_shipped_date:
+            return VendasBrStatusClassification(
+                target_state=EstadoEstoqueItem.DESPACHADO,
+                dispatch_evidence=True,
+                return_evidence=False,
+                is_ambiguous=False,
+            )
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.RESERVADO,
+            dispatch_evidence=False,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+
+    if has_delivered_date:
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.ENTREGUE,
+            dispatch_evidence=True,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+    if has_shipped_date:
+        return VendasBrStatusClassification(
+            target_state=EstadoEstoqueItem.DESPACHADO,
+            dispatch_evidence=True,
+            return_evidence=False,
+            is_ambiguous=False,
+        )
+
+    return VendasBrStatusClassification(
+        target_state=None,
+        dispatch_evidence=False,
+        return_evidence=False,
+        is_ambiguous=True,
+        ambiguity_reason="Status ML não reconhecido para transição automática.",
+    )

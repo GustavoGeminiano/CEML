@@ -8,6 +8,10 @@ from typing import Any
 
 from python_calamine import CalamineWorkbook
 
+from ml_inventory.adapters.spreadsheets.xlsx_reports import (
+    XlsxHeaderInspection,
+    inspect_xlsx_headers,
+)
 from ml_inventory.domain.errors import BootstrapError
 from ml_inventory.domain.normalization import normalize_whitespace
 
@@ -37,18 +41,6 @@ class OdsEstoqueStructure:
     skipped_header_rows: tuple[int, ...]
     skipped_subtotal_rows: tuple[int, ...]
     duplicate_labels: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class XlsxHeaderInspection:
-    """Structural header validation result for XLSX reports (no data rows read)."""
-
-    report_kind: str
-    sheet_name: str
-    total_rows: int
-    matched_headers: tuple[str, ...]
-    missing_headers: tuple[str, ...]
-    is_valid: bool
 
 
 def _cell_str(value: Any) -> str:
@@ -165,81 +157,4 @@ def parse_ods_estoque(
         skipped_header_rows=tuple(skipped_headers),
         skipped_subtotal_rows=tuple(skipped_subtotals),
         duplicate_labels=dups,
-    )
-
-
-_VENDAS_BR_REQUIRED_HEADERS = (
-    "N.º de venda",
-    "Data de venda",
-    "Depósito",
-    "Estado",
-    "Pacote de diversos produtos",
-    "Pertence a um kit",
-    "Unidades",
-    "SKU",
-    "# de anúncio",
-    "Variação",
-)
-
-_FULL_RESUMO_REQUIRED_HEADERS = (
-    "Código ML",
-    "SKU",
-    "Anúncios com este produto",
-    "Entrada pendente",
-    "Em transferência",
-    "Devolvidas pelo comprador",
-    "Aptas para venda",
-    "Não aptas para venda",
-    "Temporariamente não aptas para venda",
-)
-
-
-def inspect_xlsx_headers(xlsx_path: str | Path) -> XlsxHeaderInspection:
-    """Inspect only sheet names and header rows of a `Vendas BR` or `Estoque Geral Full` XLSX.
-
-    Does not extract, print, or persist any data rows.
-    """
-    path = Path(xlsx_path)
-    if not path.exists():
-        raise BootstrapError(f"XLSX file not found: {path}")
-
-    wb = CalamineWorkbook.from_path(str(path))
-    if "Vendas BR" in wb.sheet_names:
-        sheet = "Vendas BR"
-        required = _VENDAS_BR_REQUIRED_HEADERS
-        kind = "VENDAS_BR"
-        header_limit = 8
-    elif "Resumo" in wb.sheet_names:
-        sheet = "Resumo"
-        required = _FULL_RESUMO_REQUIRED_HEADERS
-        kind = "ESTOQUE_FULL"
-        header_limit = 12
-    else:
-        return XlsxHeaderInspection(
-            report_kind="UNKNOWN",
-            sheet_name=wb.sheet_names[0] if wb.sheet_names else "",
-            total_rows=0,
-            matched_headers=(),
-            missing_headers=(),
-            is_valid=False,
-        )
-
-    rows = wb.get_sheet_by_name(sheet).to_python()
-    header_tokens: set[str] = set()
-    for row in rows[:header_limit]:
-        for cell in row:
-            if isinstance(cell, str) and cell.strip():
-                first_line = normalize_whitespace(cell.strip().splitlines()[0])
-                if first_line:
-                    header_tokens.add(first_line)
-
-    matched = tuple(h for h in required if h in header_tokens)
-    missing = tuple(h for h in required if h not in header_tokens)
-    return XlsxHeaderInspection(
-        report_kind=kind,
-        sheet_name=sheet,
-        total_rows=len(rows),
-        matched_headers=matched,
-        missing_headers=missing,
-        is_valid=len(missing) == 0,
     )

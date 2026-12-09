@@ -9,6 +9,10 @@ class ValidationError(InventoryError):
     """Raised when input arguments or domain invariants fail validation."""
 
 
+class SpreadsheetParseError(ValidationError):
+    """Raised when an imported spreadsheet fails header or row format validation."""
+
+
 class NotFoundError(InventoryError):
     """Raised when a requested entity does not exist."""
 

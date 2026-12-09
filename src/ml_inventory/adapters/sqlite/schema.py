@@ -318,3 +318,21 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
         ON pendencias(status, tipo)
     """,
 )
+
+SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    ALTER TABLE pendencias ADD COLUMN chave_referencia TEXT
+    """,
+    """
+    ALTER TABLE pendencias ADD COLUMN origem_relatorio TEXT
+    """,
+    """
+    CREATE UNIQUE INDEX idx_pendencias_aberta_chave
+        ON pendencias(tipo, chave_referencia)
+        WHERE status = 'ABERTA' AND chave_referencia IS NOT NULL
+    """,
+    """
+    CREATE INDEX idx_lotes_posicoes_full_ref
+        ON lotes_posicoes_full(referencia_em DESC, id DESC)
+    """,
+)

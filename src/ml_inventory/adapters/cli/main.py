@@ -18,7 +18,14 @@ from ml_inventory.application.bootstrap import (
     apply_bootstrap_manifest,
     generate_bootstrap_manifest,
 )
+from ml_inventory.application.imports import ImportService
 from ml_inventory.application.services import InventoryService
+from ml_inventory.domain.enums import (
+    AbrangenciaLoteFull,
+    StatusPendencia,
+    TipoIdentificadorExterno,
+    TipoRetorno,
+)
 from ml_inventory.domain.errors import InventoryError
 
 
@@ -77,6 +84,100 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to explicitly verified manifest JSON (required for enrollment).",
     )
     p_boot.add_argument("--sheet", default="ESTOQUE", help="Sheet name (default: ESTOQUE).")
+
+    p_prev = sub.add_parser(
+        "preview-xlsx",
+        help="Read-only preview of a Vendas BR or Estoque Geral Full XLSX file.",
+    )
+    p_prev.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_prev.add_argument("--xlsx", required=True, help="Path to .xlsx file.")
+    p_prev.add_argument(
+        "--abrangencia",
+        choices=["completo", "parcial"],
+        default="completo",
+        help="Coverage for Estoque Geral Full snapshots (default: completo).",
+    )
+    p_prev.add_argument("--referencia-em", help="Optional ISO-8601 override timestamp.")
+
+    p_imp = sub.add_parser(
+        "import-xlsx",
+        help="Transactionally import a Vendas BR or Estoque Geral Full XLSX file.",
+    )
+    p_imp.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_imp.add_argument("--xlsx", required=True, help="Path to .xlsx file.")
+    p_imp.add_argument(
+        "--abrangencia",
+        choices=["completo", "parcial"],
+        default="completo",
+        help="Coverage for Estoque Geral Full snapshots (default: completo).",
+    )
+    p_imp.add_argument("--referencia-em", help="Optional ISO-8601 override timestamp.")
+
+    p_lp = sub.add_parser("list-pendencias", help="List sanitized pending resolution items.")
+    p_lp.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_lp.add_argument(
+        "--status",
+        choices=["ABERTA", "RESOLVIDA", "IGNORADA"],
+        help="Filter by pending status.",
+    )
+
+    p_rl = sub.add_parser(
+        "resolve-link",
+        help="Link or exclude an unmapped identifier from a pending item and replay queue.",
+    )
+    p_rl.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_rl.add_argument("--pendencia-id", type=int, required=True, help="Pending item ID.")
+    p_rl_target = p_rl.add_mutually_exclusive_group(required=True)
+    p_rl_target.add_argument("--produto-id", type=int, help="Target physical product or kit ID.")
+    p_rl_target.add_argument(
+        "--fora-de-escopo",
+        action="store_true",
+        help="Mark this external identifier as out of scope.",
+    )
+    p_rl.add_argument(
+        "--tipo-identificador",
+        choices=[t.value for t in TipoIdentificadorExterno],
+        help="Optional explicit identifier type to register.",
+    )
+    p_rl.add_argument("--fator", type=int, default=1, help="Quantity factor (default: 1).")
+    p_rl.add_argument("--no-reapply", action="store_true", help="Do not replay open queue immediately.")
+
+    p_re = sub.add_parser(
+        "reapply-pendencias",
+        help="Reapply open VINCULO_PRODUTO pendencias from sanitized payloads without files.",
+    )
+    p_re.add_argument("--db", required=True, help="Path to SQLite database.")
+
+    p_rd = sub.add_parser(
+        "resolve-dispatch",
+        help="Resolve a CONFIRMACAO_DESPACHO pendencia.",
+    )
+    p_rd.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_rd.add_argument("--pendencia-id", type=int, required=True, help="Pending item ID.")
+    p_rd_flag = p_rd.add_mutually_exclusive_group(required=True)
+    p_rd_flag.add_argument("--dispatched", action="store_true", help="Confirm physical dispatch.")
+    p_rd_flag.add_argument("--not-dispatched", action="store_true", help="Keep without dispatch.")
+    p_rd.add_argument("--ocorrido-em", required=True, help="Aware ISO-8601 timestamp.")
+
+    p_rr = sub.add_parser(
+        "resolve-return",
+        help="Resolve a DEVOLUCAO_AMBIGUA pendencia.",
+    )
+    p_rr.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_rr.add_argument("--pendencia-id", type=int, required=True, help="Pending item ID.")
+    p_rr_disp = p_rr.add_mutually_exclusive_group(required=True)
+    p_rr_disp.add_argument("--had-dispatch", action="store_true", help="Confirm prior dispatch occurred.")
+    p_rr_disp.add_argument("--no-dispatch", action="store_true", help="Cancelled before dispatch.")
+    p_rr.add_argument(
+        "--tipo-retorno",
+        choices=[t.value for t in TipoRetorno],
+        help="Physical return classification (VENDA_OK or AVARIADA).",
+    )
+    p_rr.add_argument("--ocorrido-em", required=True, help="Aware ISO-8601 timestamp.")
+    p_rr.add_argument("--motivo", help="Optional reason/notes.")
+
+    p_fp = sub.add_parser("full-positions", help="Show latest official Full stock positions.")
+    p_fp.add_argument("--db", required=True, help="Path to SQLite database.")
 
     return parser
 
@@ -196,6 +297,189 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "skipped_subtotals": result.skipped_subtotals,
                     },
                     indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "preview-xlsx":
+            res = ImportService(args.db).preview_xlsx_import(
+                args.xlsx,
+                abrangencia=AbrangenciaLoteFull(args.abrangencia),
+                referencia_em=args.referencia_em,
+            )
+            print(
+                json.dumps(
+                    {
+                        "tipo": res.tipo.value,
+                        "nome_arquivo": res.nome_arquivo,
+                        "arquivo_hash": res.arquivo_hash,
+                        "ja_importado_identico": res.ja_importado_identico,
+                        "data_referencia": res.data_referencia,
+                        "periodo_inicio": res.periodo_inicio,
+                        "periodo_fim": res.periodo_fim,
+                        "abrangencia": res.abrangencia.value if res.abrangencia else None,
+                        "total_itens": res.total_itens,
+                        "novos": res.novos,
+                        "atualizados": res.atualizados,
+                        "ja_importados": res.ja_importados,
+                        "fora_escopo": res.fora_escopo,
+                        "pendentes": res.pendentes,
+                        "pacotes_pai_ignorados": res.pacotes_pai_ignorados,
+                        "detalhes_pendentes": list(res.detalhes_pendentes),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if args.command == "import-xlsx":
+            migrate_database(args.db)
+            res = ImportService(args.db).confirm_xlsx_import(
+                args.xlsx,
+                abrangencia=AbrangenciaLoteFull(args.abrangencia),
+                referencia_em=args.referencia_em,
+            )
+            print(
+                json.dumps(
+                    {
+                        "importacao_id": res.importacao_id,
+                        "tipo": res.tipo.value,
+                        "nome_arquivo": res.nome_arquivo,
+                        "arquivo_hash": res.arquivo_hash,
+                        "data_referencia": res.data_referencia,
+                        "periodo_inicio": res.periodo_inicio,
+                        "periodo_fim": res.periodo_fim,
+                        "abrangencia": res.abrangencia.value if res.abrangencia else None,
+                        "lote_full_id": res.lote_full_id,
+                        "novos_aplicados": res.novos_aplicados,
+                        "atualizados_aplicados": res.atualizados_aplicados,
+                        "ja_importados_ignorados": res.ja_importados_ignorados,
+                        "fora_escopo_registrados": res.fora_escopo_registrados,
+                        "pendencias_abertas": res.pendencias_abertas,
+                        "pacotes_pai_ignorados": res.pacotes_pai_ignorados,
+                        "sugestoes_recebimento_full": list(res.sugestoes_recebimento_full),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if args.command == "list-pendencias":
+            status_filter = StatusPendencia(args.status) if args.status else None
+            rows = InventoryService(args.db).list_pendencias(status_filter)
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.command == "resolve-link":
+            migrate_database(args.db)
+            tipo_id = (
+                TipoIdentificadorExterno(args.tipo_identificador)
+                if args.tipo_identificador
+                else None
+            )
+            res = ImportService(args.db).resolve_pending_link(
+                args.pendencia_id,
+                produto_id=args.produto_id,
+                fora_de_escopo=bool(args.fora_de_escopo),
+                tipo_identificador=tipo_id,
+                fator_quantidade=args.fator,
+                reapply=not args.no_reapply,
+            )
+            print(
+                json.dumps(
+                    {
+                        "resolvidas": res.resolvidas,
+                        "ainda_abertas": res.ainda_abertas,
+                        "itens_aplicados": res.itens_aplicados,
+                        "lotes_full_vinculados": res.lotes_full_vinculados,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "reapply-pendencias":
+            migrate_database(args.db)
+            res = ImportService(args.db).reapply_open_pendencias()
+            print(
+                json.dumps(
+                    {
+                        "resolvidas": res.resolvidas,
+                        "ainda_abertas": res.ainda_abertas,
+                        "itens_aplicados": res.itens_aplicados,
+                        "lotes_full_vinculados": res.lotes_full_vinculados,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "resolve-dispatch":
+            migrate_database(args.db)
+            item = ImportService(args.db).resolve_pending_dispatch(
+                args.pendencia_id,
+                dispatched=bool(args.dispatched),
+                ocorrido_em=args.ocorrido_em,
+            )
+            print(
+                json.dumps(
+                    {
+                        "chave_item_externa": item.chave_item_externa if item else None,
+                        "estado_estoque": item.estado_estoque.value if item else None,
+                        "baixa_despacho_aplicada": item.baixa_despacho_aplicada if item else None,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "resolve-return":
+            migrate_database(args.db)
+            tipo_ret = TipoRetorno(args.tipo_retorno) if args.tipo_retorno else None
+            item = ImportService(args.db).resolve_pending_return(
+                args.pendencia_id,
+                had_dispatch=bool(args.had_dispatch),
+                tipo_retorno=tipo_ret,
+                ocorrido_em=args.ocorrido_em,
+                motivo=args.motivo,
+            )
+            print(
+                json.dumps(
+                    {
+                        "chave_item_externa": item.chave_item_externa,
+                        "estado_estoque": item.estado_estoque.value,
+                        "tipo_retorno": item.tipo_retorno.value if item.tipo_retorno else None,
+                        "baixa_despacho_aplicada": item.baixa_despacho_aplicada,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "full-positions":
+            snaps = InventoryService(args.db).get_latest_full_positions()
+            print(
+                json.dumps(
+                    [
+                        {
+                            "codigo_ml": s.codigo_ml,
+                            "produto_id": s.produto_id,
+                            "lote_id": s.lote_id,
+                            "referencia_em": s.referencia_em,
+                            "abrangencia": s.abrangencia.value,
+                            "aptas_venda": s.aptas_venda,
+                            "nao_aptas_venda": s.nao_aptas_venda,
+                            "temporariamente_nao_aptas": s.temporariamente_nao_aptas,
+                            "entrada_pendente": s.entrada_pendente,
+                            "em_transferencia": s.em_transferencia,
+                            "devolvidas_comprador": s.devolvidas_comprador,
+                        }
+                        for s in snaps
+                    ],
+                    indent=2,
+                    ensure_ascii=False,
                 )
             )
             return 0
