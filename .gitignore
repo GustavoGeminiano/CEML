@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Packaging / Windows executable build
+build/
+dist/
+*.spec
+
+# Local database & backups
+*.db
+*.db-wal
+*.db-shm
+backups/
+
+# Spreadsheets (keep personal/sales data out of git)
+*.xlsx
+*.ods
+*.csv
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
