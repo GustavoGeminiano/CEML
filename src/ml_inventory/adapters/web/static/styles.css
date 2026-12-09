@@ -602,6 +602,7 @@ input[type="text"],
 input[type="password"],
 input[type="url"],
 input[type="number"],
+input[type="date"],
 input[type="datetime-local"],
 input[type="file"],
 select,
@@ -704,6 +705,71 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 14px;
+}
+
+.filter-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.filter-group-label {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.segmented-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.seg-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+
+.seg-option input[type="radio"] {
+  width: auto;
+  min-height: auto;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.seg-option:has(input[type="radio"]:checked) {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.details-card > summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 1.02rem;
+  color: var(--primary);
+}
+
+.details-card[open] > summary {
+  margin-bottom: 12px;
 }
 
 /* Mobile / Narrow Screen Responsiveness */

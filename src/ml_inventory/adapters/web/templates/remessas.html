@@ -52,6 +52,9 @@
 <section class="card" id="nova-remessa">
   <h2>Registrar envio ao Full</h2>
   <p class="muted">Ao registrar o envio, a quantidade sai do físico em casa e entra em <strong>Em Trânsito (Full)</strong> na mesma operação.</p>
+  {% if prefill_notice %}
+  <div class="alert alert-info" role="status">{{ prefill_notice }}</div>
+  {% endif %}
   <form method="post" action="/remessas">
     <div class="grid-3">
       <div class="form-group">
@@ -64,30 +67,31 @@
       </div>
       <div class="form-group">
         <label for="observacoes">Observações</label>
-        <input type="text" id="observacoes" name="observacoes" placeholder="Ex.: Caixa 1 coleta ML">
+        <input type="text" id="observacoes" name="observacoes" value="{{ prefill_observacoes or '' }}" placeholder="Ex.: Caixa 1 coleta ML">
       </div>
     </div>
 
     <h3>Itens enviados</h3>
     <div id="remessa-itens-lista">
-      {% for idx in range(3) %}
+      {% for idx in range(prefill_rows|length or 3) %}
+      {% set row = prefill_rows[idx] if prefill_rows else none %}
       <div class="grid-3 remessa-item-row" style="margin-bottom: 8px;">
         <div class="form-group" style="margin-bottom: 0;">
-          <label>Peça {{ idx + 1 }}</label>
+          <label>Peça {{ loop.index }}</label>
           <select name="produto_id">
             <option value="">— Selecione uma peça —</option>
             {% for p in products %}
-            <option value="{{ p.id }}">{{ p.nome }} ({{ p.codigo_interno }})</option>
+            <option value="{{ p.id }}"{% if row and p.id == row.produto_id %} selected{% endif %}>{{ p.nome }} ({{ p.codigo_interno }})</option>
             {% endfor %}
           </select>
         </div>
         <div class="form-group" style="margin-bottom: 0;">
           <label>Quantidade enviada</label>
-          <input type="number" name="quantidade_enviada" min="1" placeholder="Ex.: 2">
+          <input type="number" name="quantidade_enviada" min="1"{% if row %} value="{{ row.quantidade_enviada }}"{% endif %} placeholder="Ex.: 2">
         </div>
         <div class="form-group" style="margin-bottom: 0;">
           <label>Código ML (opcional)</label>
-          <input type="text" name="codigo_ml" placeholder="Ex.: MLC...">
+          <input type="text" name="codigo_ml"{% if row %} value="{{ row.codigo_ml or '' }}"{% endif %} placeholder="Ex.: MLC...">
         </div>
       </div>
       {% endfor %}

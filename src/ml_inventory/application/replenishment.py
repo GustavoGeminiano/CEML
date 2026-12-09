@@ -123,6 +123,29 @@ class ReplenishmentItemPlan:
     explicacao_resumo: str
 
 
+    @property
+    def estoque_da_rede(self) -> int:
+        return self.casa_disponivel + self.full_aptas + self.transito_full_reconciliado
+
+    @property
+    def frase_envio(self) -> str:
+        if self.base_previsao == "SEM_HISTORICO":
+            return "Ainda falta histórico de vendas para estimar o envio."
+        return (
+            f"Na chegada da remessa, a previsão é de {self.estoque_full_projetado_chegada} "
+            f"peça(s) no Full para uma meta de {self.alvo_full_pos_chegada}."
+        )
+
+    @property
+    def frase_compra(self) -> str:
+        if self.base_previsao == "SEM_HISTORICO" and not self.sugestao_compra:
+            return "Ainda falta histórico de vendas para estimar a compra."
+        return (
+            f"A meta é ter {self.alvo_echelon_compra} peça(s), contando "
+            f"{self.estoque_da_rede} na rede e {self.compras_em_caminho} a caminho do fornecedor."
+        )
+
+
 @dataclass(frozen=True)
 class ReplenishmentPlanResult:
     """Complete replenishment plan snapshot across all active tracked physical SKUs."""
@@ -134,6 +157,35 @@ class ReplenishmentPlanResult:
     config: ReplenishmentConfig
     perfil_calendario: CalendarProfile
     itens: tuple[ReplenishmentItemPlan, ...]
+
+
+def split_replenishment_lists(
+    plan: ReplenishmentPlanResult,
+) -> tuple[list[ReplenishmentItemPlan], list[ReplenishmentItemPlan]]:
+    """Split and sort a plan into actionable `(enviar_full, comprar_casa)` lists."""
+    enviar_full = sorted(
+        (
+            item
+            for item in plan.itens
+            if item.necessidade_full > 0 or item.risco_ruptura_antes_chegada
+        ),
+        key=lambda item: (
+            not item.risco_ruptura_antes_chegada,
+            -item.enviar_hoje,
+            -item.necessidade_full,
+            item.nome.casefold(),
+            item.produto_id,
+        ),
+    )
+    comprar_casa = sorted(
+        (item for item in plan.itens if item.sugestao_compra > 0),
+        key=lambda item: (
+            -item.sugestao_compra,
+            item.nome.casefold(),
+            item.produto_id,
+        ),
+    )
+    return enviar_full, comprar_casa
 
 
 def _fmt_rate(val: float) -> str:

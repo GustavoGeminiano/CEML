@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -28,16 +28,25 @@ from ml_inventory.adapters.mercadolivre import (
     MercadoLivreSyncService,
 )
 from ml_inventory.adapters.mercadolivre.client import HttpTransport
-from ml_inventory.adapters.spreadsheets.xlsx_export import export_stock_workbook_bytes
+from ml_inventory.adapters.spreadsheets.xlsx_export import (
+    export_replenishment_workbook_bytes,
+    export_stock_workbook_bytes,
+)
 from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
 from ml_inventory.adapters.sqlite.migrations import migrate_database
 from ml_inventory.adapters.web.paths import resolve_web_resource_dir
 from ml_inventory.application.backups import BackupService
 from ml_inventory.application.imports import ImportService
+from ml_inventory.application.replenishment import (
+    ReplenishmentService,
+    split_replenishment_lists,
+)
 from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
     ModoBase,
+    NivelSeguranca,
+    StatusCompraFornecedor,
     StatusPendencia,
     TipoIdentificadorExterno,
     TipoMovimentacao,
@@ -45,11 +54,12 @@ from ml_inventory.domain.enums import (
     TipoRecebimento,
     TipoRetorno,
 )
-from ml_inventory.domain.errors import InventoryError, ValidationError
+from ml_inventory.domain.errors import InventoryError, NotFoundError, ValidationError
 from ml_inventory.domain.models import (
     KitComponentSpec,
     ParsedEstoqueFullReport,
     ParsedVendasBrReport,
+    ReplenishmentConfig,
     ShipmentItemInput,
 )
 from ml_inventory.domain.normalization import (
@@ -139,6 +149,20 @@ def _fmt_dt(value: Any) -> str:
         return str(value)
 
 
+def _fmt_date(value: Any) -> str:
+    if not value:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SAO_PAULO_TZ)
+        else:
+            dt = dt.astimezone(SAO_PAULO_TZ)
+        return dt.strftime("%d/%m/%Y")
+    except ValueError:
+        return str(value)
+
+
 def _fmt_mov_tipo(value: Any) -> str:
     return _MOV_LABELS.get(str(value), str(value))
 
@@ -192,8 +216,11 @@ def _redirect_with_msg(
     ok: str | None = None,
     warn: str | None = None,
     err: str | None = None,
+    extra_params: dict[str, str] | None = None,
 ) -> RedirectResponse:
     params: dict[str, str] = {}
+    if extra_params:
+        params.update(extra_params)
     if ok:
         params["ok"] = ok
     if warn:
@@ -202,6 +229,32 @@ def _redirect_with_msg(
         params["err"] = err
     url = f"{path}?{urlencode(params)}" if params else path
     return RedirectResponse(url=url, status_code=303)
+
+
+def _parse_replenishment_filters(
+    inv: InventoryService,
+    semanas: str | None,
+    nivel: str | None,
+) -> tuple[int, NivelSeguranca, ReplenishmentConfig]:
+    """Validate and resolve `(semanas, nivel)` against saved replenishment defaults."""
+    cfg = inv.get_replenishment_config()
+    if semanas is None or not str(semanas).strip():
+        chosen_weeks = cfg.horizonte_padrao_semanas
+    else:
+        chosen_weeks = _parse_positive_int(semanas, field_label="Cobertura (semanas)")
+        if chosen_weeks not in (1, 2, 3, 4):
+            raise ValidationError("A cobertura desejada deve ser de 1, 2, 3 ou 4 semanas.")
+
+    if nivel is None or not str(nivel).strip():
+        chosen_nivel = cfg.nivel_seguranca_padrao
+    else:
+        raw_nivel = str(nivel).strip().upper()
+        try:
+            chosen_nivel = NivelSeguranca(raw_nivel)
+        except ValueError as exc:
+            raise ValidationError("O nível de proteção deve ser Normal ou Mais seguro.") from exc
+
+    return chosen_weeks, chosen_nivel, cfg
 
 
 def create_app(
@@ -324,6 +377,7 @@ def create_app(
 
     templates = Jinja2Templates(directory=str(resource_dir / "templates"))
     templates.env.filters["fmt_dt"] = _fmt_dt
+    templates.env.filters["fmt_date"] = _fmt_date
     templates.env.filters["fmt_mov_tipo"] = _fmt_mov_tipo
     templates.env.filters["fmt_pendencia_tipo"] = _fmt_pendencia_tipo
     templates.env.filters["urlencode"] = lambda v: quote(str(v), safe="")
@@ -880,6 +934,401 @@ def create_app(
             return _render_pendencias(request, error_msg=str(exc), status_code=400)
 
     # ------------------------------------------------------------------
+    # Planejar Reposição (Fase 6B)
+    # ------------------------------------------------------------------
+
+    def _reposicao_panel_ctx(
+        request: Request,
+        inv: InventoryService,
+        *,
+        semanas: int,
+        nivel: NivelSeguranca,
+        panel_error_msg: str | None = None,
+    ) -> dict[str, Any]:
+        rep = ReplenishmentService(db_path_obj)
+        plan = rep.generate_plan(horizonte_semanas=semanas, nivel_seguranca=nivel)
+        enviar_full_items, comprar_casa_items = split_replenishment_lists(plan)
+        enviar_ids = {item.produto_id for item in enviar_full_items}
+        comprar_ids = {item.produto_id for item in comprar_casa_items}
+        cobertos_full_items = [item for item in plan.itens if item.produto_id not in enviar_ids]
+        cobertos_compra_items = [item for item in plan.itens if item.produto_id not in comprar_ids]
+
+        cfg_app = inv.get_config()
+        open_pendencias = inv.list_pendencias(StatusPendencia.ABERTA)
+        vinculo_pendencias_count = sum(
+            1 for p in open_pendencias if p["tipo"] == TipoPendencia.VINCULO_PRODUTO.value
+        )
+
+        report_dates = inv.get_last_report_dates()
+        full_info = report_dates.get("estoque_full")
+        full_alert_kind: str | None = None
+        full_ref_dt: str | None = None
+        full_age_days = 0
+        if not full_info:
+            full_alert_kind = "missing"
+        else:
+            full_ref_dt = str(full_info["referencia_em"])
+            ref_dt = ensure_aware_sao_paulo(full_ref_dt)
+            age = datetime.now(SAO_PAULO_TZ) - ref_dt
+            if age > timedelta(days=2):
+                full_alert_kind = "stale"
+                full_age_days = max(1, age.days)
+
+        divergent_transit_items = [item for item in plan.itens if item.divergencia_transito_full]
+
+        return {
+            "request": request,
+            "plan": plan,
+            "config": plan.config,
+            "semanas": plan.horizonte_semanas,
+            "nivel": plan.nivel_seguranca.value,
+            "abertura_em": cfg_app.get("abertura_em"),
+            "vinculo_pendencias_count": vinculo_pendencias_count,
+            "full_alert_kind": full_alert_kind,
+            "full_ref_dt": full_ref_dt,
+            "full_age_days": full_age_days,
+            "divergent_transit_items": divergent_transit_items,
+            "enviar_full_items": enviar_full_items,
+            "comprar_casa_items": comprar_casa_items,
+            "cobertos_full_items": cobertos_full_items,
+            "cobertos_compra_items": cobertos_compra_items,
+            "total_enviar_hoje": sum(item.enviar_hoje for item in enviar_full_items),
+            "risco_count": sum(1 for item in enviar_full_items if item.risco_ruptura_antes_chegada),
+            "total_sugestao_compra": sum(item.sugestao_compra for item in comprar_casa_items),
+            "panel_error_msg": panel_error_msg,
+        }
+
+    def _render_reposicao(
+        request: Request,
+        *,
+        semanas: str | None = None,
+        nivel: str | None = None,
+        ok_msg: str | None = None,
+        warn_msg: str | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        filter_error: str | None = None
+        try:
+            chosen_weeks, chosen_nivel, saved_config = _parse_replenishment_filters(inv, semanas, nivel)
+        except (InventoryError, ValueError) as exc:
+            saved_config = inv.get_replenishment_config()
+            chosen_weeks = saved_config.horizonte_padrao_semanas
+            chosen_nivel = saved_config.nivel_seguranca_padrao
+            filter_error = str(exc)
+            if status_code == 200:
+                status_code = 400
+
+        panel_ctx = _reposicao_panel_ctx(
+            request,
+            inv,
+            semanas=chosen_weeks,
+            nivel=chosen_nivel,
+        )
+        products = [
+            p
+            for p in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+            if p.controla_estoque
+        ]
+        all_purchases = inv.list_supplier_purchases()
+        compras_em_caminho = [
+            c for c in all_purchases if c.status == StatusCompraFornecedor.EM_CAMINHO
+        ]
+        compras_historico = [
+            c for c in all_purchases if c.status != StatusCompraFornecedor.EM_CAMINHO
+        ][:10]
+        default_eta = (
+            datetime.now(SAO_PAULO_TZ).date()
+            + timedelta(days=panel_ctx["config"].lead_time_fornecedor_dias)
+        ).isoformat()
+
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="reposicao",
+            page_title="Planejar Reposição",
+            ok_msg=ok_msg,
+            warn_msg=warn_msg,
+            error_msg=error_msg or filter_error,
+        )
+        ctx.update(panel_ctx)
+        ctx.update(
+            {
+                "products": products,
+                "saved_config": saved_config,
+                "compras_em_caminho": compras_em_caminho,
+                "compras_historico": compras_historico,
+                "default_previsao_chegada": default_eta,
+            }
+        )
+        return templates.TemplateResponse(request, "reposicao.html", ctx, status_code=status_code)
+
+    @app.get("/reposicao", response_class=HTMLResponse)
+    def reposicao_page(
+        request: Request,
+        semanas: str | None = None,
+        nivel: str | None = None,
+    ) -> HTMLResponse:
+        return _render_reposicao(request, semanas=semanas, nivel=nivel)
+
+    @app.get("/reposicao/painel", response_class=HTMLResponse)
+    def reposicao_painel_partial(
+        request: Request,
+        semanas: str | None = None,
+        nivel: str | None = None,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        try:
+            chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(inv, semanas, nivel)
+        except (InventoryError, ValueError) as exc:
+            return templates.TemplateResponse(
+                request,
+                "partials/reposicao_painel.html",
+                {"request": request, "panel_error_msg": str(exc)},
+                status_code=400,
+            )
+        ctx = _reposicao_panel_ctx(
+            request,
+            inv,
+            semanas=chosen_weeks,
+            nivel=chosen_nivel,
+        )
+        return templates.TemplateResponse(request, "partials/reposicao_painel.html", ctx)
+
+    @app.get("/reposicao/exportar.xlsx")
+    def reposicao_exportar_xlsx(
+        request: Request,
+        semanas: str | None = None,
+        nivel: str | None = None,
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(inv, semanas, nivel)
+        except (InventoryError, ValueError) as exc:
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="reposicao",
+                page_title="Erro ao exportar plano",
+            )
+            ctx.update(
+                {
+                    "error_title": "Parâmetros inválidos na exportação",
+                    "error_message": str(exc),
+                    "back_url": "/reposicao",
+                }
+            )
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+
+        plan = ReplenishmentService(db_path_obj).generate_plan(
+            horizonte_semanas=chosen_weeks,
+            nivel_seguranca=chosen_nivel,
+        )
+        content = export_replenishment_workbook_bytes(plan)
+        stamp = datetime.now(SAO_PAULO_TZ).strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="plano_reposicao_{chosen_weeks}sem_{stamp}.xlsx"'
+                )
+            },
+        )
+
+    @app.post("/reposicao/compras")
+    def reposicao_compra_create(
+        request: Request,
+        produto_id: str = Form(...),
+        quantidade: str = Form(...),
+        previsao_chegada_em: str = Form(""),
+        pedido_em: str = Form(""),
+        observacoes: str = Form(""),
+        semanas: str = Form(""),
+        nivel: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(
+                inv, semanas or None, nivel or None
+            )
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            qty = _parse_positive_int(quantidade, field_label="Quantidade")
+            ordered_dt = (
+                _parse_form_datetime(pedido_em, field_label="Data do pedido")
+                if pedido_em.strip()
+                else datetime.now(SAO_PAULO_TZ)
+            )
+            eta_date = (
+                _parse_form_datetime(previsao_chegada_em, field_label="Previsão de chegada").date()
+                if previsao_chegada_em.strip()
+                else None
+            )
+            compra = inv.create_supplier_purchase(
+                produto_id=pid,
+                quantidade=qty,
+                pedido_em=ordered_dt,
+                previsao_chegada_em=eta_date,
+                observacoes=observacoes or None,
+            )
+            return _redirect_with_msg(
+                "/reposicao",
+                ok=f"Compra a caminho registrada: {compra.quantidade}x {compra.produto_nome}.",
+                extra_params={
+                    "semanas": str(chosen_weeks),
+                    "nivel": chosen_nivel.value,
+                },
+            )
+        except (InventoryError, ValueError) as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_reposicao(
+                request,
+                semanas=semanas or None,
+                nivel=nivel or None,
+                error_msg=str(exc),
+                status_code=status,
+            )
+
+    @app.post("/reposicao/compras/{compra_id}/chegou")
+    def reposicao_compra_chegou(
+        request: Request,
+        compra_id: int,
+        recebida_em: str = Form(""),
+        observacoes: str = Form(""),
+        semanas: str = Form(""),
+        nivel: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(
+                inv, semanas or None, nivel or None
+            )
+            dt = (
+                _parse_form_datetime(recebida_em, field_label="Data/hora da chegada")
+                if recebida_em.strip()
+                else datetime.now(SAO_PAULO_TZ)
+            )
+            compra = inv.confirm_supplier_purchase_receipt(
+                compra_id=compra_id,
+                recebida_em=dt,
+                observacoes=observacoes or None,
+            )
+            return _redirect_with_msg(
+                "/reposicao",
+                ok=(
+                    f"Compra recebida: +{compra.quantidade}x {compra.produto_nome} "
+                    "lançada no estoque em Casa."
+                ),
+                extra_params={
+                    "semanas": str(chosen_weeks),
+                    "nivel": chosen_nivel.value,
+                },
+            )
+        except (InventoryError, ValueError) as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_reposicao(
+                request,
+                semanas=semanas or None,
+                nivel=nivel or None,
+                error_msg=str(exc),
+                status_code=status,
+            )
+
+    @app.post("/reposicao/compras/{compra_id}/cancelar")
+    def reposicao_compra_cancelar(
+        request: Request,
+        compra_id: int,
+        motivo: str = Form(""),
+        semanas: str = Form(""),
+        nivel: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(
+                inv, semanas or None, nivel or None
+            )
+            compra = inv.cancel_supplier_purchase(
+                compra_id=compra_id,
+                motivo=motivo or None,
+            )
+            return _redirect_with_msg(
+                "/reposicao",
+                ok=f"Compra a caminho cancelada: {compra.quantidade}x {compra.produto_nome}.",
+                extra_params={
+                    "semanas": str(chosen_weeks),
+                    "nivel": chosen_nivel.value,
+                },
+            )
+        except (InventoryError, ValueError) as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_reposicao(
+                request,
+                semanas=semanas or None,
+                nivel=nivel or None,
+                error_msg=str(exc),
+                status_code=status,
+            )
+
+    @app.post("/reposicao/config")
+    def reposicao_config_update(
+        request: Request,
+        lead_time_full_dias: str = Form(...),
+        ciclo_reposicao_full_dias: str = Form(...),
+        lead_time_fornecedor_dias: str = Form(...),
+        ciclo_compra_dias: str = Form(...),
+        reserva_minima_casa: str = Form(...),
+        horizonte_padrao_semanas: str = Form(...),
+        nivel_seguranca_padrao: str = Form(...),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            lt_full = _parse_non_negative_int(
+                lead_time_full_dias, field_label="Prazo total até ficar vendável no Full"
+            )
+            ciclo_full = _parse_non_negative_int(
+                ciclo_reposicao_full_dias, field_label="Ciclo entre envios ao Full"
+            )
+            lt_forn = _parse_non_negative_int(
+                lead_time_fornecedor_dias, field_label="Prazo do fornecedor até Casa"
+            )
+            ciclo_comp = _parse_non_negative_int(
+                ciclo_compra_dias, field_label="Ciclo entre compras"
+            )
+            reserva = _parse_non_negative_int(
+                reserva_minima_casa, field_label="Reserva mínima em Casa"
+            )
+            horizonte = _parse_positive_int(
+                horizonte_padrao_semanas, field_label="Cobertura padrão (semanas)"
+            )
+            if horizonte not in (1, 2, 3, 4):
+                raise ValidationError("A cobertura padrão deve ser de 1, 2, 3 ou 4 semanas.")
+            try:
+                seg_enum = NivelSeguranca(nivel_seguranca_padrao.strip().upper())
+            except ValueError as exc:
+                raise ValidationError("A proteção padrão deve ser Normal ou Mais seguro.") from exc
+
+            inv.update_replenishment_config(
+                lead_time_full_dias=lt_full,
+                ciclo_reposicao_full_dias=ciclo_full,
+                lead_time_fornecedor_dias=lt_forn,
+                ciclo_compra_dias=ciclo_comp,
+                reserva_minima_casa=reserva,
+                horizonte_padrao_semanas=horizonte,
+                nivel_seguranca_padrao=seg_enum,
+            )
+            return _redirect_with_msg(
+                "/reposicao",
+                ok="Parâmetros e prazos da reposição atualizados com sucesso.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_reposicao(
+                request,
+                error_msg=str(exc),
+                status_code=400,
+            )
+
+    # ------------------------------------------------------------------
     # Remessas ao Full
     # ------------------------------------------------------------------
 
@@ -887,6 +1336,9 @@ def create_app(
         request: Request,
         *,
         filtro: str = "ABERTAS",
+        prefill_rows: list[dict[str, object]] | None = None,
+        prefill_notice: str | None = None,
+        prefill_observacoes: str | None = None,
         error_msg: str | None = None,
         status_code: int = 200,
     ) -> HTMLResponse:
@@ -904,15 +1356,85 @@ def create_app(
                 "products": products,
                 "suggestions": imp.suggest_full_shipment_receipts(),
                 "suggested_code": suggested_code,
+                "prefill_rows": prefill_rows or [],
+                "prefill_notice": prefill_notice,
+                "prefill_observacoes": prefill_observacoes or "",
             }
         )
         return templates.TemplateResponse(request, "remessas.html", ctx, status_code=status_code)
 
     @app.get("/remessas", response_class=HTMLResponse)
-    def remessas_page(request: Request, filtro: str = "ABERTAS") -> HTMLResponse:
+    def remessas_page(
+        request: Request,
+        filtro: str = "ABERTAS",
+        origem: str = "",
+        semanas: str | None = None,
+        nivel: str | None = None,
+    ) -> HTMLResponse:
         if filtro not in {"ABERTAS", "TODAS"}:
             filtro = "ABERTAS"
-        return _render_remessas(request, filtro=filtro)
+        inv, _, _ = _services()
+        prefill_rows: list[dict[str, object]] = []
+        prefill_notice: str | None = None
+        prefill_observacoes: str | None = None
+        error_msg: str | None = None
+        status_code = 200
+
+        if origem.strip().lower() == "reposicao":
+            try:
+                chosen_weeks, chosen_nivel, _ = _parse_replenishment_filters(inv, semanas, nivel)
+                plan = ReplenishmentService(db_path_obj).generate_plan(
+                    horizonte_semanas=chosen_weeks,
+                    nivel_seguranca=chosen_nivel,
+                )
+                enviar_full, _ = split_replenishment_lists(plan)
+                for item in enviar_full:
+                    if item.enviar_hoje <= 0:
+                        continue
+                    ml_links = [
+                        lnk.valor_identificador
+                        for lnk in inv.list_external_links_for_product(item.produto_id)
+                        if lnk.tipo_identificador == TipoIdentificadorExterno.CODIGO_ML
+                        and lnk.confirmado
+                        and not lnk.fora_de_escopo
+                    ]
+                    prefill_rows.append(
+                        {
+                            "produto_id": item.produto_id,
+                            "quantidade_enviada": item.enviar_hoje,
+                            "codigo_ml": ml_links[0] if len(ml_links) == 1 else "",
+                        }
+                    )
+                nivel_label = (
+                    "Mais seguro"
+                    if chosen_nivel == NivelSeguranca.CONSERVADOR
+                    else "Normal"
+                )
+                if prefill_rows:
+                    prefill_notice = (
+                        f"Pré-preenchido com {len(prefill_rows)} peça(s) do plano de reposição "
+                        f"({chosen_weeks} semana(s), proteção {nivel_label}). "
+                        "Confira e clique em Confirmar envio ao Full para efetivar."
+                    )
+                    prefill_observacoes = f"Reposição planejada ({chosen_weeks} sem.)"
+                else:
+                    prefill_notice = (
+                        f"Nenhuma peça com envio sugerido para hoje no plano "
+                        f"({chosen_weeks} semana(s), proteção {nivel_label})."
+                    )
+            except (InventoryError, ValueError) as exc:
+                error_msg = str(exc)
+                status_code = 400
+
+        return _render_remessas(
+            request,
+            filtro=filtro,
+            prefill_rows=prefill_rows,
+            prefill_notice=prefill_notice,
+            prefill_observacoes=prefill_observacoes,
+            error_msg=error_msg,
+            status_code=status_code,
+        )
 
     @app.post("/remessas")
     async def remessas_create(request: Request) -> Response:

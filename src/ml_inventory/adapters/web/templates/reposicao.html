@@ -1,0 +1,272 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="morning-bar">
+  <div>
+    <h1 class="page-title">Planejar Reposição</h1>
+    <p class="subtitle">Veja o que enviar de Casa para o Full hoje e o que comprar com o fornecedor sem comprar dobrado.</p>
+  </div>
+  <div class="morning-bar-actions">
+    <a href="/estoque" class="btn">Voltar ao Estoque</a>
+  </div>
+</div>
+
+<section class="card">
+  <form
+    method="get"
+    action="/reposicao"
+    id="reposicao-filtros-form"
+    class="filter-toolbar"
+    hx-get="/reposicao/painel"
+    hx-target="#reposicao-painel"
+    hx-swap="innerHTML"
+    hx-trigger="change, submit"
+    hx-sync="this:replace"
+  >
+    <div class="filter-group">
+      <span class="filter-group-label">Cobertura desejada</span>
+      <div class="segmented-group" role="radiogroup" aria-label="Cobertura desejada">
+        {% for w in [1, 2, 3, 4] %}
+        <label class="seg-option">
+          <input type="radio" name="semanas" value="{{ w }}" {% if semanas == w %}checked{% endif %}>
+          <span>{{ w }} {{ "semana" if w == 1 else "semanas" }}</span>
+        </label>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="filter-group">
+      <span class="filter-group-label">Nível de proteção</span>
+      <div class="segmented-group" role="radiogroup" aria-label="Nível de proteção">
+        <label class="seg-option">
+          <input type="radio" name="nivel" value="NORMAL" {% if nivel == "NORMAL" %}checked{% endif %}>
+          <span>Normal</span>
+        </label>
+        <label class="seg-option">
+          <input type="radio" name="nivel" value="CONSERVADOR" {% if nivel == "CONSERVADOR" %}checked{% endif %}>
+          <span>Mais seguro</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="inline-form">
+      <button type="submit" class="btn btn-sm">Atualizar plano</button>
+    </div>
+  </form>
+</section>
+
+<div id="reposicao-painel">
+  {% include "partials/reposicao_painel.html" %}
+</div>
+
+<section class="card" id="compras-caminho">
+  <h2>Compras a caminho (Fornecedor → Casa)</h2>
+  <p class="subtitle" style="margin-bottom: 12px;">
+    Pedidos já feitos ao fornecedor reduzem a sugestão de compra imediatamente. Quando chegarem, clique em <strong>Já chegou</strong> para dar entrada em Casa.
+  </p>
+
+  {% if products %}
+  <form method="post" action="/reposicao/compras" style="margin-bottom: 16px;">
+    <input type="hidden" name="semanas" value="{{ semanas }}" class="sync-semanas">
+    <input type="hidden" name="nivel" value="{{ nivel }}" class="sync-nivel">
+    <div class="grid-3">
+      <div class="form-group">
+        <label for="compra_forn_prod">Peça</label>
+        <select id="compra_forn_prod" name="produto_id" required>
+          <option value="">— Selecione uma peça —</option>
+          {% for p in products %}
+          <option value="{{ p.id }}">{{ p.nome }} ({{ p.codigo_interno }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="compra_forn_qtd">Quantidade</label>
+        <input type="number" id="compra_forn_qtd" name="quantidade" min="1" required placeholder="Ex.: 10">
+      </div>
+      <div class="form-group">
+        <label for="compra_forn_eta">Previsão de chegada</label>
+        <input type="date" id="compra_forn_eta" name="previsao_chegada_em" value="{{ default_previsao_chegada }}">
+      </div>
+    </div>
+    <div class="grid-2" style="align-items: end;">
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="compra_forn_obs">Observações (opcional)</label>
+        <input type="text" id="compra_forn_obs" name="observacoes" placeholder="Ex.: Pedido fábrica lote B">
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary">Registrar compra a caminho</button>
+      </div>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted">Nenhuma peça física cadastrada. <a href="/cadastros">Cadastre peças</a> primeiro.</p>
+  {% endif %}
+
+  {% if compras_em_caminho %}
+  <div class="table-wrap">
+    <table class="responsive-table">
+      <thead>
+        <tr>
+          <th>Peça</th>
+          <th class="num">Quantidade</th>
+          <th>Pedido em</th>
+          <th>Previsão</th>
+          <th>Observações</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in compras_em_caminho %}
+        <tr>
+          <td class="cell-primary" data-label="Peça">
+            <a href="/produtos/{{ c.produto_id }}"><strong>{{ c.produto_nome }}</strong></a>
+            <span class="muted">({{ c.codigo_interno }})</span>
+          </td>
+          <td class="num" data-label="Quantidade"><strong>{{ c.quantidade }}</strong></td>
+          <td data-label="Pedido em">{{ c.pedido_em | fmt_dt }}</td>
+          <td data-label="Previsão">{{ c.previsao_chegada_em | fmt_date }}</td>
+          <td data-label="Observações">{{ c.observacoes or "—" }}</td>
+          <td data-label="Ações">
+            <div class="inline-form">
+              <form method="post" action="/reposicao/compras/{{ c.id }}/chegou" class="inline-form">
+                <input type="hidden" name="semanas" value="{{ semanas }}" class="sync-semanas">
+                <input type="hidden" name="nivel" value="{{ nivel }}" class="sync-nivel">
+                <button type="submit" class="btn btn-sm btn-primary">Já chegou</button>
+              </form>
+              <form method="post" action="/reposicao/compras/{{ c.id }}/cancelar" class="inline-form">
+                <input type="hidden" name="semanas" value="{{ semanas }}" class="sync-semanas">
+                <input type="hidden" name="nivel" value="{{ nivel }}" class="sync-nivel">
+                <button type="submit" class="btn btn-sm btn-danger">Cancelar</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin: 0;">Nenhuma compra a caminho no momento.</p>
+  {% endif %}
+
+  {% if compras_historico %}
+  <details style="margin-top: 14px;">
+    <summary class="muted" style="cursor: pointer; font-weight: 600;">
+      Histórico recente de compras ({{ compras_historico|length }})
+    </summary>
+    <div class="table-wrap" style="margin-top: 8px;">
+      <table class="responsive-table">
+        <thead>
+          <tr>
+            <th>Peça</th>
+            <th class="num">Quantidade</th>
+            <th>Status</th>
+            <th>Data</th>
+            <th>Observações</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in compras_historico %}
+          <tr>
+            <td class="cell-primary" data-label="Peça">
+              <a href="/produtos/{{ c.produto_id }}"><strong>{{ c.produto_nome }}</strong></a>
+              <span class="muted">({{ c.codigo_interno }})</span>
+            </td>
+            <td class="num" data-label="Quantidade">{{ c.quantidade }}</td>
+            <td data-label="Status">
+              {% if c.status.value == "RECEBIDA" %}
+              <span class="badge badge-ok">Chegou</span>
+              {% else %}
+              <span class="badge badge-muted">Cancelada</span>
+              {% endif %}
+            </td>
+            <td data-label="Data">
+              {{ (c.recebida_em or c.updated_at or c.pedido_em) | fmt_dt }}
+            </td>
+            <td data-label="Observações">
+              {{ c.observacoes or "—" }}
+              {% if c.movimentacao_id %}
+              · <a href="/estorno?movimentacao_id={{ c.movimentacao_id }}">Estornar (#{{ c.movimentacao_id }})</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+</section>
+
+<details class="card details-card">
+  <summary>Parâmetros e prazos da reposição</summary>
+  <p class="muted" style="margin-top: 0;">
+    Ajuste os prazos de envio ao Full, entrega do fornecedor e valores padrão da tela.
+  </p>
+  <form method="post" action="/reposicao/config">
+    <div class="grid-3">
+      <div class="form-group">
+        <label for="cfg_lead_full">Prazo total até ficar vendável no Full (dias)</label>
+        <input type="number" id="cfg_lead_full" name="lead_time_full_dias" min="0" value="{{ config.lead_time_full_dias }}" required>
+      </div>
+      <div class="form-group">
+        <label for="cfg_ciclo_full">Ciclo entre envios ao Full (dias)</label>
+        <input type="number" id="cfg_ciclo_full" name="ciclo_reposicao_full_dias" min="0" value="{{ config.ciclo_reposicao_full_dias }}" required>
+      </div>
+      <div class="form-group">
+        <label for="cfg_lead_forn">Prazo do fornecedor até Casa (dias)</label>
+        <input type="number" id="cfg_lead_forn" name="lead_time_fornecedor_dias" min="0" value="{{ config.lead_time_fornecedor_dias }}" required>
+      </div>
+      <div class="form-group">
+        <label for="cfg_ciclo_compra">Ciclo entre compras (dias)</label>
+        <input type="number" id="cfg_ciclo_compra" name="ciclo_compra_dias" min="0" value="{{ config.ciclo_compra_dias }}" required>
+      </div>
+      <div class="form-group">
+        <label for="cfg_reserva">Reserva mínima em Casa (peças)</label>
+        <input type="number" id="cfg_reserva" name="reserva_minima_casa" min="0" value="{{ config.reserva_minima_casa }}" required>
+      </div>
+      <div class="form-group">
+        <label for="cfg_horizonte">Cobertura padrão (semanas)</label>
+        <select id="cfg_horizonte" name="horizonte_padrao_semanas">
+          {% for w in [1, 2, 3, 4] %}
+          <option value="{{ w }}" {% if saved_config.horizonte_padrao_semanas == w %}selected{% endif %}>{{ w }} {{ "semana" if w == 1 else "semanas" }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="cfg_nivel">Proteção padrão</label>
+        <select id="cfg_nivel" name="nivel_seguranca_padrao">
+          <option value="NORMAL" {% if saved_config.nivel_seguranca_padrao.value == "NORMAL" %}selected{% endif %}>Normal</option>
+          <option value="CONSERVADOR" {% if saved_config.nivel_seguranca_padrao.value == "CONSERVADOR" %}selected{% endif %}>Mais seguro</option>
+        </select>
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary">Salvar parâmetros</button>
+  </form>
+</details>
+
+<script>
+  (function () {
+    const form = document.getElementById("reposicao-filtros-form");
+    if (form) {
+      function syncFilters() {
+        const semEl = form.querySelector('input[name="semanas"]:checked');
+        const nivEl = form.querySelector('input[name="nivel"]:checked');
+        if (!semEl || !nivEl) return;
+        document.querySelectorAll(".sync-semanas").forEach(function (inp) { inp.value = semEl.value; });
+        document.querySelectorAll(".sync-nivel").forEach(function (inp) { inp.value = nivEl.value; });
+        if (window.history && window.history.replaceState) {
+          const params = new URLSearchParams({ semanas: semEl.value, nivel: nivEl.value });
+          window.history.replaceState(null, "", "/reposicao?" + params.toString());
+        }
+      }
+      form.addEventListener("change", syncFilters);
+    }
+    document.body.addEventListener("htmx:beforeSwap", function (evt) {
+      if (evt.detail.target && evt.detail.target.id === "reposicao-painel" && evt.detail.xhr.status === 400) {
+        evt.detail.shouldSwap = true;
+        evt.detail.isError = false;
+      }
+    });
+  })();
+</script>
+{% endblock %}

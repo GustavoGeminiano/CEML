@@ -90,6 +90,14 @@ No topo da tela, o botão **`☰ Menu`** abre todas as opções de forma organiz
   3. O sistema tira essas peças de **Em Casa** e coloca em **Indo pro Full**.
 - Quando o Full receber a caixa (total ou parcialmente), abra **`☰ Menu → Remessas Full`** e confirme o que chegou (ou registre eventual retorno/perda com motivo).
 
+### 4. **Planejar Reposição** (`☰ Menu → Planejar Reposição`)
+- Mostra duas listas práticas em português simples para decidir o dia sem fazer conta na mão:
+  1. **Enviar ao Full:** o que mandar hoje de Casa para o Full, respeitando o saldo livre em Casa, destacando o alerta **Risco de faltar antes da chegada** e oferecendo o botão **Criar remessa no Full** (que já abre **Remessas Full** preenchida para você só conferir e confirmar o envio).
+  2. **Comprar para Casa:** o que pedir ao fornecedor olhando o estoque da loja inteira (Casa + compras a caminho + Full + trânsito Full) para não comprar dobrado, com opção de **Exportar listas (.xlsx)** em duas abas.
+- Você pode alternar a **Cobertura desejada** (`1` a `4 semanas`) e o **Nível de proteção** (`Normal` ou `Mais seguro`) e acompanhar os alertas automáticos (abertura ausente, pendências de vínculo, posição Full ausente ou com mais de 48 horas e divergência de trânsito).
+- No quadro **Compras a caminho (Fornecedor → Casa)**, cadastre pedidos já feitos ao fornecedor; quando a mercadoria chegar em Casa, clique em **Já chegou** para dar entrada automática no estoque (ou **Cancelar** se o pedido não vier).
+- Em **Parâmetros e prazos da reposição** (seção recolhida no rodapé da tela), você pode ajustar prazos de entrega do Full e do fornecedor, reserva mínima em Casa e padrões iniciais.
+
 ### Outros recursos úteis
 - **Devoluções em Trânsito ("Já chegou"):** quando um cliente devolve uma calça comprada da loja (casa), a quantidade a caminho aparece na coluna **Devoluções em Trânsito** na tela de estoque.
   1. Clique no número amarelo da coluna **Devoluções em Trânsito** (ou entre no detalhe da peça).
@@ -98,6 +106,6 @@ No topo da tela, o botão **`☰ Menu`** abre todas as opções de forma organiz
      - **Chegou com avaria:** tira de trânsito, marca na coluna **Avariado** e **não soma no Disponível em Casa** (para não vender peça com defeito).
   3. Se o cliente devolveu mais de 1 peça e chegou só uma parte, informe a quantidade recebida que o restante continua em trânsito até chegar.
 - **Clicar no nome da peça** abre o card **"Explicação desde a última contagem"** (ex.: *10 no início − 2 vendas − 2 envios ao Full = 6 em casa*).
-- **Exportar (`.xlsx`)** na barra inicial gera uma planilha com o estoque em casa, pedidos reservados, devoluções em trânsito e remessas em aberto.
+- **Exportar listas (.xlsx)** na barra inicial gera uma planilha com o estoque em casa, pedidos reservados, devoluções em trânsito e remessas em aberto.
 - **Lançamentos** (no menu `☰`) permite registrar entrada de compra de fornecedor, retirada de peça do Full para casa e devolução física (**Chegou certo** ou **Chegou com avaria**).
 - **Estorno** (no menu `☰`) corrige algum lançamento feito por engano mantendo todo o histórico registrado.
