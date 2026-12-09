@@ -59,6 +59,8 @@ def verify_sqlite_integrity(db_path: str | Path) -> None:
         row = conn.execute("PRAGMA integrity_check;").fetchone()
         if row is None or str(row[0]).lower() != "ok":
             raise MigrationError(f"Integrity check failed for {path}: {row[0] if row else None}")
+    except sqlite3.Error as exc:
+        raise MigrationError(f"Invalid or corrupted SQLite database file ({path.name}): {exc}") from exc
     finally:
         conn.close()
 

@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Estorno guiado</h1>
+    <p class="subtitle">Corrija lançamentos errados mantendo pedidos, devoluções e remessas consistentes. Cada lançamento só pode ser estornado uma vez.</p>
+  </div>
+</div>
+
+<section class="card">
+  {% if movements %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Data/Hora</th>
+          <th>Peça</th>
+          <th>Operação</th>
+          <th class="num">Físico</th>
+          <th class="num">Avariado</th>
+          <th>Motivo & Efeito do Estorno</th>
+          <th>Ação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for mov in movements %}
+        <tr {% if selected_mov_id == mov.id %}style="background: #fffbeb;"{% endif %}>
+          <td>#{{ mov.id }}</td>
+          <td>{{ mov.ocorrido_em | fmt_dt }}</td>
+          <td><a href="/produtos/{{ mov.produto_id }}"><strong>{{ mov.produto_nome }}</strong></a></td>
+          <td><span class="badge badge-muted">{{ mov.tipo | fmt_mov_tipo }}</span></td>
+          <td class="num"><strong>{{ "%+d"|format(mov.delta_fisico) }}</strong></td>
+          <td class="num">{{ "%+d"|format(mov.delta_indisponivel) if mov.delta_indisponivel else "0" }}</td>
+          <td>
+            {{ mov.motivo or "—" }}
+            {% if mov.orientacao_estorno %}
+            <br><span class="muted">{{ mov.orientacao_estorno }}</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if mov.ja_estornada %}
+              <span class="badge badge-warn">Já estornada (#{{ mov.estorno_id }})</span>
+            {% elif mov.eh_estorno %}
+              <span class="badge badge-muted">Estorno</span>
+            {% elif mov.pode_estornar %}
+              <form method="post" action="/estorno/{{ mov.id }}" class="inline-form">
+                <input type="text" name="motivo" placeholder="Motivo obrigatório" required style="width: 190px;">
+                <input type="datetime-local" name="ocorrido_em" value="{{ now_local }}" required style="width: 185px;">
+                <button type="submit" class="btn btn-danger btn-sm">Estornar</button>
+              </form>
+            {% elif mov.remessa_id_ref %}
+              <a href="/remessas/{{ mov.remessa_id_ref }}" class="btn btn-sm">Abrir remessa</a>
+            {% else %}
+              <span class="badge badge-danger">Bloqueado</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin: 0;">Nenhuma movimentação registrada ainda.</p>
+  {% endif %}
+</section>
+{% endblock %}

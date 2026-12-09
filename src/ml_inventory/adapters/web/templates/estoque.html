@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Estoque atual</h1>
+  </div>
+  <div>
+    <a href="/estoque/exportar.xlsx" class="btn btn-primary">Exportar estoque (.xlsx)</a>
+  </div>
+</div>
+
+<section class="action-hero" aria-label="Ações principais">
+  <a href="/importar" class="action-card">
+    <strong>Importar planilhas</strong>
+    <span>Enviar relatório Vendas BR ou Estoque Geral do Full (.xlsx)</span>
+  </a>
+  <a href="/remessas#nova-remessa" class="action-card">
+    <strong>Registrar envio ao Full</strong>
+    <span>Dar saída de casa e acompanhar peças em trânsito</span>
+  </a>
+  <a href="/contagem" class="action-card">
+    <strong>Conferir estoque</strong>
+    <span>Informar quantas peças foram contadas na prateleira</span>
+  </a>
+</section>
+
+<section class="status-strip" aria-label="Últimas atualizações">
+  <div class="status-pill">
+    <span class="label">Última planilha Vendas BR</span>
+    <span class="value">
+      {% if report_dates.vendas_br %}
+        {{ (report_dates.vendas_br.data_referencia or report_dates.vendas_br.confirmed_at) | fmt_dt }}
+        <span class="muted">({{ report_dates.vendas_br.nome_arquivo }})</span>
+      {% else %}
+        Nenhuma importação confirmada
+      {% endif %}
+    </span>
+  </div>
+  <div class="status-pill">
+    <span class="label">Última posição oficial do Full</span>
+    <span class="value">
+      {% if report_dates.estoque_full %}
+        {{ report_dates.estoque_full.referencia_em | fmt_dt }}
+        <span class="badge {% if report_dates.estoque_full.abrangencia == 'completo' %}badge-ok{% else %}badge-warn{% endif %}">
+          {{ "Completo" if report_dates.estoque_full.abrangencia == "completo" else "Parcial" }}
+        </span>
+      {% else %}
+        Nenhuma posição oficial importada
+      {% endif %}
+    </span>
+  </div>
+</section>
+
+{% if not abertura_em %}
+<div class="alert alert-warning">
+  <strong>Base sem data de abertura:</strong> antes de importar o relatório Vendas BR, configure a contagem física inicial em
+  <a href="/contagem#abertura">Conferir estoque → Abertura inicial</a>.
+</div>
+{% endif %}
+
+{% if negative_products %}
+<div class="alert alert-error">
+  <strong>Atenção — disponibilidade ou físico negativo:</strong>
+  {% for item in negative_products %}
+    <a href="/produtos/{{ item.product.id }}"><strong>{{ item.product.nome }}</strong> (Disponível: {{ item.balance.disponivel }}, Físico: {{ item.balance.fisico }})</a>{% if not loop.last %}; {% endif %}
+  {% endfor %}.
+  Confira se falta lançar entrada de compra ou contagem física.
+</div>
+{% endif %}
+
+{% if open_pendencias_count %}
+<div class="alert alert-info">
+  Existem <strong>{{ open_pendencias_count }}</strong> pendência(s) aguardando sua revisão.
+  <a href="/pendencias" class="btn btn-sm" style="margin-left: 8px;">Abrir fila de pendências</a>
+</div>
+{% endif %}
+
+{% if full_suggestions %}
+<div class="alert alert-warning">
+  <strong>Sugestão de recebimento no Full ({{ full_suggestions|length }}):</strong>
+  o último relatório oficial do Full indicou <em>0 a caminho</em> para código(s) com remessa em aberto.
+  <a href="/remessas">Confira as remessas e confirme o que chegou</a>.
+</div>
+{% endif %}
+
+<div id="reservas-painel"></div>
+
+<section class="card">
+  <form method="get" action="/estoque" class="search-bar">
+    <input
+      type="text"
+      name="q"
+      value="{{ query }}"
+      placeholder="Buscar por modelo, cor, tamanho ou código..."
+      aria-label="Buscar peça por modelo, cor ou tamanho"
+      hx-get="/estoque/tabela"
+      hx-trigger="input changed delay:200ms, search"
+      hx-target="#estoque-tabela-container"
+      hx-include="this"
+    >
+    <button type="submit" class="btn">Buscar</button>
+    {% if query %}
+    <a href="/estoque" class="btn">Limpar</a>
+    {% endif %}
+  </form>
+
+  <p class="muted" style="margin-top: 0;">
+    Disponível em Casa = Físico − Avariado − Reservado.
+  </p>
+
+  <div id="estoque-tabela-container">
+    {% include "partials/estoque_table.html" %}
+  </div>
+</section>
+{% endblock %}

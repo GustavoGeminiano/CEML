@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Importar planilhas</h1>
+    <p class="subtitle">Envie uma planilha <strong>Vendas BR</strong> ou <strong>Estoque Geral do Full</strong> para conferir a prévia.</p>
+  </div>
+</div>
+
+{% if execution_result %}
+<section class="card" style="border-color: var(--success); background: #f4fbf6;">
+  <h2>Importação confirmada com sucesso</h2>
+  <p>
+    <strong>Tipo:</strong> {{ "Vendas BR" if execution_result.tipo.value == "VENDAS_BR" else "Estoque Geral do Full" }} ·
+    <strong>Arquivo:</strong> {{ execution_result.nome_arquivo }}
+    {% if execution_result.abrangencia %}
+    · <span class="badge badge-info">{{ execution_result.abrangencia.value | capitalize }}</span>
+    {% endif %}
+  </p>
+  <div class="stat-row">
+    <div class="stat-box"><span class="stat-label">Novos aplicados</span><span class="stat-val">{{ execution_result.novos_aplicados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Atualizados</span><span class="stat-val">{{ execution_result.atualizados_aplicados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Já importados</span><span class="stat-val">{{ execution_result.ja_importados_ignorados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Fora de escopo</span><span class="stat-val">{{ execution_result.fora_escopo_registrados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Pendências abertas</span><span class="stat-val">{{ execution_result.pendencias_abertas }}</span></div>
+  </div>
+  <div class="inline-form">
+    <a href="/estoque" class="btn btn-primary">Ver estoque atualizado</a>
+    {% if execution_result.pendencias_abertas > 0 %}
+    <a href="/pendencias" class="btn">Resolver pendências ({{ execution_result.pendencias_abertas }})</a>
+    {% endif %}
+  </div>
+
+  {% if execution_result.sugestoes_recebimento_full %}
+  <div class="alert alert-warning" style="margin-top: 14px; margin-bottom: 0;">
+    <strong>Sugestão manual de recebimento no Full:</strong>
+    o relatório mostrou <strong>0 a caminho</strong> para o(s) código(s) abaixo com remessa aberta.
+    Abra a remessa e confirme o que chegou.
+    <ul style="margin: 8px 0 0;">
+      {% for sug in execution_result.sugestoes_recebimento_full %}
+      <li>
+        <a href="/remessas/{{ sug.remessa_id }}?sugerir_produto={{ sug.produto_id }}">
+          Remessa <strong>{{ sug.remessa_codigo }}</strong> — {{ sug.produto_nome }} ({{ sug.codigo_ml }}):
+          {{ sug.pendente_remessa }} unidade(s) pendente(s), {{ sug.full_aptas_venda }} apta(s) no Full
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Enviar planilha (.xlsx)</h2>
+  {% if not abertura_em %}
+  <div class="alert alert-warning">
+    <strong>Falta registrar a primeira contagem de estoque.</strong>
+    Você já pode visualizar prévias, mas para confirmar uma planilha <strong>Vendas BR</strong> configure primeiro a abertura em
+    <a href="/contagem#abertura">Conferir estoque → Abertura inicial</a>.
+  </div>
+  {% endif %}
+
+  <form method="post" action="/importar/previa" enctype="multipart/form-data">
+    <div class="form-group">
+      <label for="arquivo">Arquivo .xlsx (Vendas BR ou Estoque Geral do Full)</label>
+      <input type="file" id="arquivo" name="arquivo" accept=".xlsx" required>
+      <p class="muted" style="margin: 4px 0 0;">Dados pessoais de compradores (CPF, nome, endereço e rastreio) são descartados na leitura e nunca são salvos no banco.</p>
+    </div>
+
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="abrangencia">Abrangência (apenas se for Estoque Geral do Full)</label>
+        <select id="abrangencia" name="abrangencia">
+          <option value="completo" selected>Relatório completo (todos os produtos do Full)</option>
+          <option value="parcial">Relatório parcial (mantém saldos anteriores de códigos ausentes)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="referencia_em">Data/hora de referência opcional (caso o Full não traga no cabeçalho)</label>
+        <input type="datetime-local" id="referencia_em" name="referencia_em">
+      </div>
+    </div>
+
+    <button type="submit" class="btn btn-primary">Analisar e ver prévia</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Histórico de importações</h2>
+  {% if imports_history %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Data confirmação</th>
+          <th>Tipo</th>
+          <th>Arquivo</th>
+          <th>Período / Referência</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for imp in imports_history %}
+        <tr>
+          <td>#{{ imp.id }}</td>
+          <td>{{ (imp.confirmed_at or imp.created_at) | fmt_dt }}</td>
+          <td>
+            <span class="badge badge-info">
+              {{ "Vendas BR" if imp.tipo == "VENDAS_BR" else ("Estoque Full" if imp.tipo == "ESTOQUE_FULL" else imp.tipo) }}
+            </span>
+            {% if imp.abrangencia %}
+            <span class="badge badge-muted">{{ imp.abrangencia }}</span>
+            {% endif %}
+          </td>
+          <td>{{ imp.nome_arquivo }}</td>
+          <td>
+            {% if imp.periodo_inicio and imp.periodo_fim and imp.periodo_inicio != imp.periodo_fim %}
+              {{ imp.periodo_inicio | fmt_dt }} até {{ imp.periodo_fim | fmt_dt }}
+            {% elif imp.data_referencia %}
+              {{ imp.data_referencia | fmt_dt }}
+            {% else %}
+              —
+            {% endif %}
+          </td>
+          <td><span class="badge badge-ok">{{ imp.status }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhuma planilha importada ainda.</p>
+  {% endif %}
+</section>
+{% endblock %}

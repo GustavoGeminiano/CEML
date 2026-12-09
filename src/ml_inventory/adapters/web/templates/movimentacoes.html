@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Lançamentos em casa</h1>
+    <p class="subtitle">Registre entrada de compra de fornecedor, retirada de peça do Full para casa e devoluções vendáveis ou avariadas.</p>
+  </div>
+</div>
+
+<div class="grid-3">
+  <section class="card">
+    <h2>Entrada de compra</h2>
+    <p class="muted">Soma peças novas compradas de fornecedor ao estoque físico em casa.</p>
+    <form method="post" action="/movimentacoes/compra">
+      <div class="form-group">
+        <label for="compra_prod">Peça</label>
+        <select id="compra_prod" name="produto_id" required>
+          <option value="">— Selecione uma peça —</option>
+          {% for p in products %}
+          <option value="{{ p.id }}" {% if selected_produto_id == p.id %}selected{% endif %}>{{ p.nome }} ({{ p.codigo_interno }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="compra_qtd">Quantidade</label>
+        <input type="number" id="compra_qtd" name="quantidade" min="1" required>
+      </div>
+      <div class="form-group">
+        <label for="compra_dt">Data/hora</label>
+        <input type="datetime-local" id="compra_dt" name="ocorrido_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="compra_mot">Observação / Nota</label>
+        <input type="text" id="compra_mot" name="motivo" placeholder="Ex.: Reposição fornecedor">
+      </div>
+      <button type="submit" class="btn btn-primary">Registrar compra</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Retirada do Full para casa</h2>
+    <p class="muted">Peça que estava no estoque do Full e voltou fisicamente para a sua casa.</p>
+    <form method="post" action="/movimentacoes/retirada-full">
+      <div class="form-group">
+        <label for="ret_prod">Peça</label>
+        <select id="ret_prod" name="produto_id" required>
+          <option value="">— Selecione uma peça —</option>
+          {% for p in products %}
+          <option value="{{ p.id }}" {% if selected_produto_id == p.id %}selected{% endif %}>{{ p.nome }} ({{ p.codigo_interno }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="ret_qtd">Quantidade</label>
+        <input type="number" id="ret_qtd" name="quantidade" min="1" required>
+      </div>
+      <div class="form-group">
+        <label for="ret_cond">Condição da peça recebida</label>
+        <select id="ret_cond" name="avariada">
+          <option value="false" selected>Vendável (entra no disponível em casa)</option>
+          <option value="true">Avariada (entra como indisponível)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="ret_dt">Data/hora</label>
+        <input type="datetime-local" id="ret_dt" name="ocorrido_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="ret_mot">Motivo / observação</label>
+        <input type="text" id="ret_mot" name="motivo" placeholder="Ex.: Retirada solicitada ao Full">
+      </div>
+      <button type="submit" class="btn btn-primary">Registrar retirada do Full</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Confirmar devolução física</h2>
+    <p class="muted">A devolução só volta ao físico após você conferir se chegou vendável ou avariada.</p>
+    <form method="post" action="/movimentacoes/devolucao">
+      <div class="form-group">
+        <label for="dev_chave">Pedido / item elegível</label>
+        {% if eligible_returns %}
+        <select id="dev_chave" name="chave_item_externa" required>
+          <option value="">— Selecione o pedido —</option>
+          {% for item in eligible_returns %}
+          <option value="{{ item.chave_item_externa }}">
+            Venda {{ item.numero_venda }} — {{ item.produto_nome or item.chave_item_externa }} ({{ item.quantidade_pedida }}x, {{ item.estado_estoque }})
+          </option>
+          {% endfor %}
+        </select>
+        {% else %}
+        <input type="text" id="dev_chave" name="chave_item_externa" placeholder="Chave externa do item" required>
+        <p class="muted" style="margin: 4px 0 0;">Nenhum item despachado ou em devolução aberta no momento.</p>
+        {% endif %}
+      </div>
+      <div class="form-group">
+        <label for="dev_tipo">Condição física recebida</label>
+        <select id="dev_tipo" name="tipo_retorno" required>
+          <option value="VENDA_OK">Vendável (boa condição — volta ao disponível)</option>
+          <option value="AVARIADA">Avariada (soma no físico e no avariado, sem liberar venda)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="dev_dt">Data/hora do recebimento</label>
+        <input type="datetime-local" id="dev_dt" name="ocorrido_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="dev_mot">Observação</label>
+        <input type="text" id="dev_mot" name="motivo" placeholder="Ex.: Costura perfeita / Rasgo no tecido">
+      </div>
+      <button type="submit" class="btn btn-primary">Confirmar devolução</button>
+    </form>
+  </section>
+</div>
+
+<section class="card">
+  <h2>Últimas movimentações registradas</h2>
+  {% if recent_movements %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Data/Hora</th>
+          <th>Peça</th>
+          <th>Tipo</th>
+          <th class="num">Físico</th>
+          <th class="num">Avariado</th>
+          <th>Motivo</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in recent_movements %}
+        <tr>
+          <td>#{{ m.id }}</td>
+          <td>{{ m.ocorrido_em | fmt_dt }}</td>
+          <td><a href="/produtos/{{ m.produto_id }}">{{ m.produto_nome }}</a></td>
+          <td><span class="badge badge-muted">{{ m.tipo | fmt_mov_tipo }}</span></td>
+          <td class="num"><strong>{{ "%+d"|format(m.delta_fisico) }}</strong></td>
+          <td class="num">{{ "%+d"|format(m.delta_indisponivel) if m.delta_indisponivel else "0" }}</td>
+          <td>{{ m.motivo or "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhuma movimentação registrada ainda.</p>
+  {% endif %}
+</section>
+{% endblock %}

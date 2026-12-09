@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Prévia da importação</h1>
+  <p class="subtitle">Confira os dados antes de importar.</p>
+  </div>
+  <a href="/importar" class="btn">Voltar</a>
+</div>
+
+<section class="card">
+  <div class="grid-2" style="margin-bottom: 12px;">
+    <div>
+      <strong>Tipo detectado:</strong>
+      <span class="badge badge-info">{{ "Vendas BR" if preview.tipo.value == "VENDAS_BR" else "Estoque Geral do Full" }}</span><br>
+      <strong>Arquivo:</strong> {{ preview.nome_arquivo }}
+    </div>
+    <div>
+      {% if preview.periodo_inicio and preview.periodo_fim and preview.periodo_inicio != preview.periodo_fim %}
+      <strong>Período dos pedidos:</strong> {{ preview.periodo_inicio | fmt_dt }} até {{ preview.periodo_fim | fmt_dt }}<br>
+      {% endif %}
+      {% if preview.data_referencia %}
+      <strong>Data de referência:</strong> {{ preview.data_referencia | fmt_dt }}<br>
+      {% endif %}
+      {% if preview.abrangencia %}
+      <strong>Abrangência:</strong> {{ "Relatório completo" if preview.abrangencia.value == "completo" else "Relatório parcial" }}
+      {% endif %}
+    </div>
+  </div>
+
+  {% if preview.ja_importado_identico %}
+  <div class="alert alert-warning">
+    <strong>Arquivo idêntico já importado anteriormente!</strong>
+    Este mesmo arquivo já foi confirmado antes. Para evitar duplicidade, a confirmação está bloqueada.
+  </div>
+  {% endif %}
+
+  <div class="stat-row">
+    <div class="stat-box"><span class="stat-label">Total analisado</span><span class="stat-val">{{ preview.total_itens }}</span></div>
+    <div class="stat-box"><span class="stat-label">Novos</span><span class="stat-val">{{ preview.novos }}</span></div>
+    <div class="stat-box"><span class="stat-label">Atualizados</span><span class="stat-val">{{ preview.atualizados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Já importados</span><span class="stat-val">{{ preview.ja_importados }}</span></div>
+    <div class="stat-box"><span class="stat-label">Fora de escopo</span><span class="stat-val">{{ preview.fora_escopo }}</span></div>
+    <div class="stat-box"><span class="stat-label">Pendentes</span><span class="stat-val">{{ preview.pendentes }}</span></div>
+    {% if preview.pacotes_pai_ignorados %}
+    <div class="stat-box"><span class="stat-label">Pacotes (linhas-mãe)</span><span class="stat-val">{{ preview.pacotes_pai_ignorados }}</span></div>
+    {% endif %}
+  </div>
+
+  {% if preview.detalhes_pendentes %}
+  <h3>Itens que irão para a fila de pendências ({{ preview.detalhes_pendentes|length }})</h3>
+  <div class="table-wrap" style="margin-bottom: 16px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Tipo</th>
+          <th>Identificador</th>
+          <th>Motivo</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in preview.detalhes_pendentes[:50] %}
+        <tr>
+          <td>{{ p.tipo | fmt_pendencia_tipo }}</td>
+          <td>
+            {% if p.codigo_ml %}Código ML: <code>{{ p.codigo_ml }}</code>{% endif %}
+            {% if p.anuncio_id %}Anúncio: <code>{{ p.anuncio_id }}</code>{% endif %}
+            {% if p.variacao %} ({{ p.variacao }}){% endif %}
+            {% if p.sku %} · SKU: <code>{{ p.sku }}</code>{% endif %}
+            {% if p.chave_item_externa and not p.anuncio_id and not p.codigo_ml %}<code>{{ p.chave_item_externa }}</code>{% endif %}
+          </td>
+          <td>{{ p.motivo }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if preview.detalhes_pendentes|length > 50 %}
+    <p class="muted">Mostrando os primeiros 50 itens pendentes.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <form method="post" action="/importar/confirmar" class="inline-form">
+    <input type="hidden" name="token" value="{{ preview_token }}">
+    <button type="submit" class="btn btn-primary" {% if preview.ja_importado_identico %}disabled{% endif %}>
+      Confirmar importação
+    </button>
+    <a href="/importar" class="btn">Cancelar</a>
+  </form>
+</section>
+{% endblock %}

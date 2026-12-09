@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Remessas ao Full</h1>
+    <p class="subtitle">Envios de estoque de casa para o Mercado Livre Full, acompanhando saldo em trânsito e recebimentos parciais ou totais.</p>
+  </div>
+</div>
+
+{% if suggestions %}
+<section class="card" style="border-color: var(--warning); background: #fffdf5;">
+  <h2>Sugestões de confirmação manual ({{ suggestions|length }})</h2>
+  <p class="muted">
+    O último relatório oficial do Full indicou <strong>0 unidades a caminho</strong> para os códigos abaixo.
+    Por segurança, nenhuma remessa é baixada automaticamente — confira e confirme abaixo:
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Remessa</th>
+          <th>Peça</th>
+          <th>Código ML</th>
+          <th class="num">Pendente na remessa</th>
+          <th class="num">Aptas no Full</th>
+          <th>Posição Full de</th>
+          <th>Ação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for sug in suggestions %}
+        <tr>
+          <td><strong>{{ sug.remessa_codigo }}</strong></td>
+          <td>{{ sug.produto_nome }} ({{ sug.codigo_interno }})</td>
+          <td><code>{{ sug.codigo_ml }}</code></td>
+          <td class="num"><strong>{{ sug.pendente_remessa }}</strong></td>
+          <td class="num">{{ sug.full_aptas_venda }}</td>
+          <td>{{ sug.referencia_em | fmt_dt }}</td>
+          <td>
+            <a href="/remessas/{{ sug.remessa_id }}?sugerir_produto={{ sug.produto_id }}" class="btn btn-primary btn-sm">
+              Conferir e confirmar
+            </a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card" id="nova-remessa">
+  <h2>Registrar envio ao Full</h2>
+  <p class="muted">Ao registrar o envio, a quantidade sai do físico em casa e entra em <strong>Em Trânsito (Full)</strong> na mesma operação.</p>
+  <form method="post" action="/remessas">
+    <div class="grid-3">
+      <div class="form-group">
+        <label for="codigo">Código da remessa</label>
+        <input type="text" id="codigo" name="codigo" value="{{ suggested_code }}" required>
+      </div>
+      <div class="form-group">
+        <label for="enviada_em">Data/hora do envio</label>
+        <input type="datetime-local" id="enviada_em" name="enviada_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="observacoes">Observações</label>
+        <input type="text" id="observacoes" name="observacoes" placeholder="Ex.: Caixa 1 coleta ML">
+      </div>
+    </div>
+
+    <h3>Itens enviados</h3>
+    <div id="remessa-itens-lista">
+      {% for idx in range(3) %}
+      <div class="grid-3 remessa-item-row" style="margin-bottom: 8px;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label>Peça {{ idx + 1 }}</label>
+          <select name="produto_id">
+            <option value="">— Selecione uma peça —</option>
+            {% for p in products %}
+            <option value="{{ p.id }}">{{ p.nome }} ({{ p.codigo_interno }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label>Quantidade enviada</label>
+          <input type="number" name="quantidade_enviada" min="1" placeholder="Ex.: 2">
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label>Código ML (opcional)</label>
+          <input type="text" name="codigo_ml" placeholder="Ex.: MLC...">
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="inline-form" style="margin-top: 10px;">
+      <button type="button" class="btn" onclick="adicionarLinhaRemessa()">+ Adicionar outra peça</button>
+      <button type="submit" class="btn btn-primary">Confirmar envio ao Full</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="page-header" style="margin-bottom: 12px;">
+    <h2 style="margin: 0;">Lista de remessas</h2>
+    <div class="inline-form">
+      <a href="/remessas?filtro=ABERTAS" class="btn btn-sm {% if filtro == 'ABERTAS' %}btn-primary{% endif %}">Em aberto / Parciais</a>
+      <a href="/remessas?filtro=TODAS" class="btn btn-sm {% if filtro == 'TODAS' %}btn-primary{% endif %}">Todas</a>
+    </div>
+  </div>
+
+  {% if shipments %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Código</th>
+          <th>Enviada em</th>
+          <th>Status</th>
+          <th class="num">Enviadas</th>
+          <th class="num">Recebidas Full</th>
+          <th class="num">Retornadas</th>
+          <th class="num">Perdas</th>
+          <th class="num">Pendentes</th>
+          <th>Ação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in shipments %}
+        <tr>
+          <td><a href="/remessas/{{ r.id }}"><strong>{{ r.codigo }}</strong></a></td>
+          <td>{{ r.enviada_em | fmt_dt }}</td>
+          <td><span class="badge {% if r.status.value in ['RECEBIDA'] %}badge-ok{% elif r.status.value in ['ABERTA', 'PARCIAL'] %}badge-info{% elif r.status.value == 'ENCERRADA' %}badge-warn{% else %}badge-muted{% endif %}">{{ r.status.value }}</span></td>
+          <td class="num">{{ r.total_enviada }}</td>
+          <td class="num">{{ r.total_recebida }}</td>
+          <td class="num">{{ r.total_retornada }}</td>
+          <td class="num">{{ r.total_perdida }}</td>
+          <td class="num"><strong>{{ r.total_pendente }}</strong></td>
+          <td><a href="/remessas/{{ r.id }}" class="btn btn-sm">Abrir</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin: 0;">Nenhuma remessa cadastrada neste filtro.</p>
+  {% endif %}
+</section>
+
+<script>
+function adicionarLinhaRemessa() {
+  const container = document.getElementById("remessa-itens-lista");
+  const rows = container.querySelectorAll(".remessa-item-row");
+  const template = rows[0].cloneNode(true);
+  const nextIndex = rows.length + 1;
+  template.querySelector("label").textContent = "Peça " + nextIndex;
+  template.querySelector("select").value = "";
+  template.querySelectorAll("input").forEach(inp => inp.value = "");
+  container.appendChild(template);
+}
+</script>
+{% endblock %}

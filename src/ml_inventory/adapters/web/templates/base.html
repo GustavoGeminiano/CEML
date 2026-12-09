@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title or "Controle de Estoque" }} — Mercado Livre & Full</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a href="/estoque" class="topbar-brand">
+      <span>Controle de Estoque</span>
+    </a>
+    <nav class="nav-links" aria-label="Navegação principal">
+      <a href="/estoque" class="nav-link {% if active_nav == 'estoque' %}active{% endif %}">Estoque</a>
+      <a href="/importar" class="nav-link {% if active_nav == 'importar' %}active{% endif %}">Importar planilhas</a>
+      <a href="/pendencias" class="nav-link {% if active_nav == 'pendencias' %}active{% endif %}">
+        Pendências
+        {% if open_pendencias_count %}
+        <span class="nav-badge">{{ open_pendencias_count }}</span>
+        {% endif %}
+      </a>
+      <a href="/remessas" class="nav-link {% if active_nav == 'remessas' %}active{% endif %}">Remessas Full</a>
+      <a href="/movimentacoes" class="nav-link {% if active_nav == 'movimentacoes' %}active{% endif %}">Lançamentos</a>
+      <a href="/contagem" class="nav-link {% if active_nav == 'contagem' %}active{% endif %}">Conferir estoque</a>
+      <a href="/estorno" class="nav-link {% if active_nav == 'estorno' %}active{% endif %}">Estorno</a>
+      <a href="/cadastros" class="nav-link {% if active_nav == 'cadastros' %}active{% endif %}">Cadastros</a>
+      <a href="/backup" class="nav-link {% if active_nav == 'backup' %}active{% endif %}">Backup</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    {% if ok_msg %}
+    <div class="alert alert-success" role="status">{{ ok_msg }}</div>
+    {% endif %}
+    {% if warn_msg %}
+    <div class="alert alert-warning" role="alert">{{ warn_msg }}</div>
+    {% endif %}
+    {% if error_msg %}
+    <div class="alert alert-error" role="alert">{{ error_msg }}</div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

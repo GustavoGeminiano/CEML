@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -49,6 +50,7 @@ from ml_inventory.domain.normalization import (
     format_iso_sao_paulo,
     normalize_code,
     normalize_whitespace,
+    strip_accents,
 )
 from ml_inventory.domain.rules import (
     classify_initial_order_item,
@@ -112,6 +114,25 @@ class InventoryService:
                         updated_at = excluded.updated_at;
                     """,
                     (cleaned, now, now),
+                )
+            return self.get_config()
+        finally:
+            conn.close()
+
+    def clear_backup_folder(self) -> dict[str, str | None]:
+        """Clear `configuracoes.pasta_backup`."""
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                conn.execute(
+                    """
+                    UPDATE configuracoes
+                    SET pasta_backup = NULL,
+                        updated_at = ?
+                    WHERE id = 1;
+                    """,
+                    (now,),
                 )
             return self.get_config()
         finally:
@@ -593,6 +614,47 @@ class InventoryService:
                     quantidade_contada=quantidade_contada,
                     motivo=normalize_whitespace(motivo),
                     referencia_tipo="contagem",
+                    referencia_id=None,
+                    ocorrido_em=occurred_iso,
+                )
+        finally:
+            conn.close()
+
+    def record_full_withdrawal(
+        self,
+        *,
+        produto_id: int,
+        quantidade: int,
+        ocorrido_em: datetime | str,
+        avariada: bool = False,
+        motivo: str | None = None,
+    ) -> MovementRecord:
+        """Record withdrawal/return of a piece from Full stock back to home (`RETIRADA_FULL_CASA`)."""
+        if quantidade <= 0:
+            raise ValidationError("A quantidade retirada do Full deve ser maior que zero.")
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                    raise ValidationError(
+                        f"Retirada do Full se aplica apenas a peças físicas rastreadas ({product.codigo_interno})."
+                    )
+                default_reason = (
+                    "Retirada do Full para casa (avariada)"
+                    if avariada
+                    else "Retirada do Full para casa"
+                )
+                return self._insert_movement(
+                    conn,
+                    produto_id=produto_id,
+                    tipo=TipoMovimentacao.RETIRADA_FULL_CASA,
+                    delta_fisico=quantidade,
+                    delta_indisponivel=quantidade if avariada else 0,
+                    quantidade_contada=None,
+                    motivo=normalize_whitespace(motivo) or default_reason,
+                    referencia_tipo="retirada_full",
                     referencia_id=None,
                     ocorrido_em=occurred_iso,
                 )
@@ -1096,9 +1158,9 @@ class InventoryService:
         """Send stock from home to Full, deducting home physical stock and opening in-transit."""
         clean_code = normalize_code(codigo)
         if not clean_code:
-            raise ValidationError("Shipment codigo is required.")
+            raise ValidationError("Informe o código da remessa.")
         if not itens:
-            raise ValidationError("Shipment must include at least one item.")
+            raise ValidationError("Inclua pelo menos uma peça na remessa.")
         sent_iso = format_iso_sao_paulo(enviada_em, field_name="enviada_em")
         now = _now_iso()
 
@@ -1114,29 +1176,34 @@ class InventoryService:
                         (clean_code, sent_iso, normalize_whitespace(observacoes) or None, now, now),
                     )
                 except sqlite3.IntegrityError as exc:
-                    raise DuplicateError(f"Shipment {clean_code!r} already exists.") from exc
+                    raise DuplicateError(f"Já existe uma remessa com o código {clean_code}.") from exc
                 remessa_id = int(cur.lastrowid)
 
                 for item in itens:
                     if item.quantidade_enviada <= 0:
-                        raise ValidationError("Shipment item quantity must be strictly positive.")
+                        raise ValidationError("Informe uma quantidade maior que zero para cada peça.")
                     product = self._fetch_product(conn, item.produto_id)
                     if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
                         raise ValidationError(
-                            f"Shipment items must reference tracked physical products ({product.codigo_interno})."
+                            f"A remessa só pode incluir peças com controle de estoque ({product.codigo_interno})."
                         )
-                    item_cur = conn.execute(
-                        """
-                        INSERT INTO itens_remessa (remessa_id, produto_id, codigo_ml, quantidade_enviada)
-                        VALUES (?, ?, ?, ?);
-                        """,
-                        (
-                            remessa_id,
-                            product.id,
-                            normalize_code(item.codigo_ml) or None,
-                            item.quantidade_enviada,
-                        ),
-                    )
+                    try:
+                        item_cur = conn.execute(
+                            """
+                            INSERT INTO itens_remessa (remessa_id, produto_id, codigo_ml, quantidade_enviada)
+                            VALUES (?, ?, ?, ?);
+                            """,
+                            (
+                                remessa_id,
+                                product.id,
+                                normalize_code(item.codigo_ml) or None,
+                                item.quantidade_enviada,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ValidationError(
+                            f"Produto {product.codigo_interno} duplicado na mesma remessa."
+                        ) from exc
                     self._insert_movement(
                         conn,
                         produto_id=product.id,
@@ -1166,9 +1233,9 @@ class InventoryService:
     ) -> ShipmentSummary:
         """Record full/partial Full receipt, store return, or loss clamped to pending transit."""
         if quantidade <= 0:
-            raise ValidationError("Receipt quantity must be strictly positive.")
+            raise ValidationError("Informe uma quantidade maior que zero.")
         if tipo == TipoRecebimento.PERDA and (not motivo or not motivo.strip()):
-            raise ValidationError("A non-empty reason (motivo) is required for shipment loss.")
+            raise ValidationError("Informe o motivo da perda.")
         received_iso = format_iso_sao_paulo(recebido_em, field_name="recebido_em")
         now = _now_iso()
 
@@ -1179,9 +1246,11 @@ class InventoryService:
                     "SELECT * FROM remessas WHERE id = ?;", (remessa_id,)
                 ).fetchone()
                 if rem_row is None:
-                    raise NotFoundError(f"Shipment {remessa_id} not found.")
+                    raise NotFoundError(f"Remessa {remessa_id} não encontrada.")
                 if rem_row["status"] == StatusRemessa.CANCELADA.value:
-                    raise StateTransitionError("Cannot record receipt on a cancelled shipment.")
+                    raise StateTransitionError("A remessa está cancelada.")
+                if received_iso < rem_row["enviada_em"]:
+                    raise ValidationError("A confirmação deve ser na data do envio ou depois.")
 
                 item_row = conn.execute(
                     "SELECT * FROM itens_remessa WHERE remessa_id = ? AND produto_id = ?;",
@@ -1189,7 +1258,7 @@ class InventoryService:
                 ).fetchone()
                 if item_row is None:
                     raise NotFoundError(
-                        f"Product {produto_id} is not part of shipment {remessa_id}."
+                        "A peça selecionada não faz parte desta remessa."
                     )
 
                 pending = (
@@ -1200,7 +1269,7 @@ class InventoryService:
                 )
                 if quantidade > pending:
                     raise ValidationError(
-                        f"Quantity {quantidade} exceeds remaining in-transit balance ({pending})."
+                        f"A quantidade informada supera o total em trânsito ({pending})."
                     )
 
                 rec_cur = conn.execute(
@@ -1251,6 +1320,94 @@ class InventoryService:
 
                 self._refresh_shipment_status(conn, remessa_id, now)
                 return self._fetch_shipment_summary(conn, remessa_id)
+        finally:
+            conn.close()
+
+    def reverse_shipment(
+        self,
+        *,
+        remessa_id: int,
+        motivo: str,
+        ocorrido_em: datetime | str,
+    ) -> list[MovementRecord]:
+        """Reverse all dispatch movements of an unsettled shipment and mark it `CANCELADA`."""
+        if not motivo or not motivo.strip():
+            raise ValidationError("Motivo obrigatório para estornar a remessa.")
+        occurred_iso = format_iso_sao_paulo(ocorrido_em, field_name="ocorrido_em")
+        now = _now_iso()
+        clean_reason = normalize_whitespace(motivo)
+
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rem = conn.execute(
+                    "SELECT * FROM remessas WHERE id = ?;", (remessa_id,)
+                ).fetchone()
+                if rem is None:
+                    raise NotFoundError(f"Remessa {remessa_id} não encontrada.")
+                if rem["status"] == StatusRemessa.CANCELADA.value:
+                    raise ReversalError(f"Remessa {rem['codigo']} já está cancelada.")
+
+                settled_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(quantidade_recebida + quantidade_retornada + quantidade_perdida), 0) AS settled
+                    FROM itens_remessa
+                    WHERE remessa_id = ?;
+                    """,
+                    (remessa_id,),
+                ).fetchone()
+                if settled_row is not None and int(settled_row["settled"]) > 0:
+                    raise ReversalError(
+                        "Não é possível estornar a remessa após registrar recebimento, retorno ou perda."
+                    )
+
+                mov_rows = conn.execute(
+                    """
+                    SELECT m.*
+                    FROM itens_remessa ir
+                    JOIN movimentacoes m
+                      ON m.referencia_tipo = 'item_remessa'
+                     AND m.referencia_id = ir.id
+                     AND m.tipo = 'REMESSA_FULL_SAIDA'
+                    LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                    WHERE ir.remessa_id = ?
+                      AND rev.id IS NULL
+                    ORDER BY m.id;
+                    """,
+                    (remessa_id,),
+                ).fetchall()
+                if not mov_rows:
+                    raise ReversalError("Nenhuma movimentação ativa encontrada para esta remessa.")
+
+                reversals: list[MovementRecord] = []
+                for mov_row in mov_rows:
+                    original = self._row_to_movement(mov_row)
+                    delta_f, delta_i = compute_reversal_deltas(
+                        original,
+                        already_reversed=False,
+                        reason=clean_reason,
+                    )
+                    reversals.append(
+                        self._insert_movement(
+                            conn,
+                            produto_id=original.produto_id,
+                            tipo=TipoMovimentacao.ESTORNO,
+                            delta_fisico=delta_f,
+                            delta_indisponivel=delta_i,
+                            quantidade_contada=None,
+                            motivo=clean_reason,
+                            referencia_tipo="estorno",
+                            referencia_id=original.id,
+                            estorna_movimentacao_id=original.id,
+                            ocorrido_em=occurred_iso,
+                        )
+                    )
+
+                conn.execute(
+                    "UPDATE remessas SET status = 'CANCELADA', updated_at = ? WHERE id = ?;",
+                    (now, remessa_id),
+                )
+                return reversals
         finally:
             conn.close()
 
@@ -1340,6 +1497,44 @@ class InventoryService:
             return self._get_latest_full_positions_in_conn(conn)
         finally:
             conn.close()
+
+    def get_product_full_positions(self, produto_id: int) -> list[FullPositionSnapshot]:
+        conn = self._connect()
+        try:
+            return [
+                snap for snap in self._get_official_positions_for_stock(conn)
+                if snap.produto_id == produto_id
+            ]
+        finally:
+            conn.close()
+
+    def _get_official_positions_for_stock(self, conn: sqlite3.Connection) -> list[FullPositionSnapshot]:
+        snapshots = {snap.codigo_ml: snap for snap in self._get_latest_full_positions_in_conn(conn)}
+        complete = conn.execute(
+            """
+            SELECT id, referencia_em FROM lotes_posicoes_full
+            WHERE abrangencia = 'completo' ORDER BY referencia_em DESC, id DESC LIMIT 1;
+            """
+        ).fetchone()
+        links = conn.execute(
+            """
+            SELECT produto_id, valor_identificador FROM vinculos_externos
+            WHERE tipo_identificador = 'codigo_ml' AND confirmado = 1 AND fora_de_escopo = 0;
+            """
+        )
+        for product_id, code in links:
+            snap = snapshots.get(code)
+            if snap is not None:
+                if snap.produto_id is None:
+                    snapshots[code] = replace(snap, produto_id=product_id)
+            elif complete is not None:
+                snapshots[code] = FullPositionSnapshot(
+                    codigo_ml=code, lote_id=complete["id"], referencia_em=complete["referencia_em"],
+                    abrangencia=AbrangenciaLoteFull.COMPLETO, aptas_venda=0, nao_aptas_venda=0,
+                    temporariamente_nao_aptas=0, entrada_pendente=0, em_transferencia=0,
+                    devolvidas_comprador=0, produto_id=product_id,
+                )
+        return list(snapshots.values())
 
     def _get_latest_full_positions_in_conn(
         self, conn: sqlite3.Connection
@@ -1559,6 +1754,423 @@ class InventoryService:
                 disponivel_atual=balance.disponivel,
                 em_transito_full=balance.em_transito_full,
             )
+        finally:
+            conn.close()
+
+    @staticmethod
+    def format_stock_explanation_text(explanation: StockExplanation) -> str:
+        """Format a clear Portuguese breakdown like `10 no início − 2 vendas − 2 envios = 6 em casa`."""
+        labels = {
+            TipoMovimentacao.VENDA_LOJA_DESPACHO.value: ("venda", "vendas"),
+            TipoMovimentacao.REMESSA_FULL_SAIDA.value: ("envio ao Full", "envios ao Full"),
+            TipoMovimentacao.REMESSA_FULL_RETORNO.value: ("retorno de remessa", "retornos de remessa"),
+            TipoMovimentacao.ENTRADA_COMPRA.value: ("compra", "compras"),
+            TipoMovimentacao.DEVOLUCAO_CASA_OK.value: ("devolução boa", "devoluções boas"),
+            TipoMovimentacao.DEVOLUCAO_AVARIADA.value: ("devolução avariada", "devoluções avariadas"),
+            TipoMovimentacao.RETIRADA_FULL_CASA.value: ("retirada do Full", "retiradas do Full"),
+            TipoMovimentacao.ESTORNO.value: ("estorno", "estornos"),
+            TipoMovimentacao.ABERTURA.value: ("abertura", "aberturas"),
+            TipoMovimentacao.AJUSTE_CONTAGEM.value: ("ajuste", "ajustes"),
+        }
+        parts = [f"{explanation.saldo_inicial} no início"]
+        for tipo, delta in explanation.deltas_por_tipo.items():
+            if delta == 0:
+                continue
+            singular, plural = labels.get(tipo, (tipo.lower(), tipo.lower()))
+            mag = abs(delta)
+            noun = singular if mag == 1 else plural
+            sign = "+" if delta > 0 else "−"
+            parts.append(f"{sign} {mag} {noun}")
+        return f"{' '.join(parts)} = {explanation.saldo_atual} em casa"
+
+    def get_product(self, produto_id: int) -> Product:
+        """Fetch a single product by ID."""
+        conn = self._connect()
+        try:
+            return self._fetch_product(conn, produto_id)
+        finally:
+            conn.close()
+
+    def list_products(
+        self,
+        *,
+        query: str | None = None,
+        include_inactive: bool = False,
+        include_kits: bool = False,
+        include_oos: bool = False,
+    ) -> list[Product]:
+        """List catalog products filtered by visibility flags and optional search query."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM produtos ORDER BY modelo, nome, cor, tamanho, id;"
+            ).fetchall()
+            q_fold = strip_accents(normalize_whitespace(query)).casefold()
+            result: list[Product] = []
+            for row in rows:
+                prod = Product(
+                    id=int(row["id"]),
+                    codigo_interno=row["codigo_interno"],
+                    nome=row["nome"],
+                    modelo=row["modelo"],
+                    cor=row["cor"],
+                    tamanho=row["tamanho"],
+                    categoria=row["categoria"],
+                    eh_kit=bool(row["eh_kit"]),
+                    controla_estoque=bool(row["controla_estoque"]),
+                    fora_de_escopo=bool(row["fora_de_escopo"]),
+                    ativo=bool(row["ativo"]),
+                    origem_ods_aba=row["origem_ods_aba"],
+                    origem_ods_bloco=row["origem_ods_bloco"],
+                    origem_ods_rotulo=row["origem_ods_rotulo"],
+                )
+                if not include_inactive and not prod.ativo:
+                    continue
+                if not include_kits and prod.eh_kit:
+                    continue
+                if not include_oos and prod.fora_de_escopo:
+                    continue
+                if q_fold:
+                    haystack = strip_accents(
+                        " ".join(
+                            part
+                            for part in (
+                                prod.codigo_interno,
+                                prod.nome,
+                                prod.modelo,
+                                prod.cor,
+                                prod.tamanho,
+                            )
+                            if part
+                        )
+                    ).casefold()
+                    if q_fold not in haystack:
+                        continue
+                result.append(prod)
+            return result
+        finally:
+            conn.close()
+
+    def list_stock_overview(self, query: str | None = None) -> list[dict[str, object]]:
+        """Return active physical products with home balances, transit, and dated Full positions (never summed)."""
+        conn = self._connect()
+        try:
+            products = self.list_products(query=None, include_inactive=False, include_kits=False, include_oos=False)
+            conn.execute("BEGIN;")
+            full_snaps = self._get_official_positions_for_stock(conn)
+            links_rows = conn.execute(
+                "SELECT * FROM vinculos_externos WHERE produto_id IS NOT NULL ORDER BY id;"
+            ).fetchall()
+            links_by_prod: dict[int, list[ExternalLink]] = defaultdict(list)
+            for lr in links_rows:
+                link = self._row_to_external_link(lr)
+                if link.produto_id is not None:
+                    links_by_prod[link.produto_id].append(link)
+
+            full_by_prod: dict[int, list[FullPositionSnapshot]] = defaultdict(list)
+            for snap in full_snaps:
+                if snap.produto_id is not None:
+                    full_by_prod[snap.produto_id].append(snap)
+
+            q_fold = strip_accents(normalize_whitespace(query)).casefold()
+            overview: list[dict[str, object]] = []
+            for prod in products:
+                if not prod.controla_estoque:
+                    continue
+                prod_links = links_by_prod.get(prod.id, [])
+                if q_fold:
+                    hay_parts = [
+                        prod.codigo_interno,
+                        prod.nome,
+                        prod.modelo or "",
+                        prod.cor or "",
+                        prod.tamanho or "",
+                        *[lnk.valor_identificador for lnk in prod_links],
+                    ]
+                    haystack = strip_accents(" ".join(hay_parts)).casefold()
+                    if q_fold not in haystack:
+                        continue
+
+                bal = self._compute_stock_balance(conn, prod)
+                prod_full = full_by_prod.get(prod.id, [])
+                full_aptas = sum(s.aptas_venda for s in prod_full) if prod_full else None
+                full_nao_aptas = (
+                    sum(s.nao_aptas_venda + s.temporariamente_nao_aptas for s in prod_full)
+                    if prod_full
+                    else None
+                )
+                full_a_caminho = (
+                    sum(s.entrada_pendente + s.em_transferencia for s in prod_full)
+                    if prod_full
+                    else None
+                )
+                full_dates = sorted({s.referencia_em for s in prod_full})
+                overview.append(
+                    {
+                        "product": prod,
+                        "balance": bal,
+                        "links": prod_links,
+                        "full_positions": prod_full,
+                        "full_aptas_venda": full_aptas,
+                        "full_nao_aptas": full_nao_aptas,
+                        "full_a_caminho": full_a_caminho,
+                        "full_reference_dates": full_dates,
+                    }
+                )
+            return overview
+        finally:
+            conn.close()
+
+    def get_last_report_dates(self) -> dict[str, object]:
+        """Return metadata about the latest confirmed `Vendas BR` and `Estoque Geral Full` reports."""
+        conn = self._connect()
+        try:
+            vendas = conn.execute(
+                """
+                SELECT nome_arquivo, data_referencia, periodo_inicio, periodo_fim, confirmed_at
+                FROM importacoes
+                WHERE tipo = 'VENDAS_BR' AND status = 'CONFIRMADA'
+                ORDER BY COALESCE(data_referencia, confirmed_at) DESC, id DESC
+                LIMIT 1;
+                """
+            ).fetchone()
+            full_lot = conn.execute(
+                """
+                SELECT l.id, l.referencia_em, l.abrangencia, i.nome_arquivo, i.confirmed_at
+                FROM lotes_posicoes_full l
+                LEFT JOIN importacoes i ON i.id = l.importacao_id
+                ORDER BY l.referencia_em DESC, l.id DESC
+                LIMIT 1;
+                """
+            ).fetchone()
+            return {
+                "vendas_br": dict(vendas) if vendas is not None else None,
+                "estoque_full": dict(full_lot) if full_lot is not None else None,
+            }
+        finally:
+            conn.close()
+
+    def list_shipments(self, *, status_filter: str | None = None) -> list[ShipmentSummary]:
+        """List Full shipments ordered newest first."""
+        conn = self._connect()
+        try:
+            if status_filter == "ABERTAS":
+                rows = conn.execute(
+                    "SELECT id FROM remessas WHERE status IN ('ABERTA', 'PARCIAL') ORDER BY enviada_em DESC, id DESC;"
+                ).fetchall()
+            elif status_filter:
+                rows = conn.execute(
+                    "SELECT id FROM remessas WHERE status = ? ORDER BY enviada_em DESC, id DESC;",
+                    (status_filter,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM remessas ORDER BY enviada_em DESC, id DESC;"
+                ).fetchall()
+            return [self._fetch_shipment_summary(conn, int(r["id"])) for r in rows]
+        finally:
+            conn.close()
+
+    def get_shipment_detail(self, remessa_id: int) -> dict[str, object]:
+        """Fetch full shipment summary, item lines, receipts history, and reversal eligibility."""
+        conn = self._connect()
+        try:
+            summary = self._fetch_shipment_summary(conn, remessa_id)
+            rem_row = conn.execute("SELECT * FROM remessas WHERE id = ?;", (remessa_id,)).fetchone()
+            items_rows = conn.execute(
+                """
+                SELECT ir.*, p.codigo_interno, p.nome AS produto_nome, p.modelo, p.cor, p.tamanho
+                FROM itens_remessa ir
+                JOIN produtos p ON p.id = ir.produto_id
+                WHERE ir.remessa_id = ?
+                ORDER BY ir.id;
+                """,
+                (remessa_id,),
+            ).fetchall()
+            items: list[dict[str, object]] = []
+            for r in items_rows:
+                d = dict(r)
+                d["quantidade_pendente"] = 0 if summary.status == StatusRemessa.CANCELADA else (
+                    int(r["quantidade_enviada"])
+                    - int(r["quantidade_recebida"])
+                    - int(r["quantidade_retornada"])
+                    - int(r["quantidade_perdida"])
+                )
+                items.append(d)
+
+            rec_rows = conn.execute(
+                """
+                SELECT rec.*, ir.produto_id, p.codigo_interno, p.nome AS produto_nome,
+                       m.id AS movimento_id, rev.id AS estorno_id
+                FROM recebimentos rec
+                JOIN itens_remessa ir ON ir.id = rec.item_remessa_id
+                JOIN produtos p ON p.id = ir.produto_id
+                LEFT JOIN movimentacoes m
+                  ON m.referencia_tipo = 'recebimento' AND m.referencia_id = rec.id
+                LEFT JOIN movimentacoes rev
+                  ON rev.estorna_movimentacao_id = m.id
+                WHERE rec.remessa_id = ?
+                ORDER BY rec.recebido_em DESC, rec.id DESC;
+                """,
+                (remessa_id,),
+            ).fetchall()
+
+            can_reverse = (
+                summary.status != StatusRemessa.CANCELADA
+                and summary.total_recebida == 0
+                and summary.total_retornada == 0
+                and summary.total_perdida == 0
+            )
+            return {
+                "summary": summary,
+                "observacoes": rem_row["observacoes"] if rem_row else None,
+                "items": items,
+                "recebimentos": [dict(r) for r in rec_rows],
+                "can_reverse": can_reverse,
+            }
+        finally:
+            conn.close()
+
+    def list_eligible_return_items(self, *, query: str | None = None) -> list[dict[str, object]]:
+        """List CASA order items eligible for physical return confirmation (`DESPACHADO`, `ENTREGUE`, `DEVOLUCAO_ABERTA`)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT ip.*, ped.numero_venda, ped.data_venda,
+                       p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho
+                FROM itens_pedido ip
+                JOIN pedidos ped ON ped.id = ip.pedido_id
+                LEFT JOIN produtos p ON p.id = ip.produto_id
+                WHERE ip.canal = 'CASA'
+                  AND ip.fora_de_escopo = 0
+                  AND ip.estado_estoque IN ('DESPACHADO', 'ENTREGUE', 'DEVOLUCAO_ABERTA')
+                ORDER BY CASE ip.estado_estoque WHEN 'DEVOLUCAO_ABERTA' THEN 0 ELSE 1 END,
+                         ped.data_venda DESC, ip.id DESC;
+                """
+            ).fetchall()
+            q_fold = strip_accents(normalize_whitespace(query)).casefold()
+            result: list[dict[str, object]] = []
+            for r in rows:
+                if q_fold:
+                    hay = strip_accents(
+                        " ".join(
+                            str(v)
+                            for v in (
+                                r["numero_venda"],
+                                r["chave_item_externa"],
+                                r["produto_nome"] or "",
+                                r["codigo_interno"] or "",
+                            )
+                        )
+                    ).casefold()
+                    if q_fold not in hay:
+                        continue
+                result.append(dict(r))
+            return result
+        finally:
+            conn.close()
+
+    def list_movements_enriched(
+        self,
+        *,
+        produto_id: int | None = None,
+        limit: int = 120,
+    ) -> list[dict[str, object]]:
+        """List movements with product labels, reversal status, and guided reversal hints."""
+        conn = self._connect()
+        try:
+            base_sql = """
+                SELECT m.*,
+                       p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                       rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo
+                FROM movimentacoes m
+                JOIN produtos p ON p.id = m.produto_id
+                LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+            """
+            if produto_id is not None:
+                rows = conn.execute(
+                    base_sql + " WHERE m.produto_id = ? ORDER BY m.ocorrido_em DESC, m.id DESC LIMIT ?;",
+                    (produto_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    base_sql + " ORDER BY m.ocorrido_em DESC, m.id DESC LIMIT ?;",
+                    (limit,),
+                ).fetchall()
+
+            enriched: list[dict[str, object]] = []
+            for r in rows:
+                d = dict(r)
+                ja_estornada = d["estorno_id"] is not None
+                eh_estorno = d["tipo"] == TipoMovimentacao.ESTORNO.value
+                pode_estornar = (not ja_estornada) and (not eh_estorno)
+                orientacao: str | None = None
+                remessa_id_ref: int | None = None
+
+                if eh_estorno:
+                    orientacao = "Registro de estorno (não pode ser estornado novamente)."
+                elif ja_estornada:
+                    orientacao = f"Já estornada pelo lançamento #{d['estorno_id']}."
+                elif d["tipo"] == TipoMovimentacao.VENDA_LOJA_DESPACHO.value and d["referencia_tipo"] == "item_pedido":
+                    unrev_ret = conn.execute(
+                        """
+                        SELECT m2.id FROM movimentacoes m2
+                        LEFT JOIN movimentacoes rev2 ON rev2.estorna_movimentacao_id = m2.id
+                        WHERE m2.referencia_tipo = 'item_pedido'
+                          AND m2.referencia_id = ?
+                          AND m2.tipo IN ('DEVOLUCAO_CASA_OK', 'DEVOLUCAO_AVARIADA')
+                          AND rev2.id IS NULL
+                        LIMIT 1;
+                        """,
+                        (d["referencia_id"],),
+                    ).fetchone()
+                    if unrev_ret is not None:
+                        pode_estornar = False
+                        orientacao = (
+                            f"Existe devolução ativa (#{unrev_ret['id']}) vinculada ao pedido; "
+                            "estorne a devolução primeiro."
+                        )
+                    else:
+                        orientacao = "Ao estornar, o item do pedido volta ao estado RESERVADO."
+                elif d["tipo"] in (
+                    TipoMovimentacao.DEVOLUCAO_CASA_OK.value,
+                    TipoMovimentacao.DEVOLUCAO_AVARIADA.value,
+                ):
+                    orientacao = "Ao estornar, o item volta para DEVOLUCAO_ABERTA."
+                elif d["tipo"] == TipoMovimentacao.REMESSA_FULL_SAIDA.value and d["referencia_tipo"] == "item_remessa":
+                    ir = conn.execute(
+                        "SELECT remessa_id FROM itens_remessa WHERE id = ?;",
+                        (d["referencia_id"],),
+                    ).fetchone()
+                    if ir is not None:
+                        remessa_id_ref = int(ir["remessa_id"])
+                        settled = conn.execute(
+                            """
+                            SELECT COALESCE(SUM(quantidade_recebida + quantidade_retornada + quantidade_perdida), 0) AS s,
+                                   COUNT(*) AS total_itens
+                            FROM itens_remessa WHERE remessa_id = ?;
+                            """,
+                            (remessa_id_ref,),
+                        ).fetchone()
+                        if settled and int(settled["s"]) > 0:
+                            pode_estornar = False
+                            orientacao = "Remessa já possui recebimento, retorno ou perda; estorne o retorno antes."
+                        elif settled and int(settled["total_itens"]) > 1:
+                            pode_estornar = False
+                            orientacao = "Remessa com múltiplos itens: use o estorno completo na tela da remessa."
+                        else:
+                            orientacao = "Ao estornar, a remessa vinculada é marcada como CANCELADA."
+                elif d["tipo"] == TipoMovimentacao.REMESSA_FULL_RETORNO.value:
+                    orientacao = "Ao estornar, o saldo em trânsito da remessa é restaurado."
+
+                d["ja_estornada"] = ja_estornada
+                d["eh_estorno"] = eh_estorno
+                d["pode_estornar"] = pode_estornar
+                d["orientacao_estorno"] = orientacao
+                d["remessa_id_ref"] = remessa_id_ref
+                enriched.append(d)
+            return enriched
         finally:
             conn.close()
 
@@ -2031,14 +2643,37 @@ class InventoryService:
                 "SELECT * FROM itens_remessa WHERE id = ?;", (original.referencia_id,)
             ).fetchone()
             if item_row is not None:
-                settled = (
-                    int(item_row["quantidade_recebida"])
-                    + int(item_row["quantidade_retornada"])
-                    + int(item_row["quantidade_perdida"])
-                )
-                if settled > 0:
+                rem_agg = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(quantidade_recebida + quantidade_retornada + quantidade_perdida), 0) AS settled
+                    FROM itens_remessa
+                    WHERE remessa_id = ?;
+                    """,
+                    (item_row["remessa_id"],),
+                ).fetchone()
+                if rem_agg is not None and int(rem_agg["settled"]) > 0:
                     raise ReversalError(
                         "Cannot reverse shipment dispatch after receipts/returns/losses were recorded."
+                    )
+                other_active = conn.execute(
+                    """
+                    SELECT m.id
+                    FROM itens_remessa ir
+                    JOIN movimentacoes m
+                      ON m.referencia_tipo = 'item_remessa'
+                     AND m.referencia_id = ir.id
+                     AND m.tipo = 'REMESSA_FULL_SAIDA'
+                    LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
+                    WHERE ir.remessa_id = ?
+                      AND m.id != ?
+                      AND rev.id IS NULL
+                    LIMIT 1;
+                    """,
+                    (item_row["remessa_id"], original.id),
+                ).fetchone()
+                if other_active is not None:
+                    raise ReversalError(
+                        "Remessa possui outros itens ativos; use o estorno da remessa completa."
                     )
                 conn.execute(
                     "UPDATE remessas SET status = 'CANCELADA', updated_at = ? WHERE id = ?;",
@@ -2096,7 +2731,7 @@ class InventoryService:
     def _fetch_shipment_summary(self, conn: sqlite3.Connection, remessa_id: int) -> ShipmentSummary:
         rem = conn.execute("SELECT * FROM remessas WHERE id = ?;", (remessa_id,)).fetchone()
         if rem is None:
-            raise NotFoundError(f"Shipment {remessa_id} not found.")
+            raise NotFoundError(f"Remessa {remessa_id} não encontrada.")
         agg = conn.execute(
             """
             SELECT
@@ -2113,14 +2748,15 @@ class InventoryService:
         recebida = int(agg["recebida"])
         retornada = int(agg["retornada"])
         perdida = int(agg["perdida"])
+        status = StatusRemessa(rem["status"])
         return ShipmentSummary(
             id=int(rem["id"]),
             codigo=rem["codigo"],
-            status=StatusRemessa(rem["status"]),
+            status=status,
             enviada_em=rem["enviada_em"],
             total_enviada=enviada,
             total_recebida=recebida,
             total_retornada=retornada,
             total_perdida=perdida,
-            total_pendente=enviada - recebida - retornada - perdida,
+            total_pendente=0 if status == StatusRemessa.CANCELADA else enviada - recebida - retornada - perdida,
         )

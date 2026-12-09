@@ -1,0 +1,196 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">{{ product.nome }}</h1>
+    <p class="subtitle">
+      Código: <strong>{{ product.codigo_interno }}</strong>
+      {% if product.modelo %} · Modelo: {{ product.modelo }}{% endif %}
+      {% if product.cor %} · Cor: {{ product.cor }}{% endif %}
+      {% if product.tamanho %} · Tamanho: {{ product.tamanho }}{% endif %}
+    </p>
+  </div>
+  <div class="inline-form">
+    <a href="/contagem?produto_id={{ product.id }}" class="btn btn-primary">Conferir estoque desta peça</a>
+    <a href="/estoque" class="btn">Voltar ao estoque</a>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Explicação desde a última contagem</h2>
+  {% if explanation.desde_em %}
+  <p class="muted">Referência inicial em <strong>{{ explanation.desde_em | fmt_dt }}</strong></p>
+  {% else %}
+  <p class="muted">Ainda não há contagem ou abertura registrada para esta peça.</p>
+  {% endif %}
+  <div class="equation-box">{{ explanation_text }}</div>
+
+  <div class="stat-row" style="margin-top: 14px;">
+    <div class="stat-box">
+      <span class="stat-label">Físico em Casa</span>
+      <span class="stat-val">{{ balance.fisico }}</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-label">Reservado</span>
+      <span class="stat-val">{{ balance.reservado }}</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-label">Avariado</span>
+      <span class="stat-val">{{ balance.indisponivel }}</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-label">Disponível em Casa</span>
+      <span class="stat-val" {% if balance.disponivel < 0 %}style="color: var(--danger);"{% endif %}>{{ balance.disponivel }}</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-label">Em Trânsito (Full)</span>
+      <span class="stat-val">{{ balance.em_transito_full }}</span>
+    </div>
+  </div>
+</section>
+
+<div class="grid-2">
+  <section class="card" id="reservas">
+    <h3>Pedidos reservando em casa</h3>
+    {% if reserving_orders %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>N.º da venda</th>
+            <th>Data</th>
+            <th class="num">Qtd.</th>
+            <th>Tipo</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ord in reserving_orders %}
+          <tr>
+            <td><strong>{{ ord.numero_venda }}</strong></td>
+            <td>{{ ord.data_venda | fmt_dt }}</td>
+            <td class="num">{{ ord.quantidade_reservada }}</td>
+            <td>{{ "Kit" if ord.pertence_a_kit else "Avulsa" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">Nenhum pedido ativo reservando esta peça.</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h3>Última posição oficial no Full (por Código ML)</h3>
+    {% if full_positions %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Código ML</th>
+            <th class="num">Aptas</th>
+            <th class="num">Não aptas</th>
+            <th class="num">A caminho</th>
+            <th>Data</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for fp in full_positions %}
+          <tr>
+            <td><strong>{{ fp.codigo_ml }}</strong></td>
+            <td class="num"><strong>{{ fp.aptas_venda }}</strong></td>
+            <td class="num">{{ fp.nao_aptas_venda + fp.temporariamente_nao_aptas }}</td>
+            <td class="num">{{ fp.entrada_pendente + fp.em_transferencia }}</td>
+            <td>{{ fp.referencia_em | fmt_dt }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">Nenhum Código ML com posição oficial importada para esta peça.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h3>Vínculos externos (anúncios, SKUs e Códigos ML)</h3>
+  {% if links %}
+  <div class="table-wrap" style="margin-bottom: 14px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Tipo</th>
+          <th>Identificador</th>
+          <th>Variação</th>
+          <th class="num">Fator</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for lnk in links %}
+        <tr>
+          <td><span class="badge badge-muted">{{ lnk.tipo_identificador.value }}</span></td>
+          <td><code>{{ lnk.valor_identificador }}</code></td>
+          <td>{{ lnk.variacao_original or lnk.variacao_normalizada or "—" }}</td>
+          <td class="num">{{ lnk.fator_quantidade }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Sem vínculos externos cadastrados.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h3>Histórico completo da peça</h3>
+  {% if movements %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Data/Hora</th>
+          <th>Tipo</th>
+          <th class="num">Físico</th>
+          <th class="num">Avariado</th>
+          <th>Motivo</th>
+          <th>Ação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for mov in movements %}
+        <tr>
+          <td>#{{ mov.id }}</td>
+          <td>{{ mov.ocorrido_em | fmt_dt }}</td>
+          <td><span class="badge badge-muted">{{ mov.tipo | fmt_mov_tipo }}</span></td>
+          <td class="num"><strong>{{ "%+d"|format(mov.delta_fisico) }}</strong></td>
+          <td class="num">{{ "%+d"|format(mov.delta_indisponivel) if mov.delta_indisponivel else "0" }}</td>
+          <td>
+            {{ mov.motivo or "—" }}
+            {% if mov.orientacao_estorno %}
+            <br><span class="muted">{{ mov.orientacao_estorno }}</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if mov.ja_estornada %}
+              <span class="badge badge-warn">Estornada (#{{ mov.estorno_id }})</span>
+            {% elif mov.pode_estornar %}
+              <a href="/estorno?movimentacao_id={{ mov.id }}" class="btn btn-sm">Estornar</a>
+            {% elif mov.remessa_id_ref %}
+              <a href="/remessas/{{ mov.remessa_id_ref }}" class="btn btn-sm">Ver remessa</a>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhuma movimentação registrada ainda para esta peça.</p>
+  {% endif %}
+</section>
+{% endblock %}

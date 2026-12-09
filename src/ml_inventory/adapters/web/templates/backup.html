@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Backup e restauração</h1>
+  </div>
+  <form method="post" action="/backup/executar">
+    <button type="submit" class="btn btn-primary">Criar backup agora</button>
+  </form>
+</div>
+
+<section class="status-strip">
+  <div class="status-pill">
+    <span class="label">Último backup local</span>
+    <span class="value">{{ (backups.primary[0].modified_at | fmt_dt) if backups.primary else "Nenhuma cópia encontrada" }}</span>
+  </div>
+  <div class="status-pill">
+    <span class="label">Pasta local principal (automática)</span>
+    <span class="value" style="font-size: 0.88rem; word-break: break-all;">{{ primary_dir }}</span>
+  </div>
+  <div class="status-pill">
+    <span class="label">Cópia secundária (nuvem / outra pasta)</span>
+    <span class="value" style="font-size: 0.88rem; word-break: break-all;">{{ secondary_dir or "Não configurada" }}</span>
+  </div>
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Configurar pasta da cópia secundária</h2>
+    <p class="muted">Informe uma pasta sincronizada (ex.: OneDrive ou Google Drive) para receber uma cópia verificada de cada backup.</p>
+    <form method="post" action="/backup/configurar-secundaria">
+      <div class="form-group">
+        <label for="pasta_backup">Caminho da pasta secundária</label>
+        <input type="text" id="pasta_backup" name="pasta_backup" value="{{ secondary_dir or '' }}" placeholder="Ex.: C:\Users\...\OneDrive\BackupsEstoque">
+      </div>
+      <div class="inline-form">
+        <button type="submit" class="btn btn-primary">Salvar pasta secundária</button>
+        <button type="submit" name="limpar" value="1" class="btn">Desativar cópia secundária</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Restaurar enviando um arquivo .db</h2>
+    <p class="muted">Antes de restaurar, o sistema verifica a integridade do arquivo e cria um backup de segurança do estado atual.</p>
+    <form method="post" action="/backup/restaurar-arquivo" enctype="multipart/form-data">
+      <div class="form-group">
+        <label for="arquivo_backup">Arquivo de backup (.db)</label>
+        <input type="file" id="arquivo_backup" name="arquivo" accept=".db" required>
+      </div>
+      <button type="submit" class="btn btn-danger" onclick="return confirm('Confirma restaurar o banco de dados a partir deste arquivo? Um backup de segurança do estado atual será criado antes.')">
+        Restaurar arquivo enviado
+      </button>
+    </form>
+  </section>
+</div>
+
+<section class="card">
+  <h2>Backups locais disponíveis ({{ backups.primary | length }})</h2>
+  {% if backups.primary %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Arquivo</th>
+          <th>Tipo</th>
+          <th>Data</th>
+          <th class="num">Tamanho</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in backups.primary %}
+        <tr>
+          <td><code>{{ b.name }}</code></td>
+          <td><span class="badge badge-muted">{{ b.kind }}</span></td>
+          <td>{{ b.modified_at | fmt_dt }}</td>
+          <td class="num">{{ (b.size_bytes / 1024) | round(1) }} KB</td>
+          <td>
+            <div class="inline-form">
+              <a href="/backup/baixar?caminho={{ b.path | urlencode }}" class="btn btn-sm">Baixar</a>
+              <form method="post" action="/backup/restaurar" class="inline-form">
+                <input type="hidden" name="caminho" value="{{ b.path }}">
+                <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Restaurar este backup? Um backup de segurança será criado antes.')">
+                  Restaurar
+                </button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhum backup local encontrado ainda.</p>
+  {% endif %}
+</section>
+
+{% if secondary_dir %}
+<section class="card">
+  <h2>Backups na pasta secundária ({{ backups.secondary | length }})</h2>
+  {% if backups.secondary %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Arquivo</th>
+          <th>Tipo</th>
+          <th>Data</th>
+          <th class="num">Tamanho</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in backups.secondary %}
+        <tr>
+          <td><code>{{ b.name }}</code></td>
+          <td><span class="badge badge-muted">{{ b.kind }}</span></td>
+          <td>{{ b.modified_at | fmt_dt }}</td>
+          <td class="num">{{ (b.size_bytes / 1024) | round(1) }} KB</td>
+          <td>
+            <form method="post" action="/backup/restaurar" class="inline-form">
+              <input type="hidden" name="caminho" value="{{ b.path }}">
+              <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Restaurar a partir da cópia secundária?')">
+                Restaurar
+              </button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhum arquivo encontrado ainda na pasta secundária.</p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

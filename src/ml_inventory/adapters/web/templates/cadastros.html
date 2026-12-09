@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Cadastros: peças, kits e vínculos</h1>
+    <p class="subtitle">Gerencie peças físicas, composições de kits e códigos externos do Mercado Livre.</p>
+  </div>
+</div>
+
+<div class="grid-2">
+  <section class="card" id="novo-produto">
+    <h2>Cadastrar peça física</h2>
+    <form method="post" action="/cadastros/produtos">
+      <div class="grid-2">
+        <div class="form-group">
+          <label for="prod_cod">Código interno</label>
+          <input type="text" id="prod_cod" name="codigo_interno" placeholder="Ex.: CALCA-PRETO-M" required>
+        </div>
+        <div class="form-group">
+          <label for="prod_nome">Nome da peça</label>
+          <input type="text" id="prod_nome" name="nome" placeholder="Ex.: Calça Fitness Preta M" required>
+        </div>
+      </div>
+      <div class="grid-3">
+        <div class="form-group">
+          <label for="prod_mod">Modelo</label>
+          <input type="text" id="prod_mod" name="modelo" placeholder="Ex.: Legging">
+        </div>
+        <div class="form-group">
+          <label for="prod_cor">Cor</label>
+          <input type="text" id="prod_cor" name="cor" placeholder="Ex.: PRETO">
+        </div>
+        <div class="form-group">
+          <label for="prod_tam">Tamanho</label>
+          <input type="text" id="prod_tam" name="tamanho" placeholder="Ex.: M">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary">Salvar peça</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Vincular anúncio, SKU ou Código ML</h2>
+    <form method="post" action="/cadastros/vinculos">
+      <div class="form-group">
+        <label for="vinc_prod">Peça ou kit</label>
+        <select id="vinc_prod" name="produto_id" required>
+          <option value="">— Selecione —</option>
+          {% for p in all_items %}
+          <option value="{{ p.id }}">{{ p.nome }} ({{ p.codigo_interno }}){% if p.eh_kit %} [KIT]{% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label for="vinc_tipo">Tipo de identificador</label>
+          <select id="vinc_tipo" name="tipo_identificador" required>
+            <option value="anuncio_variacao">Anúncio + Variação</option>
+            <option value="sku_loja">SKU da loja</option>
+            <option value="codigo_ml">Código ML (Full)</option>
+            <option value="variation_id">Variation ID</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="vinc_fator">Fator de quantidade</label>
+          <input type="number" id="vinc_fator" name="fator_quantidade" value="1" min="1" required>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label for="vinc_valor">Valor (SKU / Código ML) ou # Anúncio</label>
+          <input type="text" id="vinc_valor" name="valor" placeholder="Ex.: MLB900001 ou MLC123" required>
+        </div>
+        <div class="form-group">
+          <label for="vinc_var">Variação (para Anúncio + Variação)</label>
+          <input type="text" id="vinc_var" name="variacao" placeholder="Ex.: Cor: Preto | Tamanho: M">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary">Adicionar vínculo</button>
+    </form>
+  </section>
+</div>
+
+<section class="card">
+  <h2>Cadastrar kit</h2>
+  <form method="post" action="/cadastros/kits">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="kit_cod">Código do kit</label>
+        <input type="text" id="kit_cod" name="codigo_interno" placeholder="Ex.: KIT-2-PRETO-M" required>
+      </div>
+      <div class="form-group">
+        <label for="kit_nome">Nome do kit</label>
+        <input type="text" id="kit_nome" name="nome" placeholder="Ex.: Kit 2 Calças Pretas M" required>
+      </div>
+    </div>
+    <div class="grid-3">
+      <div class="form-group">
+        <label for="kit_comp">Peça principal do kit</label>
+        <select id="kit_comp" name="componente_produto_id" required>
+          <option value="">— Selecione uma peça —</option>
+          {% for p in physical_products %}
+          <option value="{{ p.id }}">{{ p.nome }} ({{ p.codigo_interno }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="kit_qtd">Quantidade de peças por venda do kit</label>
+        <input type="number" id="kit_qtd" name="quantidade" value="2" min="1" required>
+      </div>
+      <div class="form-group">
+        <label for="kit_acc">Acessório sem controle (opcional)</label>
+        <input type="text" id="kit_acc" name="nome_acessorio" placeholder="Ex.: Faixa Fitness">
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary">Criar kit</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Catálogo cadastrado ({{ all_items|length }})</h2>
+  {% if all_items %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Código</th>
+          <th>Nome</th>
+          <th>Tipo</th>
+          <th>Modelo / Cor / Tam.</th>
+          <th>Ação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in all_items %}
+        <tr>
+          <td><code>{{ item.codigo_interno }}</code></td>
+          <td><strong>{{ item.nome }}</strong></td>
+          <td>
+            {% if item.eh_kit %}
+            <span class="badge badge-info">KIT</span>
+            {% elif item.fora_de_escopo %}
+            <span class="badge badge-muted">Fora de escopo</span>
+            {% else %}
+            <span class="badge badge-ok">Peça física</span>
+            {% endif %}
+          </td>
+          <td>{{ item.modelo or "—" }} / {{ item.cor or "—" }} / {{ item.tamanho or "—" }}</td>
+          <td>
+            {% if not item.eh_kit and not item.fora_de_escopo %}
+            <a href="/produtos/{{ item.id }}" class="btn btn-sm">Detalhe</a>
+            {% else %}
+            <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Nenhum item cadastrado ainda.</p>
+  {% endif %}
+</section>
+{% endblock %}

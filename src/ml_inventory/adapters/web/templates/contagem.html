@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Conferir estoque (Contagem física)</h1>
+    <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O sistema calcula a diferença automaticamente e registra o motivo.</p>
+  </div>
+</div>
+
+{% if not abertura_em %}
+<section class="card" id="abertura" style="border-color: var(--primary); background: #f8fbff;">
+  <h2>Configurar abertura inicial (data de corte)</h2>
+  <p class="muted">
+    Defina a data/hora exata da contagem inicial de abertura e as quantidades contadas hoje em casa.
+    Pedidos anteriores a essa data que já foram despachados entrarão só no histórico.
+  </p>
+  <form method="post" action="/configuracoes/abertura">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="abertura_em">Data/hora da contagem de abertura</label>
+        <input type="datetime-local" id="abertura_em" name="abertura_em" value="{{ now_local }}" required>
+      </div>
+      <div class="form-group">
+        <label for="abertura_motivo">Motivo</label>
+        <input type="text" id="abertura_motivo" name="motivo" value="Contagem física inicial de abertura" required>
+      </div>
+    </div>
+
+    {% if products %}
+    <div class="table-wrap" style="margin-bottom: 12px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Peça</th>
+            <th class="num" style="width: 140px;">Físico contado</th>
+            <th class="num" style="width: 140px;">Avariadas</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in products %}
+          <tr>
+            <td><strong>{{ p.nome }}</strong> <span class="muted">({{ p.codigo_interno }})</span></td>
+            <td class="num">
+              <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
+              <input type="number" name="abertura_fisico" min="0" value="0" required>
+            </td>
+            <td class="num">
+              <input type="number" name="abertura_indisponivel" min="0" value="0" required>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <button type="submit" class="btn btn-primary">Salvar abertura inicial</button>
+    {% else %}
+    <p><a href="/cadastros">Cadastre as peças</a> para salvar a primeira contagem.</p>
+    {% endif %}
+  </form>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Registrar contagem de prateleira</h2>
+  {% if stock_items %}
+  <form method="post" action="/contagem">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="cnt_prod">Peça conferida</label>
+        <select id="cnt_prod" name="produto_id" required onchange="atualizarResumoContagem()">
+          {% for entry in stock_items %}
+          {% set p = entry.product %}
+          {% set b = entry.balance %}
+          <option
+            value="{{ p.id }}"
+            data-fisico="{{ b.fisico }}"
+            data-reservado="{{ b.reservado }}"
+            data-avariado="{{ b.indisponivel }}"
+            data-disponivel="{{ b.disponivel }}"
+            {% if selected_produto_id == p.id %}selected{% endif %}
+          >
+            {{ p.nome }} ({{ p.codigo_interno }}) — Físico atual: {{ b.fisico }}
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="cnt_dt">Data/hora da contagem</label>
+        <input type="datetime-local" id="cnt_dt" name="ocorrido_em" value="{{ now_local }}" required>
+      </div>
+    </div>
+
+    <div class="stat-row" id="resumo-contagem">
+      <div class="stat-box"><span class="stat-label">Físico atual no sistema</span><span class="stat-val" id="val-fisico">—</span></div>
+      <div class="stat-box"><span class="stat-label">Reservado</span><span class="stat-val" id="val-reservado">—</span></div>
+      <div class="stat-box"><span class="stat-label">Avariado</span><span class="stat-val" id="val-avariado">—</span></div>
+      <div class="stat-box"><span class="stat-label">Diferença calculada</span><span class="stat-val" id="val-delta">—</span></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="quantidade_contada">Quantas peças você contou na prateleira (total físico)?</label>
+        <input type="number" id="quantidade_contada" name="quantidade_contada" min="0" required oninput="atualizarResumoContagem()">
+      </div>
+      <div class="form-group">
+        <label for="cnt_motivo">Motivo da conferência / ajuste (obrigatório)</label>
+        <input type="text" id="cnt_motivo" name="motivo" placeholder="Ex.: Conferência semanal da prateleira" required>
+      </div>
+    </div>
+
+    <button type="submit" class="btn btn-primary">Salvar contagem</button>
+  </form>
+  {% else %}
+  <p class="muted">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre uma peça</a> primeiro.</p>
+  {% endif %}
+</section>
+
+<script>
+function atualizarResumoContagem() {
+  const sel = document.getElementById("cnt_prod");
+  if (!sel || sel.selectedIndex < 0) return;
+  const opt = sel.options[sel.selectedIndex];
+  const fisico = parseInt(opt.dataset.fisico || "0", 10);
+  const reservado = parseInt(opt.dataset.reservado || "0", 10);
+  const avariado = parseInt(opt.dataset.avariado || "0", 10);
+  document.getElementById("val-fisico").textContent = fisico;
+  document.getElementById("val-reservado").textContent = reservado;
+  document.getElementById("val-avariado").textContent = avariado;
+  const inp = document.getElementById("quantidade_contada");
+  const deltaEl = document.getElementById("val-delta");
+  if (inp && inp.value !== "") {
+    const contado = parseInt(inp.value, 10);
+    const delta = contado - fisico;
+    deltaEl.textContent = (delta > 0 ? "+" : "") + delta;
+  } else {
+    deltaEl.textContent = "—";
+  }
+}
+document.addEventListener("DOMContentLoaded", atualizarResumoContagem);
+</script>
+{% endblock %}

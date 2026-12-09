@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Fila de pendências</h1>
+    <p class="subtitle">Resolva anúncios novos, kits, confirmações de despacho, devoluções ambíguas e alertas de estoque negativo sem reenviar arquivos.</p>
+  </div>
+  {% if status_filter == "ABERTA" %}
+  <form method="post" action="/pendencias/reaplicar">
+    <button type="submit" class="btn btn-primary">Reaplicar pendências de vínculo</button>
+  </form>
+  {% endif %}
+</div>
+
+<div class="tabs">
+  <a href="/pendencias?status=ABERTA" class="btn {% if status_filter == 'ABERTA' %}btn-primary{% endif %}">Abertas</a>
+  <a href="/pendencias?status=RESOLVIDA" class="btn {% if status_filter == 'RESOLVIDA' %}btn-primary{% endif %}">Resolvidas</a>
+  <a href="/pendencias?status=IGNORADA" class="btn {% if status_filter == 'IGNORADA' %}btn-primary{% endif %}">Ignoradas</a>
+  <a href="/pendencias?status=TODAS" class="btn {% if status_filter == 'TODAS' %}btn-primary{% endif %}">Todas</a>
+</div>
+
+{% if pendencias %}
+  {% for p in pendencias %}
+  <section class="card">
+    <div class="page-header" style="margin-bottom: 10px;">
+      <div>
+        <span class="badge {% if p.status == 'ABERTA' %}badge-warn{% elif p.status == 'RESOLVIDA' %}badge-ok{% else %}badge-muted{% endif %}">
+          {{ p.status }}
+        </span>
+        <span class="badge badge-info">{{ p.tipo | fmt_pendencia_tipo }}</span>
+        {% if p.origem_relatorio %}
+        <span class="badge badge-muted">{{ p.origem_relatorio }}</span>
+        {% endif %}
+        <strong style="margin-left: 6px;">Pendência #{{ p.id }}</strong>
+      </div>
+      <span class="muted">Criada em {{ p.created_at | fmt_dt }}</span>
+    </div>
+
+    <p style="margin: 0 0 10px;"><strong>Descrição:</strong> {{ p.descricao }}</p>
+
+    <div class="muted" style="margin-bottom: 12px;">
+      {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
+      {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
+      {% if p.canal %}<span>Canal: <strong>{{ p.canal }}</strong> · </span>{% endif %}
+      {% if p.anuncio_id %}<span>Anúncio: <code>{{ p.anuncio_id }}</code> · </span>{% endif %}
+      {% if p.variacao_bruta or p.variacao_normalizada %}<span>Variação: <code>{{ p.variacao_bruta or p.variacao_normalizada }}</code> · </span>{% endif %}
+      {% if p.sku_bruto %}<span>SKU: <code>{{ p.sku_bruto }}</code> · </span>{% endif %}
+      {% if p.codigo_ml_bruto %}<span>Código ML: <code>{{ p.codigo_ml_bruto }}</code> · </span>{% endif %}
+      {% if p.titulo_anuncio_bruto %}<span>Título: {{ p.titulo_anuncio_bruto }} · </span>{% endif %}
+      {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a> · </span>{% endif %}
+      {% if p.status_ml_bruto %}<span>Status ML: <em>{{ p.status_ml_bruto }}</em></span>{% endif %}
+    </div>
+
+    {% if p.status == "ABERTA" %}
+      {% if p.tipo == "VINCULO_PRODUTO" %}
+      <form method="post" action="/pendencias/{{ p.id }}/vincular" class="grid-3" style="align-items: end;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="prod_{{ p.id }}">Vincular à peça ou kit do catálogo</label>
+          <select id="prod_{{ p.id }}" name="produto_id">
+            <option value="">— Selecione uma peça ou kit —</option>
+            {% for opt in catalog_options %}
+            <option value="{{ opt.id }}">
+              {{ opt.nome }} ({{ opt.codigo_interno }}){% if opt.eh_kit %} [KIT]{% endif %}
+            </option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="fator_{{ p.id }}">Fator de quantidade (ex.: 2 para kit de 2)</label>
+          <input type="number" id="fator_{{ p.id }}" name="fator_quantidade" value="1" min="1">
+        </div>
+        <div class="inline-form">
+          <button type="submit" name="acao" value="vincular" class="btn btn-primary">Vincular e reaplicar</button>
+          <button type="submit" name="acao" value="fora_de_escopo" class="btn">Fora de escopo</button>
+        </div>
+      </form>
+      <div class="inline-form" style="margin-top: 8px;">
+        <a href="/cadastros#novo-produto" class="muted">Precisa cadastrar uma peça nova ou kit antes? Ir para Cadastros</a>
+      </div>
+
+      {% elif p.tipo == "CONFIRMACAO_DESPACHO" %}
+      <form method="post" action="/pendencias/{{ p.id }}/despacho" class="grid-3" style="align-items: end;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="dt_desp_{{ p.id }}">Data/hora do despacho</label>
+          <input type="datetime-local" id="dt_desp_{{ p.id }}" name="ocorrido_em" value="{{ now_local }}" required>
+        </div>
+        <div class="inline-form">
+          <button type="submit" name="dispatched" value="true" class="btn btn-primary">Confirmar despacho (baixar estoque)</button>
+          <button type="submit" name="dispatched" value="false" class="btn">Ainda não foi despachado</button>
+        </div>
+      </form>
+
+      {% elif p.tipo == "DEVOLUCAO_AMBIGUA" %}
+      <form method="post" action="/pendencias/{{ p.id }}/devolucao">
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="dec_dev_{{ p.id }}">O que aconteceu com este pedido?</label>
+            <select id="dec_dev_{{ p.id }}" name="resolucao" required>
+              <option value="pre_envio">Cancelado antes do despacho (liberar reserva / sem baixa)</option>
+              <option value="venda_ok">Foi despachado e voltou em boas condições (Vendável)</option>
+              <option value="avariada">Foi despachado e voltou avariado (Indisponível)</option>
+              <option value="aberta">Foi despachado e ainda está em devolução aberta</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="dt_dev_{{ p.id }}">Data/hora da conferência</label>
+            <input type="datetime-local" id="dt_dev_{{ p.id }}" name="ocorrido_em" value="{{ now_local }}" required>
+          </div>
+          <div class="form-group">
+            <label for="mot_dev_{{ p.id }}">Observação / motivo</label>
+            <input type="text" id="mot_dev_{{ p.id }}" name="motivo" placeholder="Opcional">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Confirmar resolução da devolução</button>
+      </form>
+
+      {% elif p.tipo == "ESTOQUE_NEGATIVO" %}
+      <div class="inline-form">
+        {% if p.produto_id %}
+        <a href="/produtos/{{ p.produto_id }}" class="btn">Ver peça</a>
+        <a href="/movimentacoes?produto_id={{ p.produto_id }}" class="btn">Lançar entrada de compra</a>
+        {% endif %}
+        <form method="post" action="/pendencias/{{ p.id }}/reconhecer" class="inline-form">
+          <button type="submit" class="btn btn-primary">Marcar alerta como conferido</button>
+        </form>
+      </div>
+      {% endif %}
+
+      <form method="post" action="/pendencias/{{ p.id }}/ignorar" class="inline-form" style="margin-top: 10px;">
+        <input type="text" name="motivo" placeholder="Motivo opcional para ignorar" style="width: 240px;">
+        <button type="submit" class="btn btn-sm">Ignorar pendência</button>
+      </form>
+    {% endif %}
+  </section>
+  {% endfor %}
+{% else %}
+<section class="card">
+  <p class="muted" style="margin: 0;">Nenhuma pendência encontrada neste filtro.</p>
+</section>
+{% endif %}
+{% endblock %}

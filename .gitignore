@@ -12,6 +12,7 @@ env/
 build/
 dist/
 *.spec
+!ControleEstoqueML.spec
 
 # Local database, runtime data, manifests & backups
 *.db

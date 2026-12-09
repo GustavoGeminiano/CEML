@@ -1,0 +1,36 @@
+<div class="card" style="border-color: var(--warning); background: #fffdf7;">
+  <div class="page-header" style="margin-bottom: 10px;">
+    <div>
+      <h3 style="margin: 0;">Pedidos reservando: {{ product.nome }} ({{ product.codigo_interno }})</h3>
+      <p class="subtitle">Pedidos da loja em casa que ainda aguardam embalagem/despacho.</p>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="document.getElementById('reservas-painel').innerHTML='';">Fechar</button>
+  </div>
+
+  {% if orders %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>N.º da venda</th>
+          <th>Data da venda</th>
+          <th class="num">Quantidade reservada</th>
+          <th>Origem</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ord in orders %}
+        <tr>
+          <td><strong>{{ ord.numero_venda }}</strong></td>
+          <td>{{ ord.data_venda | fmt_dt }}</td>
+          <td class="num"><strong>{{ ord.quantidade_reservada }}</strong></td>
+          <td>{{ "Kit" if ord.pertence_a_kit else "Peça avulsa" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin: 0;">Nenhum pedido reservando esta peça no momento.</p>
+  {% endif %}
+</div>

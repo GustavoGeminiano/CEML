@@ -93,6 +93,40 @@ class ImportService:
     # Read-only Preview & Transactional Confirm
     # ------------------------------------------------------------------
 
+    def preview_parsed_report(
+        self,
+        report: ParsedVendasBrReport | ParsedEstoqueFullReport,
+        *,
+        abrangencia: AbrangenciaLoteFull = AbrangenciaLoteFull.COMPLETO,
+    ) -> ImportPreviewResult:
+        """Analyze an already-parsed sanitized report without mutating SQLite."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN;")
+            if isinstance(report, ParsedVendasBrReport):
+                return self._preview_vendas_br(conn, report)
+            return self._preview_estoque_full(conn, report, abrangencia=abrangencia)
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            conn.close()
+
+    def confirm_parsed_report(
+        self,
+        report: ParsedVendasBrReport | ParsedEstoqueFullReport,
+        *,
+        abrangencia: AbrangenciaLoteFull = AbrangenciaLoteFull.COMPLETO,
+    ) -> ImportExecutionResult:
+        """Atomically import an already-parsed sanitized report."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                if isinstance(report, ParsedVendasBrReport):
+                    return self._confirm_vendas_br(conn, report)
+                return self._confirm_estoque_full(conn, report, abrangencia=abrangencia)
+        finally:
+            conn.close()
+
     def preview_xlsx_import(
         self,
         xlsx_path: str | Path,
@@ -107,16 +141,7 @@ class ImportService:
             referencia_em=referencia_em,
             reference_now=reference_now,
         )
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN;")
-            if isinstance(report, ParsedVendasBrReport):
-                return self._preview_vendas_br(conn, report)
-            return self._preview_estoque_full(conn, report, abrangencia=abrangencia)
-        finally:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            conn.close()
+        return self.preview_parsed_report(report, abrangencia=abrangencia)
 
     def confirm_xlsx_import(
         self,
@@ -132,14 +157,7 @@ class ImportService:
             referencia_em=referencia_em,
             reference_now=reference_now,
         )
-        conn = self._connect()
-        try:
-            with transaction(conn):
-                if isinstance(report, ParsedVendasBrReport):
-                    return self._confirm_vendas_br(conn, report)
-                return self._confirm_estoque_full(conn, report, abrangencia=abrangencia)
-        finally:
-            conn.close()
+        return self.confirm_parsed_report(report, abrangencia=abrangencia)
 
     def list_imports(self, *, tipo: TipoImportacao | None = None) -> list[dict[str, object]]:
         """List recorded import jobs without PII."""
@@ -553,6 +571,98 @@ class ImportService:
                     "SELECT * FROM pendencias WHERE id = ?;", (pendencia_id,)
                 ).fetchone()
                 return dict(updated)
+        finally:
+            conn.close()
+
+    def resolve_negative_stock_pendencia(
+        self,
+        pendencia_id: int,
+        *,
+        observacoes: str | None = None,
+    ) -> dict[str, object]:
+        """Acknowledge an `ESTOQUE_NEGATIVO` pendencia as `RESOLVIDA`."""
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM pendencias WHERE id = ?;", (pendencia_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Pendência {pendencia_id} não encontrada.")
+                if row["status"] != StatusPendencia.ABERTA.value:
+                    raise ValidationError(
+                        f"Pendência {pendencia_id} já está com status {row['status']}."
+                    )
+                if row["tipo"] != TipoPendencia.ESTOQUE_NEGATIVO.value:
+                    raise ValidationError(
+                        f"Pendência {pendencia_id} é do tipo {row['tipo']}, esperado ESTOQUE_NEGATIVO."
+                    )
+                desc = row["descricao"]
+                if observacoes and observacoes.strip():
+                    desc = f"{desc} | Conferido: {normalize_whitespace(observacoes)}"
+                conn.execute(
+                    """
+                    UPDATE pendencias
+                    SET status = ?,
+                        descricao = ?,
+                        resolvida_em = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (StatusPendencia.RESOLVIDA.value, desc, now, now, pendencia_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM pendencias WHERE id = ?;", (pendencia_id,)
+                ).fetchone()
+                return dict(updated)
+        finally:
+            conn.close()
+
+    def list_pendencias_enriched(
+        self, status: StatusPendencia | None = StatusPendencia.ABERTA
+    ) -> list[dict[str, object]]:
+        """List pendencias with product names and sanitized payload fields for UI rendering."""
+        conn = self._connect()
+        try:
+            sql = """
+                SELECT pen.*,
+                       p.codigo_interno AS produto_codigo,
+                       p.nome AS produto_nome,
+                       ip.estado_estoque AS item_estado_estoque,
+                       ip.quantidade_pedida AS item_quantidade_pedida,
+                       ped.numero_venda AS item_numero_venda
+                FROM pendencias pen
+                LEFT JOIN produtos p ON p.id = pen.produto_id
+                LEFT JOIN itens_pedido ip ON ip.id = pen.item_pedido_id
+                LEFT JOIN pedidos ped ON ped.id = ip.pedido_id
+            """
+            if status is None:
+                rows = conn.execute(sql + " ORDER BY pen.id DESC;").fetchall()
+            else:
+                rows = conn.execute(
+                    sql + " WHERE pen.status = ? ORDER BY pen.id ASC;",
+                    (status.value,),
+                ).fetchall()
+
+            items: list[dict[str, object]] = []
+            for r in rows:
+                d = dict(r)
+                payload: dict[str, Any] = {}
+                if d.get("payload_json"):
+                    try:
+                        payload = json.loads(str(d["payload_json"]))
+                    except ValueError:
+                        payload = {}
+                d["payload"] = payload
+                d["numero_venda"] = d.get("item_numero_venda") or payload.get("numero_venda")
+                d["quantidade_pedida"] = d.get("item_quantidade_pedida") or payload.get("quantidade_pedida")
+                d["data_venda"] = payload.get("data_venda")
+                d["status_ml_bruto"] = payload.get("status_ml_bruto")
+                d["descricao_status_bruto"] = payload.get("descricao_status_bruto")
+                d["canal"] = payload.get("canal")
+                items.append(d)
+            return items
         finally:
             conn.close()
 
@@ -1514,11 +1624,13 @@ class ImportService:
 
         open_items = conn.execute(
             """
-            SELECT r.id AS remessa_id, r.codigo AS remessa_codigo,
+            SELECT r.id AS remessa_id, r.codigo AS remessa_codigo, r.enviada_em,
                    ir.produto_id, ir.codigo_ml,
+                   p.codigo_interno, p.nome AS produto_nome,
                    (ir.quantidade_enviada - ir.quantidade_recebida - ir.quantidade_retornada - ir.quantidade_perdida) AS pendente
             FROM itens_remessa ir
             JOIN remessas r ON r.id = ir.remessa_id
+            JOIN produtos p ON p.id = ir.produto_id
             WHERE r.status IN ('ABERTA', 'PARCIAL')
               AND (ir.quantidade_enviada - ir.quantidade_recebida - ir.quantidade_retornada - ir.quantidade_perdida) > 0
             ORDER BY r.id, ir.id;
@@ -1529,26 +1641,28 @@ class ImportService:
         for item in open_items:
             code_ml = normalize_code(item["codigo_ml"])
             if not code_ml:
-                link_row = conn.execute(
+                link_rows = conn.execute(
                     """
                     SELECT valor_identificador FROM vinculos_externos
                     WHERE produto_id = ? AND tipo_identificador = 'codigo_ml' AND confirmado = 1
-                    ORDER BY id LIMIT 1;
+                      AND fora_de_escopo = 0 LIMIT 2;
                     """,
                     (item["produto_id"],),
-                ).fetchone()
-                if link_row is not None:
-                    code_ml = normalize_code(link_row["valor_identificador"])
+                ).fetchall()
+                if len(link_rows) == 1:
+                    code_ml = normalize_code(link_rows[0]["valor_identificador"])
             if not code_ml or code_ml not in snapshots:
                 continue
             snap = snapshots[code_ml]
             a_caminho_full = snap.entrada_pendente + snap.em_transferencia
-            if a_caminho_full == 0:
+            if a_caminho_full == 0 and snap.referencia_em >= item["enviada_em"]:
                 suggestions.append(
                     {
                         "remessa_id": int(item["remessa_id"]),
                         "remessa_codigo": item["remessa_codigo"],
                         "produto_id": int(item["produto_id"]),
+                        "codigo_interno": item["codigo_interno"],
+                        "produto_nome": item["produto_nome"],
                         "codigo_ml": code_ml,
                         "pendente_remessa": int(item["pendente"]),
                         "full_aptas_venda": snap.aptas_venda,

@@ -179,6 +179,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fp = sub.add_parser("full-positions", help="Show latest official Full stock positions.")
     p_fp.add_argument("--db", required=True, help="Path to SQLite database.")
 
+    p_srv = sub.add_parser("serve", help="Start the local web UI on 127.0.0.1:8765.")
+    p_srv.add_argument("--db", help="Optional explicit path to SQLite database.")
+    p_srv.add_argument("--data-dir", help="Optional explicit data directory.")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Local bind host (default: 127.0.0.1).")
+    p_srv.add_argument("--port", type=int, default=8765, help="Local port (default: 8765).")
+    p_srv.add_argument("--no-browser", action="store_true", help="Do not auto-open browser.")
+
     return parser
 
 
@@ -481,6 +488,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     indent=2,
                     ensure_ascii=False,
                 )
+            )
+            return 0
+
+        if args.command == "serve":
+            from ml_inventory.launcher import launch_app
+
+            launch_app(
+                host=args.host,
+                port=args.port,
+                data_dir=args.data_dir,
+                db_path=args.db,
+                open_browser=not args.no_browser,
+                block=True,
             )
             return 0
 

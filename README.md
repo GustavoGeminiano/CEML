@@ -57,7 +57,39 @@ Backups and restores use SQLite's native online backup:
 .venv/bin/ml-inventory restore --backup ./data/backups/inventory_backup_20261209_090000_000000.db --db ./data/restored.db
 ```
 
+## Running the local web UI (Linux)
+
+Start the single-instance local server on `http://127.0.0.1:8765` (serves FastAPI + Jinja2 + vendored local HTMX with zero external runtime dependencies):
+
+```bash
+.venv/bin/controle-estoque-web
+# or via CLI:
+.venv/bin/ml-inventory serve
+```
+
+Default data and backup folder resolution:
+1. `CONTROLE_ESTOQUE_DATA_DIR` (or `ML_INVENTORY_DATA_DIR`) environment variable, if set
+2. Linux: `$XDG_DATA_HOME/ControleEstoqueML` (default `~/.local/share/ControleEstoqueML`)
+3. Windows: `%LOCALAPPDATA%\ControleEstoqueML`
+
+You can also override the database file explicitly with `--db` / `CONTROLE_ESTOQUE_DB_PATH` or pass `--no-browser` when running headless.
+
+## Gerar o executável no Windows
+
+No Windows, instale o Python 3.11 ou mais recente e o `uv`. Abra o PowerShell na pasta do projeto e execute:
+
+```powershell
+uv sync --extra build
+.venv\Scripts\pyinstaller.exe --noconfirm ControleEstoqueML.spec
+```
+
+Abra `dist\ControleEstoqueML\ControleEstoqueML.exe`. O aplicativo abre no navegador sem uma janela de terminal. Se for copiá-lo para outro computador, mantenha a pasta `ControleEstoqueML` inteira, incluindo `_internal`.
+
+Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável novamente, ele abre o aplicativo no navegador usando a instância que já está rodando. Na tela **Backup**, você pode configurar uma segunda pasta, por exemplo no OneDrive ou no Google Drive, e criar ou restaurar cópias.
+
 ## Current status
 
 - **Phase 1 implemented:** SQLite schema & migrations (`WAL`, `foreign_keys`, `user_version`), native backup/restore, pure stock rules & services (cutoffs, reservations, kits, returns, physical counts, reversals, Full shipments/lots), and ODS catalog bootstrap CLI.
-- **Next phases:** Automated `Vendas BR` / Full `.xlsx` importers, pending resolution UI, local web interface, and Windows `.exe` build — see [planejamento-controle-estoque.md](./planejamento-controle-estoque.md) (written in Portuguese).
+- **Phase 2 implemented:** Auto-detecting `Vendas BR` / `Estoque Geral Full` `.xlsx` readers (`python-calamine`), PII stripping, read-only preview, transactional import engine, and pending resolution/reapplication queue.
+- **Phase 3 implemented:** Transactional Full shipment UI & manual `a_caminho == 0` receipt suggestions, FastAPI + Jinja2 + vendored HTMX daily UI (stock search, reserving orders drawer, piece explanation/history, `.xlsx` export, purchases, Full withdrawals, returns, physical counts, guided reversals), rotated automatic + secondary-copy SQLite backups & safe restore, single-instance launcher, and PyInstaller `.spec` (`ControleEstoqueML.spec`).
+- **Next:** Phase 4 real pilot on Windows — see [planejamento-controle-estoque.md](./planejamento-controle-estoque.md) (written in Portuguese).

@@ -1,0 +1,1320 @@
+"""Local FastAPI + Jinja2 + vendored HTMX web application."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import threading
+import time
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlencode
+
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from ml_inventory.adapters.spreadsheets.xlsx_export import export_stock_workbook_bytes
+from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
+from ml_inventory.adapters.sqlite.migrations import migrate_database
+from ml_inventory.adapters.web.paths import resolve_web_resource_dir
+from ml_inventory.application.backups import BackupService
+from ml_inventory.application.imports import ImportService
+from ml_inventory.application.services import InventoryService
+from ml_inventory.domain.enums import (
+    AbrangenciaLoteFull,
+    StatusPendencia,
+    TipoIdentificadorExterno,
+    TipoMovimentacao,
+    TipoPendencia,
+    TipoRecebimento,
+    TipoRetorno,
+)
+from ml_inventory.domain.errors import InventoryError, ValidationError
+from ml_inventory.domain.models import (
+    KitComponentSpec,
+    ParsedEstoqueFullReport,
+    ParsedVendasBrReport,
+    ShipmentItemInput,
+)
+from ml_inventory.domain.normalization import SAO_PAULO_TZ, parse_portuguese_datetime_sao_paulo
+
+_MOV_LABELS = {
+    TipoMovimentacao.ABERTURA.value: "Abertura",
+    TipoMovimentacao.ENTRADA_COMPRA.value: "Entrada de compra",
+    TipoMovimentacao.VENDA_LOJA_DESPACHO.value: "Venda em casa (despacho)",
+    TipoMovimentacao.REMESSA_FULL_SAIDA.value: "Envio ao Full",
+    TipoMovimentacao.REMESSA_FULL_RETORNO.value: "Retorno de remessa",
+    TipoMovimentacao.DEVOLUCAO_CASA_OK.value: "Devolução vendável",
+    TipoMovimentacao.DEVOLUCAO_AVARIADA.value: "Devolução avariada",
+    TipoMovimentacao.RETIRADA_FULL_CASA.value: "Retirada do Full",
+    TipoMovimentacao.AJUSTE_CONTAGEM.value: "Ajuste de contagem",
+    TipoMovimentacao.ESTORNO.value: "Estorno",
+}
+
+_PEND_LABELS = {
+    TipoPendencia.VINCULO_PRODUTO.value: "Vincular anúncio / Código ML",
+    TipoPendencia.CONFIRMACAO_DESPACHO.value: "Confirmar despacho",
+    TipoPendencia.DEVOLUCAO_AMBIGUA.value: "Devolução / cancelamento ambíguo",
+    TipoPendencia.ESTOQUE_NEGATIVO.value: "Alerta de estoque negativo",
+    TipoPendencia.OUTRO.value: "Outra pendência",
+}
+
+
+class _StagedPreviewStore:
+    """Short-lived in-memory store for sanitized import previews (no raw PII stored)."""
+
+    def __init__(self, *, ttl_seconds: float = 1800.0, max_items: int = 20) -> None:
+        self._ttl = ttl_seconds
+        self._max_items = max_items
+        self._lock = threading.Lock()
+        self._entries: dict[
+            str, tuple[float, ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull]
+        ] = {}
+
+    def put(
+        self,
+        report: ParsedVendasBrReport | ParsedEstoqueFullReport,
+        abrangencia: AbrangenciaLoteFull,
+    ) -> str:
+        now = time.monotonic()
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            self._prune_locked(now)
+            if len(self._entries) >= self._max_items:
+                oldest_key = min(self._entries, key=lambda k: self._entries[k][0])
+                self._entries.pop(oldest_key, None)
+            self._entries[token] = (now, report, abrangencia)
+        return token
+
+    def pop(
+        self, token: str
+    ) -> tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull] | None:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            item = self._entries.pop(token, None)
+        return (item[1], item[2]) if item is not None else None
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [k for k, (ts, _, _) in self._entries.items() if (now - ts) > self._ttl]
+        for k in expired:
+            self._entries.pop(k, None)
+
+
+def _now_local_input() -> str:
+    return datetime.now(SAO_PAULO_TZ).strftime("%Y-%m-%dT%H:%M")
+
+
+def _fmt_dt(value: Any) -> str:
+    if not value:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SAO_PAULO_TZ)
+        else:
+            dt = dt.astimezone(SAO_PAULO_TZ)
+        return dt.strftime("%d/%m/%Y %H:%M")
+    except ValueError:
+        return str(value)
+
+
+def _fmt_mov_tipo(value: Any) -> str:
+    return _MOV_LABELS.get(str(value), str(value))
+
+
+def _fmt_pendencia_tipo(value: Any) -> str:
+    return _PEND_LABELS.get(str(value), str(value))
+
+
+def _parse_form_datetime(raw: str | None, *, field_label: str) -> datetime:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValidationError(f"Informe a data/hora em '{field_label}'.")
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return dt.replace(tzinfo=SAO_PAULO_TZ)
+        return dt.astimezone(SAO_PAULO_TZ)
+    except ValueError:
+        return parse_portuguese_datetime_sao_paulo(cleaned, field_name=field_label)
+
+
+def _parse_positive_int(raw: str | None, *, field_label: str) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValidationError(f"Informe um número inteiro em '{field_label}'.")
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise ValidationError(f"Valor inválido em '{field_label}': {cleaned!r}.") from exc
+    if val <= 0:
+        raise ValidationError(f"'{field_label}' deve ser maior que zero.")
+    return val
+
+
+def _parse_non_negative_int(raw: str | None, *, field_label: str) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValidationError(f"Informe um número inteiro em '{field_label}'.")
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise ValidationError(f"Valor inválido em '{field_label}': {cleaned!r}.") from exc
+    if val < 0:
+        raise ValidationError(f"'{field_label}' não pode ser negativo.")
+    return val
+
+
+def _redirect_with_msg(
+    path: str,
+    *,
+    ok: str | None = None,
+    warn: str | None = None,
+    err: str | None = None,
+) -> RedirectResponse:
+    params: dict[str, str] = {}
+    if ok:
+        params["ok"] = ok
+    if warn:
+        params["warn"] = warn
+    if err:
+        params["err"] = err
+    url = f"{path}?{urlencode(params)}" if params else path
+    return RedirectResponse(url=url, status_code=303)
+
+
+def create_app(
+    db_path: str | Path,
+    *,
+    primary_backup_dir: str | Path | None = None,
+    run_startup_tasks: bool = True,
+) -> FastAPI:
+    """Create and configure the local FastAPI application for a SQLite database."""
+    db_path_obj = Path(db_path)
+    backup_dir_obj = (
+        Path(primary_backup_dir)
+        if primary_backup_dir is not None
+        else db_path_obj.parent / "backups"
+    )
+    resource_dir = resolve_web_resource_dir()
+    write_lock = asyncio.Lock()
+
+    async def automatic_backups() -> None:
+        backup = BackupService(db_path_obj, primary_backup_dir=backup_dir_obj)
+        while True:
+            async with write_lock:
+                try:
+                    result = await run_in_threadpool(backup.run_automatic_backup_if_due)
+                    if result and result.secondary_error:
+                        logging.getLogger("ml_inventory.launcher").warning(result.secondary_error)
+                except (InventoryError, OSError):
+                    logging.getLogger("ml_inventory.launcher").exception("Falha no backup automático")
+            await asyncio.sleep(3600)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if not run_startup_tasks:
+            yield
+            return
+        await run_in_threadpool(migrate_database, db_path_obj, backup_dir=backup_dir_obj)
+        worker = asyncio.create_task(automatic_backups())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    app = FastAPI(
+        title="Controle de Estoque ML & Full", lifespan=lifespan,
+        docs_url=None, redoc_url=None, openapi_url=None,
+    )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.middleware("http")
+    async def local_writes(request: Request, call_next):
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            if request.headers.get("sec-fetch-site") == "cross-site" or (
+                origin and origin != str(request.base_url).rstrip("/")
+            ):
+                return HTMLResponse("Abra o Controle de Estoque e tente novamente.", status_code=403)
+            async with write_lock:
+                return await call_next(request)
+        return await call_next(request)
+    app.mount("/static", StaticFiles(directory=str(resource_dir / "static")), name="static")
+
+    templates = Jinja2Templates(directory=str(resource_dir / "templates"))
+    templates.env.filters["fmt_dt"] = _fmt_dt
+    templates.env.filters["fmt_mov_tipo"] = _fmt_mov_tipo
+    templates.env.filters["fmt_pendencia_tipo"] = _fmt_pendencia_tipo
+    templates.env.filters["urlencode"] = lambda v: quote(str(v), safe="")
+
+    app.state.db_path = db_path_obj
+    app.state.primary_backup_dir = backup_dir_obj
+    app.state.preview_store = _StagedPreviewStore()
+
+    def _services() -> tuple[InventoryService, ImportService, BackupService]:
+        return (
+            InventoryService(db_path_obj),
+            ImportService(db_path_obj),
+            BackupService(db_path_obj, primary_backup_dir=backup_dir_obj),
+        )
+
+    def _base_ctx(
+        request: Request,
+        inv: InventoryService,
+        *,
+        active_nav: str,
+        page_title: str,
+        ok_msg: str | None = None,
+        warn_msg: str | None = None,
+        error_msg: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = inv.get_config()
+        open_count = len(inv.list_pendencias(StatusPendencia.ABERTA))
+        return {
+            "request": request,
+            "active_nav": active_nav,
+            "page_title": page_title,
+            "open_pendencias_count": open_count,
+            "abertura_em": cfg.get("abertura_em"),
+            "now_local": _now_local_input(),
+            "ok_msg": ok_msg or request.query_params.get("ok"),
+            "warn_msg": warn_msg or request.query_params.get("warn"),
+            "error_msg": error_msg or request.query_params.get("err"),
+        }
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, _exc: RequestValidationError) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "erro.html",
+            {
+                "error_title": "Confira os dados informados",
+                "error_message": "Algum campo obrigatório ficou vazio ou contém um valor inválido.",
+                "back_url": "/estoque",
+            },
+            status_code=400,
+        )
+
+    # ------------------------------------------------------------------
+    # Health
+    # ------------------------------------------------------------------
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "app": "controle-estoque-ml"}
+
+    # ------------------------------------------------------------------
+    # Estoque (Dashboard, HTMX Search, Reservas & Detalhe da Peça)
+    # ------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/estoque", response_class=HTMLResponse)
+    def estoque_page(request: Request, q: str = "") -> HTMLResponse:
+        inv, imp, _ = _services()
+        rows = inv.list_stock_overview(query=q or None)
+        all_rows = inv.list_stock_overview() if q else rows
+        negative_products = [r for r in all_rows if r["balance"].alerta_estoque_negativo]
+        ctx = _base_ctx(request, inv, active_nav="estoque", page_title="Estoque Atual")
+        ctx.update(
+            {
+                "query": q,
+                "rows": rows,
+                "report_dates": inv.get_last_report_dates(),
+                "negative_products": negative_products,
+                "full_suggestions": imp.suggest_full_shipment_receipts(),
+            }
+        )
+        return templates.TemplateResponse(request, "estoque.html", ctx)
+
+    @app.get("/estoque/tabela", response_class=HTMLResponse)
+    def estoque_tabela_partial(request: Request, q: str = "") -> HTMLResponse:
+        inv, _, _ = _services()
+        rows = inv.list_stock_overview(query=q or None)
+        return templates.TemplateResponse(
+            request,
+            "partials/estoque_table.html",
+            {"request": request, "rows": rows, "query": q},
+        )
+
+    @app.get("/estoque/{produto_id}/reservas", response_class=HTMLResponse)
+    def estoque_reservas_partial(request: Request, produto_id: int) -> HTMLResponse:
+        inv, _, _ = _services()
+        try:
+            product = inv.get_product(produto_id)
+            orders = inv.list_reserving_orders(produto_id)
+        except InventoryError:
+            return HTMLResponse("Peça não encontrada.", status_code=404)
+        return templates.TemplateResponse(
+            request,
+            "partials/reservas_modal.html",
+            {"request": request, "product": product, "orders": orders},
+        )
+
+    @app.get("/estoque/exportar.xlsx")
+    def estoque_exportar_xlsx() -> Response:
+        inv, _, _ = _services()
+        content = export_stock_workbook_bytes(inv)
+        stamp = datetime.now(SAO_PAULO_TZ).strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="estoque_atual_{stamp}.xlsx"'
+            },
+        )
+
+    @app.get("/produtos/{produto_id}", response_class=HTMLResponse)
+    def produto_detalhe_page(request: Request, produto_id: int) -> HTMLResponse:
+        inv, _, _ = _services()
+        try:
+            product = inv.get_product(produto_id)
+        except InventoryError as exc:
+            ctx = _base_ctx(request, inv, active_nav="estoque", page_title="Peça não encontrada")
+            ctx.update({"error_title": "Peça não encontrada", "error_message": str(exc), "back_url": "/estoque"})
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=404)
+
+        explanation = inv.explain_stock(produto_id)
+        balance = inv.get_stock_balance(produto_id)
+        links = inv.list_external_links_for_product(produto_id)
+        full_positions = inv.get_product_full_positions(produto_id)
+
+        ctx = _base_ctx(request, inv, active_nav="estoque", page_title=product.nome)
+        ctx.update(
+            {
+                "product": product,
+                "balance": balance,
+                "explanation": explanation,
+                "explanation_text": inv.format_stock_explanation_text(explanation),
+                "reserving_orders": inv.list_reserving_orders(produto_id),
+                "full_positions": full_positions,
+                "links": links,
+                "movements": inv.list_movements_enriched(produto_id=produto_id, limit=200),
+            }
+        )
+        return templates.TemplateResponse(request, "produto_detalhe.html", ctx)
+
+    # ------------------------------------------------------------------
+    # Importação de Planilhas (.xlsx) & Prévia Protegida
+    # ------------------------------------------------------------------
+
+    @app.get("/importar", response_class=HTMLResponse)
+    def importar_page(request: Request) -> HTMLResponse:
+        inv, imp, _ = _services()
+        ctx = _base_ctx(request, inv, active_nav="importar", page_title="Importar Planilhas")
+        ctx.update(
+            {
+                "imports_history": imp.list_imports()[:20],
+                "execution_result": None,
+            }
+        )
+        return templates.TemplateResponse(request, "importar.html", ctx)
+
+    @app.post("/importar/previa", response_class=HTMLResponse)
+    def importar_previa(
+        request: Request,
+        arquivo: UploadFile = File(...),
+        abrangencia: str = Form("completo"),
+        referencia_em: str = Form(""),
+    ) -> HTMLResponse:
+        inv, imp, _ = _services()
+        try:
+            content = arquivo.file.read()
+            if not content:
+                raise ValidationError("Selecione um arquivo .xlsx válido para enviar.")
+            ref_dt: datetime | None = None
+            if referencia_em.strip():
+                ref_dt = _parse_form_datetime(referencia_em, field_label="Data de referência")
+            abr_enum = AbrangenciaLoteFull(abrangencia)
+            report = parse_xlsx_bytes(
+                content,
+                filename=arquivo.filename or "planilha.xlsx",
+                referencia_em=ref_dt,
+            )
+            preview = imp.preview_parsed_report(report, abrangencia=abr_enum)
+            token = app.state.preview_store.put(report, abr_enum)
+        except (InventoryError, ValueError) as exc:
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="importar",
+                page_title="Importar Planilhas",
+                error_msg=str(exc),
+            )
+            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
+
+        ctx = _base_ctx(request, inv, active_nav="importar", page_title="Prévia da Importação")
+        ctx.update({"preview": preview, "preview_token": token})
+        return templates.TemplateResponse(request, "importar_previa.html", ctx)
+
+    @app.post("/importar/confirmar", response_class=HTMLResponse)
+    def importar_confirmar(
+        request: Request,
+        token: str = Form(...),
+    ) -> HTMLResponse:
+        inv, imp, _ = _services()
+        staged = app.state.preview_store.pop(token)
+        if staged is None:
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="importar",
+                page_title="Importar Planilhas",
+                error_msg="Prévia expirada ou já confirmada. Envie a planilha novamente.",
+            )
+            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
+
+        try:
+            report, abr_enum = staged
+            result = imp.confirm_parsed_report(report, abrangencia=abr_enum)
+        except (InventoryError, ValueError) as exc:
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="importar",
+                page_title="Importar Planilhas",
+                error_msg=str(exc),
+            )
+            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
+
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="importar",
+            page_title="Importação Confirmada",
+            ok_msg="Importação gravada no banco de dados com sucesso.",
+        )
+        ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": result})
+        return templates.TemplateResponse(request, "importar.html", ctx)
+
+    # ------------------------------------------------------------------
+    # Pendências
+    # ------------------------------------------------------------------
+
+    def _render_pendencias(
+        request: Request,
+        *,
+        status_filter: str = "ABERTA",
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, imp, _ = _services()
+        st = None if status_filter == "TODAS" else StatusPendencia(status_filter)
+        pendencias = imp.list_pendencias_enriched(status=st)
+        catalog_options = inv.list_products(include_inactive=False, include_kits=True, include_oos=False)
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="pendencias",
+            page_title="Fila de Pendências",
+            error_msg=error_msg,
+        )
+        ctx.update(
+            {
+                "status_filter": status_filter,
+                "pendencias": pendencias,
+                "catalog_options": catalog_options,
+            }
+        )
+        return templates.TemplateResponse(request, "pendencias.html", ctx, status_code=status_code)
+
+    @app.get("/pendencias", response_class=HTMLResponse)
+    def pendencias_page(request: Request, status: str = "ABERTA") -> HTMLResponse:
+        if status not in {"ABERTA", "RESOLVIDA", "IGNORADA", "TODAS"}:
+            status = "ABERTA"
+        return _render_pendencias(request, status_filter=status)
+
+    @app.post("/pendencias/reaplicar")
+    def pendencias_reaplicar(request: Request) -> Response:
+        _, imp, _ = _services()
+        try:
+            res = imp.reapply_open_pendencias()
+            return _redirect_with_msg(
+                "/pendencias",
+                ok=(
+                    f"Reaplicação concluída: {res.resolvidas} resolvida(s), "
+                    f"{res.itens_aplicados} pedido(s) aplicado(s), "
+                    f"{res.lotes_full_vinculados} registro(s) Full vinculado(s)."
+                ),
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/{pendencia_id}/vincular")
+    def pendencias_vincular(
+        request: Request,
+        pendencia_id: int,
+        acao: str = Form("vincular"),
+        produto_id: str = Form(""),
+        fator_quantidade: str = Form("1"),
+    ) -> Response:
+        _, imp, _ = _services()
+        try:
+            if acao == "fora_de_escopo":
+                res = imp.resolve_pending_link(
+                    pendencia_id, fora_de_escopo=True, reapply=True
+                )
+            else:
+                if not produto_id.strip():
+                    raise ValidationError("Selecione uma peça ou kit do catálogo antes de vincular.")
+                pid = _parse_positive_int(produto_id, field_label="Peça ou kit")
+                fator = _parse_positive_int(fator_quantidade, field_label="Fator de quantidade")
+                res = imp.resolve_pending_link(
+                    pendencia_id,
+                    produto_id=pid,
+                    fator_quantidade=fator,
+                    reapply=True,
+                )
+            return _redirect_with_msg(
+                "/pendencias",
+                ok=(
+                    f"Vínculo salvo e reaplicado: {res.resolvidas} pendência(s) resolvida(s), "
+                    f"{res.itens_aplicados} pedido(s) aplicado(s), "
+                    f"{res.lotes_full_vinculados} posição(ões) Full vinculada(s)."
+                ),
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/{pendencia_id}/despacho")
+    def pendencias_despacho(
+        request: Request,
+        pendencia_id: int,
+        dispatched: str = Form(...),
+        ocorrido_em: str = Form(...),
+    ) -> Response:
+        _, imp, _ = _services()
+        try:
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora do despacho")
+            is_dispatched = dispatched.lower() == "true"
+            imp.resolve_pending_dispatch(
+                pendencia_id, dispatched=is_dispatched, ocorrido_em=dt
+            )
+            msg = "Despacho confirmado e baixado do físico." if is_dispatched else "Pendência atualizada sem baixa de despacho."
+            return _redirect_with_msg("/pendencias", ok=msg)
+        except (InventoryError, ValueError) as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/{pendencia_id}/devolucao")
+    def pendencias_devolucao(
+        request: Request,
+        pendencia_id: int,
+        resolucao: str = Form(...),
+        ocorrido_em: str = Form(...),
+        motivo: str = Form(""),
+    ) -> Response:
+        _, imp, _ = _services()
+        try:
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora da conferência")
+            if resolucao == "pre_envio":
+                imp.resolve_pending_return(
+                    pendencia_id, had_dispatch=False, ocorrido_em=dt, motivo=motivo or None
+                )
+            elif resolucao == "venda_ok":
+                imp.resolve_pending_return(
+                    pendencia_id,
+                    had_dispatch=True,
+                    tipo_retorno=TipoRetorno.VENDA_OK,
+                    ocorrido_em=dt,
+                    motivo=motivo or None,
+                )
+            elif resolucao == "avariada":
+                imp.resolve_pending_return(
+                    pendencia_id,
+                    had_dispatch=True,
+                    tipo_retorno=TipoRetorno.AVARIADA,
+                    ocorrido_em=dt,
+                    motivo=motivo or None,
+                )
+            elif resolucao == "aberta":
+                imp.resolve_pending_return(
+                    pendencia_id,
+                    had_dispatch=True,
+                    tipo_retorno=None,
+                    ocorrido_em=dt,
+                    motivo=motivo or None,
+                )
+            else:
+                raise ValidationError("Opção de resolução de devolução inválida.")
+            return _redirect_with_msg("/pendencias", ok="Devolução/cancelamento resolvido com sucesso.")
+        except (InventoryError, ValueError) as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/{pendencia_id}/reconhecer")
+    def pendencias_reconhecer(request: Request, pendencia_id: int) -> Response:
+        _, imp, _ = _services()
+        try:
+            imp.resolve_negative_stock_pendencia(pendencia_id)
+            return _redirect_with_msg("/pendencias", ok="Alerta de estoque negativo marcado como conferido.")
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/{pendencia_id}/ignorar")
+    def pendencias_ignorar(
+        request: Request, pendencia_id: int, motivo: str = Form("")
+    ) -> Response:
+        _, imp, _ = _services()
+        try:
+            imp.ignore_pendencia(pendencia_id, motivo=motivo or None)
+            return _redirect_with_msg("/pendencias", ok=f"Pendência #{pendencia_id} ignorada.")
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Remessas ao Full
+    # ------------------------------------------------------------------
+
+    def _render_remessas(
+        request: Request,
+        *,
+        filtro: str = "ABERTAS",
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, imp, _ = _services()
+        shipments = inv.list_shipments(status_filter="ABERTAS" if filtro == "ABERTAS" else None)
+        products = inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+        suggested_code = f"REM-{datetime.now(SAO_PAULO_TZ).strftime('%Y%m%d-%H%M%S')}"
+        ctx = _base_ctx(
+            request, inv, active_nav="remessas", page_title="Remessas ao Full", error_msg=error_msg
+        )
+        ctx.update(
+            {
+                "filtro": filtro,
+                "shipments": shipments,
+                "products": products,
+                "suggestions": imp.suggest_full_shipment_receipts(),
+                "suggested_code": suggested_code,
+            }
+        )
+        return templates.TemplateResponse(request, "remessas.html", ctx, status_code=status_code)
+
+    @app.get("/remessas", response_class=HTMLResponse)
+    def remessas_page(request: Request, filtro: str = "ABERTAS") -> HTMLResponse:
+        if filtro not in {"ABERTAS", "TODAS"}:
+            filtro = "ABERTAS"
+        return _render_remessas(request, filtro=filtro)
+
+    @app.post("/remessas")
+    async def remessas_create(request: Request) -> Response:
+        inv, _, _ = _services()
+        form = await request.form()
+        codigo = str(form.get("codigo", "")).strip()
+        enviada_em = str(form.get("enviada_em", "")).strip()
+        observacoes = str(form.get("observacoes", "")).strip()
+        prod_ids = form.getlist("produto_id")
+        qtds = form.getlist("quantidade_enviada")
+        cods_ml = form.getlist("codigo_ml")
+
+        try:
+            sent_dt = _parse_form_datetime(enviada_em, field_label="Data/hora do envio")
+            itens: list[ShipmentItemInput] = []
+            if len(prod_ids) != len(qtds) or len(qtds) != len(cods_ml):
+                raise ValidationError("Confira os dados de cada peça da remessa.")
+            for raw_pid, raw_qty, raw_ml in zip(prod_ids, qtds, cods_ml, strict=True):
+                pid_str = str(raw_pid).strip()
+                qty_str = str(raw_qty).strip()
+                ml_str = str(raw_ml).strip()
+                if not pid_str and not qty_str and not ml_str:
+                    continue
+                if not pid_str or not qty_str:
+                    raise ValidationError("Informe tanto a peça quanto a quantidade em cada linha preenchida.")
+                pid = _parse_positive_int(pid_str, field_label="Peça")
+                qty = _parse_positive_int(qty_str, field_label="Quantidade enviada")
+                if not ml_str:
+                    ml_links = [
+                        lnk.valor_identificador
+                        for lnk in inv.list_external_links_for_product(pid)
+                        if lnk.tipo_identificador == TipoIdentificadorExterno.CODIGO_ML
+                        and lnk.confirmado and not lnk.fora_de_escopo
+                    ]
+                    if len(ml_links) == 1:
+                        ml_str = ml_links[0]
+                itens.append(
+                    ShipmentItemInput(
+                        produto_id=pid,
+                        quantidade_enviada=qty,
+                        codigo_ml=ml_str or None,
+                    )
+                )
+
+            if not itens:
+                raise ValidationError("Informe pelo menos uma peça para enviar ao Full.")
+
+            summary = inv.create_shipment(
+                codigo=codigo,
+                itens=itens,
+                enviada_em=sent_dt,
+                observacoes=observacoes or None,
+            )
+            neg_warnings = [
+                inv.get_product(it.produto_id).nome
+                for it in itens
+                if inv.get_stock_balance(it.produto_id).alerta_estoque_negativo
+            ]
+            warn = (
+                f"Alerta: estoque disponível negativo após o envio em {', '.join(neg_warnings)}."
+                if neg_warnings
+                else None
+            )
+            return _redirect_with_msg(
+                f"/remessas/{summary.id}",
+                ok=f"Remessa {summary.codigo} registrada ({summary.total_enviada} peça(s) em trânsito).",
+                warn=warn,
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_remessas(request, error_msg=str(exc), status_code=400)
+
+    def _render_remessa_detalhe(
+        request: Request,
+        remessa_id: int,
+        *,
+        sugerir_produto: int | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        try:
+            detail = inv.get_shipment_detail(remessa_id)
+        except InventoryError as exc:
+            ctx = _base_ctx(request, inv, active_nav="remessas", page_title="Remessa não encontrada")
+            ctx.update({"error_title": "Remessa não encontrada", "error_message": str(exc), "back_url": "/remessas"})
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=404)
+
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="remessas",
+            page_title=f"Remessa {detail['summary'].codigo}",
+            error_msg=error_msg,
+        )
+        ctx.update({"detail": detail, "sugerir_produto": sugerir_produto})
+        return templates.TemplateResponse(request, "remessa_detalhe.html", ctx, status_code=status_code)
+
+    @app.get("/remessas/{remessa_id}", response_class=HTMLResponse)
+    def remessa_detalhe_page(
+        request: Request, remessa_id: int, sugerir_produto: int | None = None
+    ) -> HTMLResponse:
+        return _render_remessa_detalhe(request, remessa_id, sugerir_produto=sugerir_produto)
+
+    @app.post("/remessas/{remessa_id}/recebimentos")
+    def remessa_registrar_recebimento(
+        request: Request,
+        remessa_id: int,
+        produto_id: str = Form(...),
+        tipo: str = Form(...),
+        quantidade: str = Form(...),
+        recebido_em: str = Form(...),
+        motivo: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            qty = _parse_positive_int(quantidade, field_label="Quantidade")
+            dt = _parse_form_datetime(recebido_em, field_label="Data/hora da confirmação")
+            tipo_enum = TipoRecebimento(tipo)
+            summary = inv.record_shipment_receipt(
+                remessa_id=remessa_id,
+                produto_id=pid,
+                tipo=tipo_enum,
+                quantidade=qty,
+                recebido_em=dt,
+                motivo=motivo or None,
+            )
+            return _redirect_with_msg(
+                f"/remessas/{remessa_id}",
+                ok=f"Movimentação registrada. Status da remessa {summary.codigo}: {summary.status.value}.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_remessa_detalhe(request, remessa_id, error_msg=str(exc), status_code=400)
+
+    @app.post("/remessas/{remessa_id}/estornar")
+    def remessa_estornar(
+        request: Request,
+        remessa_id: int,
+        motivo: str = Form(...),
+        ocorrido_em: str = Form(...),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora do estorno")
+            inv.reverse_shipment(remessa_id=remessa_id, motivo=motivo, ocorrido_em=dt)
+            return _redirect_with_msg(
+                f"/remessas/{remessa_id}",
+                ok="Remessa estornada e peças devolvidas ao físico em casa.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_remessa_detalhe(request, remessa_id, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Lançamentos (Compra, Retirada do Full, Devolução)
+    # ------------------------------------------------------------------
+
+    def _render_movimentacoes(
+        request: Request,
+        *,
+        selected_produto_id: int | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request, inv, active_nav="movimentacoes", page_title="Lançamentos", error_msg=error_msg
+        )
+        ctx.update(
+            {
+                "products": inv.list_products(include_inactive=False, include_kits=False, include_oos=False),
+                "eligible_returns": inv.list_eligible_return_items(),
+                "recent_movements": inv.list_movements_enriched(limit=40),
+                "selected_produto_id": selected_produto_id,
+            }
+        )
+        return templates.TemplateResponse(request, "movimentacoes.html", ctx, status_code=status_code)
+
+    @app.get("/movimentacoes", response_class=HTMLResponse)
+    def movimentacoes_page(request: Request, produto_id: int | None = None) -> HTMLResponse:
+        return _render_movimentacoes(request, selected_produto_id=produto_id)
+
+    @app.post("/movimentacoes/compra")
+    def movimentacoes_compra(
+        request: Request,
+        produto_id: str = Form(...),
+        quantidade: str = Form(...),
+        ocorrido_em: str = Form(...),
+        motivo: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            qty = _parse_positive_int(quantidade, field_label="Quantidade")
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora")
+            inv.record_purchase(produto_id=pid, quantidade=qty, ocorrido_em=dt, motivo=motivo or None)
+            return _redirect_with_msg("/movimentacoes", ok=f"Entrada de compra (+{qty}) registrada.")
+        except (InventoryError, ValueError) as exc:
+            return _render_movimentacoes(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/movimentacoes/retirada-full")
+    def movimentacoes_retirada_full(
+        request: Request,
+        produto_id: str = Form(...),
+        quantidade: str = Form(...),
+        avariada: str = Form("false"),
+        ocorrido_em: str = Form(...),
+        motivo: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            qty = _parse_positive_int(quantidade, field_label="Quantidade")
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora")
+            is_damaged = avariada.lower() == "true"
+            inv.record_full_withdrawal(
+                produto_id=pid,
+                quantidade=qty,
+                ocorrido_em=dt,
+                avariada=is_damaged,
+                motivo=motivo or None,
+            )
+            cond = "avariada" if is_damaged else "vendável"
+            return _redirect_with_msg("/movimentacoes", ok=f"Retirada do Full (+{qty}, {cond}) registrada.")
+        except (InventoryError, ValueError) as exc:
+            return _render_movimentacoes(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/movimentacoes/devolucao")
+    def movimentacoes_devolucao(
+        request: Request,
+        chave_item_externa: str = Form(...),
+        tipo_retorno: str = Form(...),
+        ocorrido_em: str = Form(...),
+        motivo: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora")
+            ret_enum = TipoRetorno(tipo_retorno)
+            inv.confirm_return(
+                chave_item_externa=chave_item_externa.strip(),
+                tipo_retorno=ret_enum,
+                ocorrido_em=dt,
+                motivo=motivo or None,
+            )
+            label = "vendável" if ret_enum == TipoRetorno.VENDA_OK else "avariada"
+            return _redirect_with_msg("/movimentacoes", ok=f"Devolução física ({label}) confirmada.")
+        except (InventoryError, ValueError) as exc:
+            return _render_movimentacoes(request, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Conferir Estoque (Contagem Física & Abertura)
+    # ------------------------------------------------------------------
+
+    def _render_contagem(
+        request: Request,
+        *,
+        selected_produto_id: int | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request, inv, active_nav="contagem", page_title="Conferir Estoque", error_msg=error_msg
+        )
+        ctx.update(
+            {
+                "stock_items": inv.list_stock_overview(),
+                "products": inv.list_products(include_inactive=False, include_kits=False, include_oos=False),
+                "selected_produto_id": selected_produto_id,
+            }
+        )
+        return templates.TemplateResponse(request, "contagem.html", ctx, status_code=status_code)
+
+    @app.get("/contagem", response_class=HTMLResponse)
+    def contagem_page(request: Request, produto_id: int | None = None) -> HTMLResponse:
+        return _render_contagem(request, selected_produto_id=produto_id)
+
+    @app.post("/contagem")
+    def contagem_submit(
+        request: Request,
+        produto_id: str = Form(...),
+        quantidade_contada: str = Form(...),
+        motivo: str = Form(...),
+        ocorrido_em: str = Form(...),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            counted = _parse_non_negative_int(quantidade_contada, field_label="Quantidade contada")
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora da contagem")
+            mov = inv.record_physical_count(
+                produto_id=pid,
+                quantidade_contada=counted,
+                motivo=motivo,
+                ocorrido_em=dt,
+            )
+            delta_str = f"{mov.delta_fisico:+d}"
+            return _redirect_with_msg(
+                f"/produtos/{pid}",
+                ok=f"Contagem salva ({counted} na prateleira; diferença {delta_str}).",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_contagem(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/configuracoes/abertura")
+    async def configuracoes_abertura(request: Request) -> Response:
+        inv, _, _ = _services()
+        form = await request.form()
+        abertura_em = str(form.get("abertura_em", "")).strip()
+        motivo = str(form.get("motivo", "")).strip() or "Contagem física inicial de abertura"
+        pids = form.getlist("abertura_produto_id")
+        fisicos = form.getlist("abertura_fisico")
+        indisps = form.getlist("abertura_indisponivel")
+
+        try:
+            dt = _parse_form_datetime(abertura_em, field_label="Data/hora de abertura")
+            if not pids or len(pids) != len(fisicos) or len(pids) != len(indisps):
+                raise ValidationError("Cadastre as peças e informe todas as quantidades da primeira contagem.")
+            counts: list[tuple[int, int, int]] = []
+            for raw_p, raw_f, raw_i in zip(pids, fisicos, indisps, strict=True):
+                pid = _parse_positive_int(str(raw_p), field_label="Peça")
+                f_val = _parse_non_negative_int(str(raw_f), field_label="Físico contado")
+                i_val = _parse_non_negative_int(str(raw_i), field_label="Avariadas")
+                counts.append((pid, f_val, i_val))
+            inv.record_opening(abertura_em=dt, physical_counts=counts, motivo=motivo)
+            return _redirect_with_msg("/estoque", ok="Contagem inicial de abertura registrada com sucesso.")
+        except (InventoryError, ValueError) as exc:
+            return _render_contagem(request, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Estorno Guiado
+    # ------------------------------------------------------------------
+
+    def _render_estorno(
+        request: Request,
+        *,
+        selected_mov_id: int | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request, inv, active_nav="estorno", page_title="Estorno Guiado", error_msg=error_msg
+        )
+        ctx.update(
+            {
+                "movements": inv.list_movements_enriched(limit=120),
+                "selected_mov_id": selected_mov_id,
+            }
+        )
+        return templates.TemplateResponse(request, "estorno.html", ctx, status_code=status_code)
+
+    @app.get("/estorno", response_class=HTMLResponse)
+    def estorno_page(request: Request, movimentacao_id: int | None = None) -> HTMLResponse:
+        return _render_estorno(request, selected_mov_id=movimentacao_id)
+
+    @app.post("/estorno/{movimentacao_id}")
+    def estorno_submit(
+        request: Request,
+        movimentacao_id: int,
+        motivo: str = Form(...),
+        ocorrido_em: str = Form(...),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            dt = _parse_form_datetime(ocorrido_em, field_label="Data/hora do estorno")
+            rev = inv.reverse_movement(
+                movimentacao_id=movimentacao_id,
+                motivo=motivo,
+                ocorrido_em=dt,
+            )
+            return _redirect_with_msg(
+                "/estorno",
+                ok=f"Movimentação #{movimentacao_id} estornada pelo lançamento #{rev.id}.",
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_estorno(
+                request,
+                selected_mov_id=movimentacao_id,
+                error_msg=str(exc),
+                status_code=400,
+            )
+
+    # ------------------------------------------------------------------
+    # Cadastros (Produtos, Kits e Vínculos)
+    # ------------------------------------------------------------------
+
+    def _render_cadastros(
+        request: Request,
+        *,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        all_items = inv.list_products(include_inactive=True, include_kits=True, include_oos=True)
+        physical = inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+        ctx = _base_ctx(
+            request, inv, active_nav="cadastros", page_title="Cadastros", error_msg=error_msg
+        )
+        ctx.update({"all_items": all_items, "physical_products": physical})
+        return templates.TemplateResponse(request, "cadastros.html", ctx, status_code=status_code)
+
+    @app.get("/cadastros", response_class=HTMLResponse)
+    def cadastros_page(request: Request) -> HTMLResponse:
+        return _render_cadastros(request)
+
+    @app.post("/cadastros/produtos")
+    def cadastros_produto_create(
+        request: Request,
+        codigo_interno: str = Form(...),
+        nome: str = Form(...),
+        modelo: str = Form(""),
+        cor: str = Form(""),
+        tamanho: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            prod = inv.register_product(
+                codigo_interno=codigo_interno,
+                nome=nome,
+                modelo=modelo or None,
+                cor=cor or None,
+                tamanho=tamanho or None,
+            )
+            return _redirect_with_msg("/cadastros", ok=f"Peça {prod.nome} ({prod.codigo_interno}) cadastrada.")
+        except (InventoryError, ValueError) as exc:
+            return _render_cadastros(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/cadastros/kits")
+    def cadastros_kit_create(
+        request: Request,
+        codigo_interno: str = Form(...),
+        nome: str = Form(...),
+        componente_produto_id: str = Form(...),
+        quantidade: str = Form(...),
+        nome_acessorio: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            comp_pid = _parse_positive_int(componente_produto_id, field_label="Peça do kit")
+            qty = _parse_positive_int(quantidade, field_label="Quantidade de peças")
+            specs = [
+                KitComponentSpec(
+                    componente_produto_id=comp_pid,
+                    quantidade=qty,
+                    controla_estoque=True,
+                )
+            ]
+            if nome_acessorio.strip():
+                specs.append(
+                    KitComponentSpec(
+                        componente_produto_id=None,
+                        nome_acessorio=nome_acessorio.strip(),
+                        quantidade=1,
+                        controla_estoque=False,
+                    )
+                )
+            kit = inv.register_kit(
+                codigo_interno=codigo_interno,
+                nome=nome,
+                components=specs,
+            )
+            return _redirect_with_msg("/cadastros", ok=f"Kit {kit.nome} ({kit.codigo_interno}) criado.")
+        except (InventoryError, ValueError) as exc:
+            return _render_cadastros(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/cadastros/vinculos")
+    def cadastros_vinculo_create(
+        request: Request,
+        produto_id: str = Form(...),
+        tipo_identificador: str = Form(...),
+        valor: str = Form(...),
+        variacao: str = Form(""),
+        fator_quantidade: str = Form("1"),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça ou kit")
+            fator = _parse_positive_int(fator_quantidade, field_label="Fator de quantidade")
+            tipo = TipoIdentificadorExterno(tipo_identificador)
+            if tipo == TipoIdentificadorExterno.ANUNCIO_VARIACAO:
+                inv.add_external_link(
+                    tipo_identificador=tipo,
+                    produto_id=pid,
+                    anuncio_id=valor,
+                    variacao=variacao,
+                    fator_quantidade=fator,
+                )
+            else:
+                inv.add_external_link(
+                    tipo_identificador=tipo,
+                    produto_id=pid,
+                    valor=valor,
+                    fator_quantidade=fator,
+                )
+            return _redirect_with_msg("/cadastros", ok="Vínculo externo adicionado com sucesso.")
+        except (InventoryError, ValueError) as exc:
+            return _render_cadastros(request, error_msg=str(exc), status_code=400)
+
+    # ------------------------------------------------------------------
+    # Backup & Restauração
+    # ------------------------------------------------------------------
+
+    def _render_backup(
+        request: Request,
+        *,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, bak = _services()
+        sec_dir = bak.get_secondary_backup_dir()
+        ctx = _base_ctx(
+            request, inv, active_nav="backup", page_title="Backup e Restauração", error_msg=error_msg
+        )
+        ctx.update(
+            {
+                "primary_dir": str(bak.primary_backup_dir),
+                "secondary_dir": str(sec_dir) if sec_dir else None,
+                "backups": bak.list_backups(),
+            }
+        )
+        return templates.TemplateResponse(request, "backup.html", ctx, status_code=status_code)
+
+    @app.get("/backup", response_class=HTMLResponse)
+    def backup_page(request: Request) -> HTMLResponse:
+        return _render_backup(request)
+
+    @app.post("/backup/configurar-secundaria")
+    def backup_configurar_secundaria(
+        request: Request,
+        pasta_backup: str = Form(""),
+        limpar: str = Form(""),
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            if limpar == "1":
+                inv.clear_backup_folder()
+                return _redirect_with_msg("/backup", ok="Cópia secundária desativada.")
+            cleaned = pasta_backup.strip()
+            if not cleaned:
+                raise ValidationError("Informe o caminho da pasta secundária ou clique em desativar.")
+            Path(cleaned).mkdir(parents=True, exist_ok=True)
+            inv.configure_backup_folder(cleaned)
+            return _redirect_with_msg("/backup", ok=f"Pasta secundária configurada: {cleaned}")
+        except (InventoryError, OSError, ValueError) as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/backup/executar")
+    def backup_executar(request: Request) -> Response:
+        _, _, bak = _services()
+        try:
+            res = bak.run_backup(kind="manual", rotate=True)
+            msg = f"Backup criado e verificado: {res.primary_path.name}."
+            if res.secondary_path:
+                msg += f" Cópia secundária salva em {res.secondary_path.parent}."
+            return _redirect_with_msg("/backup", ok=msg, warn=res.secondary_error)
+        except InventoryError as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    @app.get("/backup/baixar")
+    def backup_baixar(request: Request, caminho: str) -> Response:
+        _, _, bak = _services()
+        try:
+            resolved = bak.resolve_allowed_backup_path(caminho)
+            return FileResponse(
+                path=str(resolved),
+                filename=resolved.name,
+                media_type="application/octet-stream",
+            )
+        except InventoryError as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/backup/restaurar")
+    def backup_restaurar(request: Request, caminho: str = Form(...)) -> Response:
+        _, _, bak = _services()
+        try:
+            resolved = bak.resolve_allowed_backup_path(caminho)
+            res = bak.restore_from_backup(resolved)
+            safety_note = (
+                f" Backup de segurança salvo em {res.pre_restore_backup.name}."
+                if res.pre_restore_backup
+                else ""
+            )
+            return _redirect_with_msg(
+                "/backup",
+                ok=f"Banco restaurado com sucesso a partir de {res.restored_from.name}.{safety_note}",
+            )
+        except InventoryError as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/backup/restaurar-arquivo")
+    def backup_restaurar_arquivo(
+        request: Request, arquivo: UploadFile = File(...)
+    ) -> Response:
+        _, _, bak = _services()
+        try:
+            content = arquivo.file.read()
+            res = bak.restore_from_uploaded_bytes(content)
+            safety_note = (
+                f" Backup de segurança salvo em {res.pre_restore_backup.name}."
+                if res.pre_restore_backup
+                else ""
+            )
+            return _redirect_with_msg(
+                "/backup",
+                ok=f"Banco restaurado com sucesso a partir do arquivo enviado.{safety_note}",
+            )
+        except InventoryError as exc:
+            return _render_backup(request, error_msg=str(exc), status_code=400)
+
+    return app

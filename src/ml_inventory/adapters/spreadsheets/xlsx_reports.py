@@ -188,18 +188,28 @@ def _match_headers(
     return matched, missing
 
 
-def _open_calamine(xlsx_path: str | Path) -> tuple[Path, CalamineWorkbook, str]:
-    path = Path(xlsx_path)
+def _open_calamine_bytes(content: bytes) -> tuple[CalamineWorkbook, str]:
+    if not content:
+        raise SpreadsheetParseError("Arquivo XLSX vazio.")
     try:
-        content = path.read_bytes()
         wb = CalamineWorkbook.from_filelike(BytesIO(content))
-    except FileNotFoundError as exc:
-        raise SpreadsheetParseError("Arquivo XLSX não encontrado.") from exc
     except Exception as exc:
         raise SpreadsheetParseError("Falha ao abrir arquivo XLSX.") from exc
     if not wb.sheet_names:
         raise SpreadsheetParseError("Arquivo XLSX sem abas.")
-    return path, wb, hashlib.sha256(content).hexdigest()
+    return wb, hashlib.sha256(content).hexdigest()
+
+
+def _open_calamine(xlsx_path: str | Path) -> tuple[Path, CalamineWorkbook, str]:
+    path = Path(xlsx_path)
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise SpreadsheetParseError("Arquivo XLSX não encontrado.") from exc
+    except OSError as exc:
+        raise SpreadsheetParseError("Falha ao ler arquivo XLSX.") from exc
+    wb, digest = _open_calamine_bytes(content)
+    return path, wb, digest
 
 
 def inspect_xlsx_headers(xlsx_path: str | Path) -> XlsxHeaderInspection:
@@ -951,6 +961,40 @@ def _parse_estoque_full_sheet(
     )
 
 
+def parse_xlsx_bytes(
+    content: bytes,
+    *,
+    filename: str = "planilha.xlsx",
+    referencia_em: datetime | str | None = None,
+    reference_now: datetime | None = None,
+) -> ParsedVendasBrReport | ParsedEstoqueFullReport:
+    """Auto-detect and parse `.xlsx` bytes in memory without persisting PII files."""
+    wb, digest = _open_calamine_bytes(content)
+    return _parse_detected_workbook(
+        Path(filename).name or "planilha.xlsx",
+        digest,
+        wb,
+        referencia_em=referencia_em,
+        reference_now=reference_now,
+    )
+
+
+def _parse_detected_workbook(
+    name: str,
+    digest: str,
+    wb: CalamineWorkbook,
+    *,
+    referencia_em: datetime | str | None = None,
+    reference_now: datetime | None = None,
+) -> ParsedVendasBrReport | ParsedEstoqueFullReport:
+    kind, sheet_name = _detect_report_kind(wb)
+    if kind == TipoImportacao.VENDAS_BR:
+        return _parse_vendas_br_sheet(name, digest, wb, sheet_name, reference_now=reference_now)
+    return _parse_estoque_full_sheet(
+        name, digest, wb, sheet_name, referencia_em=referencia_em, reference_now=reference_now
+    )
+
+
 def parse_xlsx_report(
     xlsx_path: str | Path,
     *,
@@ -959,9 +1003,10 @@ def parse_xlsx_report(
 ) -> ParsedVendasBrReport | ParsedEstoqueFullReport:
     """Auto-detect a Mercado Livre `.xlsx` report by headers and parse it cleanly."""
     path, wb, digest = _open_calamine(xlsx_path)
-    kind, sheet_name = _detect_report_kind(wb)
-    if kind == TipoImportacao.VENDAS_BR:
-        return _parse_vendas_br_sheet(path.name, digest, wb, sheet_name, reference_now=reference_now)
-    return _parse_estoque_full_sheet(
-        path.name, digest, wb, sheet_name, referencia_em=referencia_em, reference_now=reference_now
+    return _parse_detected_workbook(
+        path.name,
+        digest,
+        wb,
+        referencia_em=referencia_em,
+        reference_now=reference_now,
     )
