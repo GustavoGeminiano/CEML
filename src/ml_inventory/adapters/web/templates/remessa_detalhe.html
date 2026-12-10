@@ -1,16 +1,20 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Remessa {{ detail.summary.codigo }}</h1>
-    <p class="subtitle">
-      Enviada em <strong>{{ detail.summary.enviada_em | fmt_dt }}</strong> ·
-      Status: <span class="badge badge-info">{{ detail.summary.status.value }}</span>
-      {% if detail.observacoes %} · {{ detail.observacoes }}{% endif %}
-    </p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Remessa {{ detail.summary.codigo }}</h1>
+      <p class="subtitle">
+        Enviada em <strong>{{ detail.summary.enviada_em | fmt_dt }}</strong> ·
+        Status: <span class="badge badge-info">{{ detail.summary.status.value }}</span>
+        {% if detail.observacoes %} · {{ detail.observacoes }}{% endif %}
+      </p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/remessas" class="btn">Voltar às remessas</a>
+    </div>
   </div>
-  <a href="/remessas" class="btn">Voltar às remessas</a>
-</div>
+</section>
 
 <div class="stat-row">
   <div class="stat-box"><span class="stat-label">Enviadas</span><span class="stat-val">{{ detail.summary.total_enviada }}</span></div>
@@ -23,18 +27,18 @@
 <section class="card">
   <h2>Itens da remessa</h2>
   {% for item in detail["items"] %}
-  <div class="card" style="margin-bottom: 14px; {% if sugerir_produto == item.produto_id %}border-color: var(--warning); background: #fffdf5;{% endif %}">
-    <div class="page-header" style="margin-bottom: 8px;">
+  <div class="subpanel{% if sugerir_produto == item.produto_id %} subpanel-warn{% endif %}">
+    <div class="section-head mb-2">
       <div>
         <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.produto_nome }}</strong></a>
         <span class="muted">({{ item.codigo_interno }})</span>
         {% if item.codigo_ml %} · Código ML: <code>{{ item.codigo_ml }}</code>{% endif %}
       </div>
       <div>
-        Enviada: <strong>{{ item.quantidade_enviada }}</strong> |
-        Recebida: <strong>{{ item.quantidade_recebida }}</strong> |
-        Retornada: <strong>{{ item.quantidade_retornada }}</strong> |
-        Perda: <strong>{{ item.quantidade_perdida }}</strong> |
+        Enviada: <strong>{{ item.quantidade_enviada }}</strong> ·
+        Recebida: <strong>{{ item.quantidade_recebida }}</strong> ·
+        Retornada: <strong>{{ item.quantidade_retornada }}</strong> ·
+        Perda: <strong>{{ item.quantidade_perdida }}</strong> ·
         <span class="badge {% if item.quantidade_pendente > 0 %}badge-info{% else %}badge-ok{% endif %}">
           Pendente: {{ item.quantidade_pendente }}
         </span>
@@ -42,9 +46,9 @@
     </div>
 
     {% if item.quantidade_pendente > 0 and detail.summary.status.value != "CANCELADA" %}
-    <form method="post" action="/remessas/{{ detail.summary.id }}/recebimentos" class="grid-3" style="align-items: end;">
+    <form method="post" action="/remessas/{{ detail.summary.id }}/recebimentos" class="grid-3 align-end">
       <input type="hidden" name="produto_id" value="{{ item.produto_id }}">
-      <div class="form-group" style="margin-bottom: 0;">
+      <div class="form-group mb-0">
         <label>Tipo de confirmação</label>
         <select name="tipo" required>
           <option value="RECEBIMENTO_FULL">Recebimento no Full (total ou parcial)</option>
@@ -52,7 +56,7 @@
           <option value="PERDA">Perda / extravio (exige motivo)</option>
         </select>
       </div>
-      <div class="form-group" style="margin-bottom: 0;">
+      <div class="form-group mb-0">
         <label>Quantidade (máx. {{ item.quantidade_pendente }})</label>
         <input
           type="number"
@@ -63,11 +67,11 @@
           required
         >
       </div>
-      <div class="form-group" style="margin-bottom: 0;">
+      <div class="form-group mb-0">
         <label>Data/hora da confirmação</label>
         <input type="datetime-local" name="recebido_em" value="{{ now_local }}" required>
       </div>
-      <div class="form-group" style="margin-bottom: 0; grid-column: span 2;">
+      <div class="form-group mb-0 span-2">
         <label>Motivo / observação (obrigatório para Perda)</label>
         <input type="text" name="motivo" placeholder="Ex.: Conferido no Full / Peça extraviada no transporte">
       </div>
@@ -76,7 +80,7 @@
       </div>
     </form>
     {% else %}
-    <p class="muted" style="margin: 0;">Sem saldo pendente neste item.</p>
+    <p class="muted mb-0">Sem saldo pendente neste item.</p>
     {% endif %}
   </div>
   {% endfor %}
@@ -107,7 +111,7 @@
           <td>{{ rec.motivo or "—" }}</td>
           <td>
             {% if rec.estorno_id %}
-              <span class="badge badge-warn">Estornado (#{{ rec.estorno_id }})</span>
+              <span class="badge badge-warn">Estornada (#{{ rec.estorno_id }})</span>
             {% elif rec.movimento_id %}
               <a href="/estorno?movimentacao_id={{ rec.movimento_id }}" class="btn btn-sm">Estornar retorno</a>
             {% else %}
@@ -120,20 +124,20 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhum recebimento, retorno ou perda registrado ainda.</p>
+  <p class="muted mb-0">Nenhum recebimento, retorno ou perda registrado ainda.</p>
   {% endif %}
 </section>
 
 {% if detail.can_reverse %}
-<section class="card" style="border-color: var(--danger);">
+<section class="card card-danger">
   <h3>Estornar remessa completa</h3>
   <p class="muted">Como ainda não houve recebimento, retorno ou perda, é possível cancelar e devolver todas as peças ao estoque físico em casa.</p>
-  <form method="post" action="/remessas/{{ detail.summary.id }}/estornar" class="grid-3" style="align-items: end;">
-    <div class="form-group" style="margin-bottom: 0;">
+  <form method="post" action="/remessas/{{ detail.summary.id }}/estornar" class="grid-3 align-end">
+    <div class="form-group mb-0">
       <label for="motivo_est_rem">Motivo do estorno</label>
       <input type="text" id="motivo_est_rem" name="motivo" placeholder="Ex.: Remessa digitada por engano" required>
     </div>
-    <div class="form-group" style="margin-bottom: 0;">
+    <div class="form-group mb-0">
       <label for="ocorrido_est_rem">Data/hora</label>
       <input type="datetime-local" id="ocorrido_est_rem" name="ocorrido_em" value="{{ now_local }}" required>
     </div>

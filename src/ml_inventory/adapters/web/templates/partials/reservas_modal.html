@@ -1,7 +1,7 @@
-<div class="card" style="border-color: var(--warning); background: #fffdf7;">
-  <div class="page-header" style="margin-bottom: 10px;">
+<div class="card card-warning">
+  <div class="section-head">
     <div>
-      <h3 style="margin: 0;">Pedidos reservando: {{ product.nome }} ({{ product.codigo_interno }})</h3>
+      <h3>Pedidos reservando: {{ product.nome }} ({{ product.codigo_interno }})</h3>
       <p class="subtitle">Pedidos da loja em casa que ainda aguardam embalagem/despacho.</p>
     </div>
     <button type="button" class="btn btn-sm" onclick="document.getElementById('reservas-painel').innerHTML='';">Fechar</button>
@@ -31,6 +31,6 @@
     </table>
   </div>
   {% else %}
-  <p class="muted" style="margin: 0;">Nenhum pedido reservando esta peça no momento.</p>
+  <p class="muted mb-0">Nenhum pedido reservando esta peça no momento.</p>
   {% endif %}
 </div>

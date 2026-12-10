@@ -1,11 +1,11 @@
-# Guia Rápido do Piloto no Windows — Controle de Estoque ML & Full
+# Guia Rápido do Piloto no Windows — CEML (Controle de Estoque Mercado Livre)
 
 ## 1. Como baixar e instalar o programa (`.exe`)
 
-1. Entre na sua conta do GitHub e abra a execução mais recente com sinal verde na lista de builds do Windows. [Builds do Windows](https://github.com/GustavoGeminiano/mom-ml-inventory/actions/workflows/windows-build.yml)
+1. Entre na sua conta do GitHub e abra a execução mais recente com sinal verde na lista de builds do Windows. [Builds do Windows](https://github.com/GustavoGeminiano/CEML/actions/workflows/windows-build.yml)
 2. Role até **Artifacts** e clique em **`ControleEstoqueML-windows`** para baixar o arquivo `.zip`.
 3. No seu computador, clique com o botão direito no arquivo `.zip` baixado e escolha **Extrair tudo...**.
-4. Mova o arquivo **ControleEstoqueML.exe** para uma pasta fixa em **Documentos**, como **Controle de Estoque**, e dê dois cliques nele. O aplicativo abre no navegador.
+4. Mova o arquivo **ControleEstoqueML.exe** para uma pasta fixa em **Documentos**, como **CEML**, e dê dois cliques nele. O aplicativo abre no navegador.
 
 ---
 
@@ -15,16 +15,16 @@
 2. Clique com o botão direito em **`ControleEstoqueML.exe`**.
    - No **Windows 11**, clique em **Mostrar mais opções** primeiro.
 3. Passe o mouse em **Enviar para** e clique em **Área de trabalho (criar atalho)**.
-4. Se quiser, renomeie o atalho na Área de Trabalho para **Controle de Estoque**.
+4. Se quiser, renomeie o atalho na Área de Trabalho para **CEML**.
 
 ### Atalho separado para Testes / Piloto (opcional, mas recomendado no início)
 
 Escolha o atalho conforme o que você vai fazer.
 - **Base Real** (uso oficial da loja): salva os dados em `%LOCALAPPDATA%\ControleEstoqueML` e mostra o selo verde **`BASE REAL`** no topo.
-- **Modo Piloto / Teste** (para treinar com planilhas de teste): salva em uma pasta separada (`%LOCALAPPDATA%\ControleEstoqueML-Piloto`) e mostra uma faixa amarela de aviso **`PILOTO / TESTE`** no topo.
+- **Modo Piloto / Teste** (para treinar com planilhas de teste): salva em uma pasta separada (`%LOCALAPPDATA%\ControleEstoqueML-Piloto`) e mostra uma faixa escura **`PILOTO / TESTE`** no topo e um aviso amarelo logo abaixo.
 
 Para criar um atalho só de testes:
-1. Crie um segundo atalho de `ControleEstoqueML.exe` na Área de Trabalho e renomeie para **Controle de Estoque (Piloto Teste)**.
+1. Crie um segundo atalho de `ControleEstoqueML.exe` na Área de Trabalho e renomeie para **CEML (Piloto Teste)**.
 2. Clique com o botão direito nesse atalho → **Propriedades**.
 3. No campo **Destino**, dê um espaço no final e acrescente `--piloto` (exemplo: `"...ControleEstoqueML.exe" --piloto`).
 4. Clique em **OK**.
@@ -37,7 +37,7 @@ Para criar um atalho só de testes:
 
 Os backups locais são criados automaticamente dentro do computador, mas configurar uma segunda pasta na nuvem protege contra perda do computador.
 
-1. Abra o **Controle de Estoque** e clique em **Backup** no menu superior.
+1. Abra o **CEML** e clique no menu `☰` no canto superior esquerdo e depois em **Backup**.
 2. No quadro **Configurar pasta da cópia secundária**, cole o endereço de uma pasta dentro do seu **OneDrive** ou **Google Drive**. Para copiar o endereço, abra a pasta pelo Explorador, clique na barra de endereço e pressione **Ctrl+C**.
    - Exemplo OneDrive: `C:\Users\SeuUsuario\OneDrive\BackupsControleEstoque`
    - Exemplo Google Drive: `G:\Meu Drive\BackupsControleEstoque`
@@ -57,7 +57,7 @@ Antes de importar a primeira planilha de vendas na **Base Real**, conte as peça
 2. Clique em **Conferir estoque** no menu superior (ou no botão **Conferir estoque** da tela inicial).
 3. No quadro azul **Configurar abertura inicial (data de corte)**:
    - Confira a **Data/hora da contagem de abertura** (use a hora exata em que você contou a prateleira).
-   - Confira se aparece **BASE REAL** no topo. Use o atalho **Controle de Estoque (Piloto Teste)** para treinar com dados de exemplo.
+   - Confira se aparece **BASE REAL** no topo. Use o atalho **CEML (Piloto Teste)** para treinar com dados de exemplo.
    - Preencha **Físico contado** (total de peças boas + avariadas na prateleira) e **Avariadas** (quantas delas têm defeito e não podem ser vendidas).
 4. Informe zero para peças sem estoque e clique em **Salvar abertura inicial**. Volte à tela **Backup**, crie uma cópia e teste a restauração do arquivo mais recente na pasta de nuvem. Confira se o resultado mostra **Idêntico**.
 

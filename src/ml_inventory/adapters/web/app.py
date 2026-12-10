@@ -376,7 +376,7 @@ def create_app(
                 await ml_worker
 
     app = FastAPI(
-        title="Controle de Estoque ML & Full", lifespan=lifespan,
+        title="CEML — Controle de Estoque Mercado Livre", lifespan=lifespan,
         docs_url=None, redoc_url=None, openapi_url=None,
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -388,7 +388,7 @@ def create_app(
             if request.headers.get("sec-fetch-site") == "cross-site" or (
                 origin and origin != str(request.base_url).rstrip("/")
             ):
-                return HTMLResponse("Abra o Controle de Estoque e tente novamente.", status_code=403)
+                return HTMLResponse("Abra o CEML e tente novamente.", status_code=403)
             async with write_lock:
                 return await call_next(request)
         return await call_next(request)

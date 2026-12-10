@@ -3,68 +3,109 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ page_title or "Controle de Estoque" }} — Mercado Livre & Full</title>
+  <meta name="theme-color" content="#FFE600">
+  <title>{{ page_title ~ " — CEML" if page_title else "CEML — Controle de Estoque Mercado Livre" }}</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <button
-        type="button"
-        id="menu-toggle"
-        class="menu-btn"
-        aria-expanded="false"
-        aria-controls="nav-drawer"
-        aria-label="Abrir menu"
-      >
-        <span class="menu-icon" aria-hidden="true">☰</span>
-        <span>Menu</span>
-        {% if open_pendencias_count %}
-        <span class="nav-badge" title="Pendências em aberto">{{ open_pendencias_count }}</span>
-        {% endif %}
-      </button>
-      <a href="/estoque" class="topbar-brand">
-        <span>Controle de Estoque</span>
-        {% if modo_base == 'PILOTO_TESTE' %}
-        <span class="mode-badge mode-pilot">PILOTO / TESTE</span>
-        {% else %}
-        <span class="mode-badge mode-real">BASE REAL</span>
-        {% endif %}
-      </a>
-    </div>
+  <a href="#conteudo-principal" class="skip-link">Pular para o conteúdo</a>
 
-    <div class="topbar-actions">
-      {% if ml_connected %}
-      <form method="post" action="/integracoes/mercadolivre/sincronizar" style="margin: 0;">
-        <input type="hidden" name="redirect_to" value="/estoque">
-        <button type="submit" class="topbar-action-btn" title="Atualizar vendas e estoque do Full pela API">
-          Sincronizar ML
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button
+          type="button"
+          id="menu-toggle"
+          class="menu-btn"
+          aria-expanded="false"
+          aria-controls="nav-drawer"
+          aria-label="Abrir menu"
+        >
+          <svg class="menu-svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+          <span class="sr-only" aria-hidden="true">☰</span>
+          {% if open_pendencias_count %}
+          <span class="nav-badge" title="Pendências em aberto">{{ open_pendencias_count }}</span>
+          {% endif %}
         </button>
-      </form>
-      {% else %}
-      <a href="/integracoes/mercadolivre" class="topbar-action-btn">Conectar ML</a>
-      {% endif %}
+
+        <a href="/estoque" class="topbar-brand" title="CEML — Controle de Estoque Mercado Livre" aria-label="CEML — Controle de Estoque Mercado Livre">
+          <span class="brand-wordmark" translate="no">CEML</span>
+          {% if modo_base == 'PILOTO_TESTE' %}
+          <span class="mode-badge mode-pilot">PILOTO / TESTE</span>
+          {% else %}
+          <span class="mode-badge mode-real">BASE REAL</span>
+          {% endif %}
+        </a>
+      </div>
+
+      <div class="topbar-actions">
+        {% if ml_connected %}
+        <form method="post" action="/integracoes/mercadolivre/sincronizar" class="topbar-sync-form">
+          <input type="hidden" name="redirect_to" value="/estoque">
+          <button type="submit" class="topbar-action-btn" title="Atualizar vendas e estoque do Full pela API">
+            Sincronizar ML
+          </button>
+        </form>
+        {% else %}
+        <a href="/integracoes/mercadolivre" class="topbar-action-btn">Conectar ML</a>
+        {% endif %}
+      </div>
     </div>
   </header>
 
   <div id="nav-backdrop" class="nav-backdrop" aria-hidden="true"></div>
   <aside id="nav-drawer" class="nav-drawer" aria-label="Menu principal" aria-hidden="true">
     <div class="drawer-header">
-      <strong>Menu</strong>
-      <button type="button" id="menu-close" class="drawer-close-btn" aria-label="Fechar menu">Fechar ✕</button>
+      <div class="drawer-brand-wrap">
+        <span class="drawer-brand" translate="no">CEML</span>
+        <span class="drawer-brand-sub">Controle de Estoque Mercado Livre</span>
+      </div>
+      <button type="button" id="menu-close" class="drawer-close-btn" aria-label="Fechar menu">Fechar</button>
     </div>
 
     <nav class="drawer-nav">
       <div class="nav-section-title">Dia a dia</div>
       <div class="drawer-links">
-        <a href="/estoque" class="drawer-link {% if active_nav == 'estoque' %}active{% endif %}">Estoque</a>
-        <a href="/graficos" class="drawer-link {% if active_nav == 'graficos' %}active{% endif %}">Gráficos</a>
-        <a href="/reposicao" class="drawer-link {% if active_nav == 'reposicao' %}active{% endif %}">Planejar Reposição</a>
-        <a href="/contagem" class="drawer-link {% if active_nav == 'contagem' %}active{% endif %}">Conferir estoque</a>
-        <a href="/remessas" class="drawer-link {% if active_nav == 'remessas' %}active{% endif %}">Remessas Full</a>
-        <a href="/pendencias" class="drawer-link {% if active_nav == 'pendencias' %}active{% endif %}">
-          <span>Pendências</span>
+        <a href="/estoque" class="drawer-link {% if active_nav == 'estoque' %}active{% endif %}" {% if active_nav == 'estoque' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
+            <span>Estoque</span>
+          </span>
+        </a>
+        <a href="/graficos" class="drawer-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"></path><path d="m19 9-5 5-4-4-3 3"></path></svg>
+            <span>Gráficos</span>
+          </span>
+        </a>
+        <a href="/reposicao" class="drawer-link {% if active_nav == 'reposicao' %}active{% endif %}" {% if active_nav == 'reposicao' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><path d="m9 14 2 2 4-4"></path></svg>
+            <span>Planejar Reposição</span>
+          </span>
+        </a>
+        <a href="/contagem" class="drawer-link {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+            <span>Conferir estoque</span>
+          </span>
+        </a>
+        <a href="/remessas" class="drawer-link {% if active_nav == 'remessas' %}active{% endif %}" {% if active_nav == 'remessas' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"></path><path d="M15 18H9"></path><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14"></path><circle cx="17" cy="18" r="2"></circle><circle cx="7" cy="18" r="2"></circle></svg>
+            <span>Remessas Full</span>
+          </span>
+        </a>
+        <a href="/pendencias" class="drawer-link {% if active_nav == 'pendencias' %}active{% endif %}" {% if active_nav == 'pendencias' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            <span>Pendências</span>
+          </span>
           {% if open_pendencias_count %}
           <span class="nav-badge">{{ open_pendencias_count }}</span>
           {% endif %}
@@ -73,40 +114,75 @@
 
       <div class="nav-section-title">Conta e opções</div>
       <div class="drawer-links">
-        <a href="/integracoes/mercadolivre" class="drawer-link {% if active_nav == 'mercadolivre' %}active{% endif %}">
-          <span>Conta Mercado Livre</span>
+        <a href="/integracoes/mercadolivre" class="drawer-link {% if active_nav == 'mercadolivre' %}active{% endif %}" {% if active_nav == 'mercadolivre' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+            <span>Conta Mercado Livre</span>
+          </span>
           {% if ml_connected %}
           <span class="badge badge-ok">Conectada</span>
           {% endif %}
         </a>
-        <a href="/cadastros/api" class="drawer-link {% if active_nav == 'cadastros_api' %}active{% endif %}">Cadastros API</a>
-        <a href="/importar" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}">Importar planilhas</a>
-        <a href="/movimentacoes" class="drawer-link {% if active_nav == 'movimentacoes' %}active{% endif %}">Lançamentos</a>
-        <a href="/cadastros" class="drawer-link {% if active_nav == 'cadastros' %}active{% endif %}">Cadastros</a>
-        <a href="/estorno" class="drawer-link {% if active_nav == 'estorno' %}active{% endif %}">Estorno</a>
-        <a href="/backup" class="drawer-link {% if active_nav == 'backup' %}active{% endif %}">Backup</a>
+        <a href="/cadastros/api" class="drawer-link {% if active_nav == 'cadastros_api' %}active{% endif %}" {% if active_nav == 'cadastros_api' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="14" rx="1"></rect><rect width="7" height="7" x="3" y="14" rx="1"></rect></svg>
+            <span>Cadastros API</span>
+          </span>
+        </a>
+        <a href="/importar" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}" {% if active_nav == 'importar' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M12 18v-6"></path><path d="m9 15 3-3 3 3"></path></svg>
+            <span>Importar planilhas</span>
+          </span>
+        </a>
+        <a href="/movimentacoes" class="drawer-link {% if active_nav == 'movimentacoes' %}active{% endif %}" {% if active_nav == 'movimentacoes' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>
+            <span>Lançamentos</span>
+          </span>
+        </a>
+        <a href="/cadastros" class="drawer-link {% if active_nav == 'cadastros' %}active{% endif %}" {% if active_nav == 'cadastros' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"></path><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"></circle></svg>
+            <span>Cadastros</span>
+          </span>
+        </a>
+        <a href="/estorno" class="drawer-link {% if active_nav == 'estorno' %}active{% endif %}" {% if active_nav == 'estorno' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>
+            <span>Estorno</span>
+          </span>
+        </a>
+        <a href="/backup" class="drawer-link {% if active_nav == 'backup' %}active{% endif %}" {% if active_nav == 'backup' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"></path><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"></path><path d="M7 3v4a1 1 0 0 0 1 1h7"></path></svg>
+            <span>Backup</span>
+          </span>
+        </a>
       </div>
     </nav>
   </aside>
 
-  <main class="container">
-    {% if modo_base == 'PILOTO_TESTE' %}
-    <div class="alert alert-warning" role="status">
-      <strong>Modo Piloto / Teste:</strong> esta base é separada da Base Real e serve apenas para testes e conferência.
-    </div>
-    {% endif %}
-    {% if ok_msg %}
-    <div class="alert alert-success" role="status">{{ ok_msg }}</div>
-    {% endif %}
-    {% if warn_msg %}
-    <div class="alert alert-warning" role="alert">{{ warn_msg }}</div>
-    {% endif %}
-    {% if error_msg %}
-    <div class="alert alert-error" role="alert">{{ error_msg }}</div>
-    {% endif %}
+  <div class="page-stage">
+    <main id="conteudo-principal" class="container">
+      {% if modo_base == 'PILOTO_TESTE' %}
+      <div class="alert alert-warning" role="status">
+        <strong>Modo Piloto / Teste:</strong> esta base é separada da Base Real e serve apenas para testes e conferência.
+      </div>
+      {% endif %}
+      {% if ok_msg %}
+      <div class="alert alert-success" role="status">{{ ok_msg }}</div>
+      {% endif %}
+      {% if warn_msg %}
+      <div class="alert alert-warning" role="alert">{{ warn_msg }}</div>
+      {% endif %}
+      {% if error_msg %}
+      <div class="alert alert-error" role="alert">{{ error_msg }}</div>
+      {% endif %}
 
-    {% block content %}{% endblock %}
-  </main>
+      {% block content %}{% endblock %}
+    </main>
+  </div>
 
   <script>
     (function () {
@@ -116,23 +192,29 @@
       const backdrop = document.getElementById("nav-backdrop");
       if (!toggleBtn || !closeBtn || !drawer || !backdrop) return;
 
-      function setOpen(open) {
+      function setOpen(open, restoreFocus) {
         drawer.classList.toggle("open", open);
         backdrop.classList.toggle("open", open);
         toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
         drawer.setAttribute("aria-hidden", open ? "false" : "true");
         backdrop.setAttribute("aria-hidden", open ? "false" : "true");
+        document.body.style.overflow = open ? "hidden" : "";
+        if (open) {
+          closeBtn.focus();
+        } else if (restoreFocus) {
+          toggleBtn.focus();
+        }
       }
 
       toggleBtn.addEventListener("click", function () {
         const isOpen = drawer.classList.contains("open");
-        setOpen(!isOpen);
+        setOpen(!isOpen, isOpen);
       });
-      closeBtn.addEventListener("click", function () { setOpen(false); });
-      backdrop.addEventListener("click", function () { setOpen(false); });
+      closeBtn.addEventListener("click", function () { setOpen(false, true); });
+      backdrop.addEventListener("click", function () { setOpen(false, true); });
       document.addEventListener("keydown", function (ev) {
         if (ev.key === "Escape" && drawer.classList.contains("open")) {
-          setOpen(false);
+          setOpen(false, true);
         }
       });
     })();

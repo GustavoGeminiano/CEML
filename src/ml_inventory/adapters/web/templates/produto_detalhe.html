@@ -1,20 +1,22 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">{{ product.nome }}</h1>
-    <p class="subtitle">
-      Código: <strong>{{ product.codigo_interno }}</strong>
-      {% if product.modelo %} · Modelo: {{ product.modelo }}{% endif %}
-      {% if product.cor %} · Cor: {{ product.cor }}{% endif %}
-      {% if product.tamanho %} · Tamanho: {{ product.tamanho }}{% endif %}
-    </p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">{{ product.nome }}</h1>
+      <p class="subtitle">
+        Código: <strong>{{ product.codigo_interno }}</strong>
+        {% if product.modelo %} · Modelo: {{ product.modelo }}{% endif %}
+        {% if product.cor %} · Cor: {{ product.cor }}{% endif %}
+        {% if product.tamanho %} · Tamanho: {{ product.tamanho }}{% endif %}
+      </p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/contagem?produto_id={{ product.id }}" class="btn btn-primary">Conferir estoque desta peça</a>
+      <a href="/estoque" class="btn">Voltar ao estoque</a>
+    </div>
   </div>
-  <div class="inline-form">
-    <a href="/contagem?produto_id={{ product.id }}" class="btn btn-primary">Conferir estoque desta peça</a>
-    <a href="/estoque" class="btn">Voltar ao estoque</a>
-  </div>
-</div>
+</section>
 
 <section class="card">
   <h2>Explicação desde a última contagem</h2>
@@ -25,7 +27,7 @@
   {% endif %}
   <div class="equation-box">{{ explanation_text }}</div>
 
-  <div class="stat-row" style="margin-top: 14px;">
+  <div class="stat-row mt-3 mb-0">
     <div class="stat-box">
       <span class="stat-label">Físico em Casa</span>
       <span class="stat-val">{{ balance.fisico }}</span>
@@ -40,7 +42,7 @@
     </div>
     <div class="stat-box">
       <span class="stat-label">Disponível em Casa</span>
-      <span class="stat-val" {% if balance.disponivel < 0 %}style="color: var(--danger);"{% endif %}>{{ balance.disponivel }}</span>
+      <span class="stat-val{% if balance.disponivel < 0 %} text-danger{% endif %}">{{ balance.disponivel }}</span>
     </div>
     <div class="stat-box">
       <span class="stat-label">Em Trânsito (Full)</span>
@@ -98,38 +100,41 @@
           <td class="num"><strong>{{ ord.quantidade_pendente }}</strong></td>
           <td>
             <details>
-              <summary class="btn btn-sm btn-primary" style="list-style: none; display: inline-flex;">Já chegou</summary>
+              <summary class="btn btn-sm btn-primary details-summary-btn">Já chegou</summary>
               <form
                 method="post"
                 action="/estoque/{{ product.id }}/devolucoes/{{ ord.item_pedido_id }}/receber"
-                style="margin-top: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #ffffff;"
+                class="inline-return-box"
               >
                 <input type="hidden" name="redirect_to" value="/produtos/{{ product.id }}">
-                <div class="inline-form" style="margin-bottom: 8px;">
-                  <label style="font-size: 0.84rem; font-weight: 600;">Qtd.:</label>
+                <div class="inline-form mb-2">
+                  <label for="det-qtd-{{ ord.item_pedido_id }}" class="filter-group-label">Qtd.:</label>
                   <input
+                    id="det-qtd-{{ ord.item_pedido_id }}"
                     type="number"
                     name="quantidade"
                     min="1"
                     max="{{ ord.quantidade_pendente }}"
                     value="1"
                     required
-                    style="width: 78px;"
+                    class="compact-input-sm"
                   >
                   <input
                     type="datetime-local"
                     name="ocorrido_em"
                     value="{{ now_local }}"
-                    style="width: 180px;"
+                    aria-label="Data e hora do recebimento"
+                    class="compact-input-md"
                   >
                   <input
                     type="text"
                     name="motivo"
                     placeholder="Observação (opcional)"
-                    style="width: 170px;"
+                    aria-label="Observação opcional"
+                    class="compact-input-md"
                   >
                 </div>
-                <p class="muted" style="margin: 0 0 8px; font-size: 0.82rem;">Chegou certo soma no Disponível em Casa. Chegou com avaria marca como avariada e não soma no Disponível.</p>
+                <p class="muted mb-2">Chegou certo soma no Disponível em Casa. Chegou com avaria marca como avariada e não soma no Disponível.</p>
                 <div class="inline-form">
                   <button type="submit" name="tipo_retorno" value="VENDA_OK" class="btn btn-sm btn-primary">Chegou certo</button>
                   <button type="submit" name="tipo_retorno" value="AVARIADA" class="btn btn-sm btn-danger">Chegou com avaria</button>
@@ -143,7 +148,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhuma devolução em trânsito pendente para esta peça.</p>
+  <p class="muted mb-0">Nenhuma devolução em trânsito pendente para esta peça.</p>
   {% endif %}
 </section>
 
@@ -174,7 +179,7 @@
       </table>
     </div>
     {% else %}
-    <p class="muted">Nenhum pedido ativo reservando esta peça.</p>
+    <p class="muted mb-0">Nenhum pedido ativo reservando esta peça.</p>
     {% endif %}
   </section>
 
@@ -206,7 +211,7 @@
       </table>
     </div>
     {% else %}
-    <p class="muted">Nenhum Código ML com posição oficial importada para esta peça.</p>
+    <p class="muted mb-0">Nenhum Código ML com posição oficial importada para esta peça.</p>
     {% endif %}
   </section>
 </div>
@@ -214,7 +219,7 @@
 <section class="card">
   <h3>Vínculos externos (anúncios, SKUs e Códigos ML)</h3>
   {% if links %}
-  <div class="table-wrap" style="margin-bottom: 14px;">
+  <div class="table-wrap">
     <table>
       <thead>
         <tr>
@@ -237,7 +242,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Sem vínculos externos cadastrados.</p>
+  <p class="muted mb-0">Sem vínculos externos cadastrados.</p>
   {% endif %}
 </section>
 
@@ -291,7 +296,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhuma movimentação registrada ainda para esta peça.</p>
+  <p class="muted mb-0">Nenhuma movimentação registrada ainda para esta peça.</p>
   {% endif %}
 </section>
 {% endblock %}

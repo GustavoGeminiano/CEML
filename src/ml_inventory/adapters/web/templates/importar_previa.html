@@ -1,15 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Prévia da importação</h1>
-  <p class="subtitle">Confira os dados antes de importar.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Prévia da importação</h1>
+      <p class="subtitle">Confira os dados antes de importar.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/importar" class="btn">Voltar</a>
+    </div>
   </div>
-  <a href="/importar" class="btn">Voltar</a>
-</div>
+</section>
 
 <section class="card">
-  <div class="grid-2" style="margin-bottom: 12px;">
+  <div class="grid-2 mb-2">
     <div>
       <strong>Tipo detectado:</strong>
       <span class="badge badge-info">{{ "Vendas BR" if preview.tipo.value == "VENDAS_BR" else "Estoque Geral do Full" }}</span><br>
@@ -53,7 +57,7 @@
 
   {% if preview.detalhes_pendentes %}
   <h3>Itens que irão para a fila de pendências ({{ preview.detalhes_pendentes|length }})</h3>
-  <div class="table-wrap" style="margin-bottom: 16px;">
+  <div class="table-wrap mb-3">
     <table>
       <thead>
         <tr>
@@ -79,7 +83,7 @@
       </tbody>
     </table>
     {% if preview.detalhes_pendentes|length > 50 %}
-    <p class="muted">Mostrando os primeiros 50 itens pendentes.</p>
+    <p class="muted mt-1 mb-0">Mostrando os primeiros 50 itens pendentes.</p>
     {% endif %}
   </div>
   {% endif %}

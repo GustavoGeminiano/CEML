@@ -1,25 +1,32 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Cadastros: peças, kits e vínculos</h1>
-    <p class="subtitle">Gerencie peças físicas, composições de kits e códigos externos do Mercado Livre.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Cadastros: peças, kits e vínculos</h1>
+      <p class="subtitle">Gerencie peças físicas, composições de kits e códigos externos do Mercado Livre.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/cadastros/api" class="btn btn-primary">Abrir Cadastros API</a>
+    </div>
   </div>
-</div>
+</section>
 
-<section class="card">
+<section class="card card-highlight">
   <h2>Configurar pelo catálogo do Mercado Livre</h2>
   <p>Escolha os anúncios e agrupe os que correspondem à mesma peça.</p>
-  <p><a href="/cadastros/api" class="btn btn-primary">Abrir Cadastros API</a></p>
-  <details>
+  <p><a href="/cadastros/api" class="btn btn-primary">Buscar e agrupar pelo Mercado Livre</a></p>
+  <details class="details-disclosure mt-2">
     <summary>Cadastrar calças pela planilha ODS</summary>
-    <p>O aplicativo cria as calças com cor e tamanho reconhecidos na aba de estoque.</p>
+    <p class="muted">O aplicativo cria as calças com cor e tamanho reconhecidos na aba de estoque.</p>
     <form method="post" action="/cadastros/automatico" enctype="multipart/form-data">
-      <label for="catalogo-ods">Planilha de estoque</label>
-      <input id="catalogo-ods" type="file" name="arquivo" accept=".ods" required>
+      <div class="form-group">
+        <label for="catalogo-ods">Planilha de estoque (.ods)</label>
+        <input id="catalogo-ods" type="file" name="arquivo" accept=".ods" required>
+      </div>
       <button type="submit" class="btn">Cadastrar pela planilha</button>
     </form>
-    <p>Configure a abertura em <a href="/contagem#abertura">Conferir estoque</a>.</p>
+    <p class="muted mt-2 mb-0">Configure a abertura em <a href="/contagem#abertura">Conferir estoque</a>.</p>
   </details>
 </section>
 
@@ -137,7 +144,7 @@
   <h2>Catálogo cadastrado ({{ all_items|length }})</h2>
   {% if all_items %}
   <div class="table-wrap">
-    <table>
+    <table class="responsive-table">
       <thead>
         <tr>
           <th>Código</th>
@@ -150,9 +157,9 @@
       <tbody>
         {% for item in all_items %}
         <tr>
-          <td><code>{{ item.codigo_interno }}</code></td>
-          <td><strong>{{ item.nome }}</strong></td>
-          <td>
+          <td class="cell-primary" data-label="Código"><code>{{ item.codigo_interno }}</code></td>
+          <td data-label="Nome"><strong>{{ item.nome }}</strong></td>
+          <td data-label="Tipo">
             {% if item.eh_kit %}
             <span class="badge badge-info">KIT</span>
             {% elif item.fora_de_escopo %}
@@ -161,8 +168,8 @@
             <span class="badge badge-ok">Peça física</span>
             {% endif %}
           </td>
-          <td>{{ item.modelo or "—" }} / {{ item.cor or "—" }} / {{ item.tamanho or "—" }}</td>
-          <td>
+          <td data-label="Modelo / Cor / Tam.">{{ item.modelo or "—" }} / {{ item.cor or "—" }} / {{ item.tamanho or "—" }}</td>
+          <td data-label="Ação">
             {% if not item.eh_kit and not item.fora_de_escopo %}
             <a href="/produtos/{{ item.id }}" class="btn btn-sm">Detalhe</a>
             {% else %}
@@ -175,7 +182,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhum item cadastrado ainda.</p>
+  <p class="muted mb-0">Nenhum item cadastrado ainda.</p>
   {% endif %}
 </section>
 {% endblock %}

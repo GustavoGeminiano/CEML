@@ -1,6 +1,6 @@
-# mom-ml-inventory
+# CEML
 
-A small local inventory tool I'm building for my mom's Mercado Livre store.
+A small personal local inventory tool (**CEML** — *Controle de Estoque Mercado Livre*) I'm building for my mom's Mercado Livre store.
 
 She sells fitness pants using both her own stock at home and Mercado Livre Fulfillment (Full). Keeping track of everything in spreadsheets got messy fast—for example, if her home stock drops from 10 to 6 overnight, it's hard to tell whether 4 were sold locally or if 2 were sold and 2 were sent to Full. On top of that, the same physical pair of pants can be listed under multiple different Mercado Livre ads.
 
@@ -108,4 +108,5 @@ Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável n
 - **Phase 5B implemented:** Clean responsive UI (`☰` slide-over menu, 6-column mobile-friendly stock table, bulk morning home count), plus official Mercado Livre API OAuth2 + PKCE integration and automatic background sync (keeping secrets isolated in `ml_integration.json` outside SQLite backups).
 - **Phase 6A implemented:** `SCHEMA_V5` (`config_reposicao`, `compras_fornecedor`, `historico_saldos_diarios`), pre-cutoff historical import support, net daily demand extraction, daily availability reconstruction, pure-Python hierarchical + block-bootstrap forecasting, and Full + Echelon replenishment planning (`ReplenishmentService`).
 - **Phase 6B implemented:** `Planejar Reposição` web screen (`/reposicao` + HTMX `/reposicao/painel` with standard GET fallback), `1–4 semanas` and `Normal | Mais seguro` selectors, conditional operational alerts, responsive `Enviar ao Full` & `Comprar para Casa` lists, `/remessas#nova-remessa` prefill shortcut, two-sheet `.xlsx` export (`/reposicao/exportar.xlsx`), `Compras a caminho` management, and collapsible parameter configuration (`/reposicao/config`).
-- **Phase 6C planned:** Walk-forward seasonal backtesting and challenger model evaluation over 1–2 year history — see [planejamento-previsao-demanda.md](./planejamento-previsao-demanda.md) (written in Portuguese).
+- **Phase 6C implemented:** Walk-forward forecast validation (`forecast_validation.py`), sales charts (`/graficos` + offline SVG trends & product ranking), and Mercado Livre API catalog grouping (`/cadastros/api`).
+- **Visual Identity (CEML):** Clean Mercado Livre yellow (`#FFE600`) header bar & yellow-to-gray hero gradient with crisp floating white cards, accessible senior-friendly contrast, consistent `☰` slide-over drawer navigation, and zero external CDN dependencies.

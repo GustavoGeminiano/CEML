@@ -1,21 +1,26 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Remessas ao Full</h1>
-    <p class="subtitle">Envios de estoque de casa para o Mercado Livre Full, acompanhando saldo em trânsito e recebimentos parciais ou totais.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Remessas ao Full</h1>
+      <p class="subtitle">Envios de estoque de casa para o Mercado Livre Full, acompanhando saldo em trânsito e recebimentos parciais ou totais.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+</section>
 
 {% if suggestions %}
-<section class="card" style="border-color: var(--warning); background: #fffdf5;">
+<section class="card card-warning">
   <h2>Sugestões de confirmação manual ({{ suggestions|length }})</h2>
   <p class="muted">
     O último relatório oficial do Full indicou <strong>0 unidades a caminho</strong> para os códigos abaixo.
     Por segurança, nenhuma remessa é baixada automaticamente — confira e confirme abaixo:
   </p>
   <div class="table-wrap">
-    <table>
+    <table class="responsive-table">
       <thead>
         <tr>
           <th>Remessa</th>
@@ -30,13 +35,13 @@
       <tbody>
         {% for sug in suggestions %}
         <tr>
-          <td><strong>{{ sug.remessa_codigo }}</strong></td>
-          <td>{{ sug.produto_nome }} ({{ sug.codigo_interno }})</td>
-          <td><code>{{ sug.codigo_ml }}</code></td>
-          <td class="num"><strong>{{ sug.pendente_remessa }}</strong></td>
-          <td class="num">{{ sug.full_aptas_venda }}</td>
-          <td>{{ sug.referencia_em | fmt_dt }}</td>
-          <td>
+          <td class="cell-primary" data-label="Remessa"><strong>{{ sug.remessa_codigo }}</strong></td>
+          <td data-label="Peça">{{ sug.produto_nome }} ({{ sug.codigo_interno }})</td>
+          <td data-label="Código ML"><code>{{ sug.codigo_ml }}</code></td>
+          <td class="num" data-label="Pendente na remessa"><strong>{{ sug.pendente_remessa }}</strong></td>
+          <td class="num" data-label="Aptas no Full">{{ sug.full_aptas_venda }}</td>
+          <td data-label="Posição Full de">{{ sug.referencia_em | fmt_dt }}</td>
+          <td data-label="Ação">
             <a href="/remessas/{{ sug.remessa_id }}?sugerir_produto={{ sug.produto_id }}" class="btn btn-primary btn-sm">
               Conferir e confirmar
             </a>
@@ -75,8 +80,8 @@
     <div id="remessa-itens-lista">
       {% for idx in range(prefill_rows|length or 3) %}
       {% set row = prefill_rows[idx] if prefill_rows else none %}
-      <div class="grid-3 remessa-item-row" style="margin-bottom: 8px;">
-        <div class="form-group" style="margin-bottom: 0;">
+      <div class="grid-3 remessa-item-row">
+        <div class="form-group mb-0">
           <label>Peça {{ loop.index }}</label>
           <select name="produto_id">
             <option value="">— Selecione uma peça —</option>
@@ -85,19 +90,19 @@
             {% endfor %}
           </select>
         </div>
-        <div class="form-group" style="margin-bottom: 0;">
+        <div class="form-group mb-0">
           <label>Quantidade enviada</label>
           <input type="number" name="quantidade_enviada" min="1"{% if row %} value="{{ row.quantidade_enviada }}"{% endif %} placeholder="Ex.: 2">
         </div>
-        <div class="form-group" style="margin-bottom: 0;">
+        <div class="form-group mb-0">
           <label>Código ML (opcional)</label>
-          <input type="text" name="codigo_ml"{% if row %} value="{{ row.codigo_ml or '' }}"{% endif %} placeholder="Ex.: MLC...">
+          <input type="text" name="codigo_ml"{% if row %} value="{{ row.codigo_ml or '' }}"{% endif %} placeholder="Ex.: MLC…">
         </div>
       </div>
       {% endfor %}
     </div>
 
-    <div class="inline-form" style="margin-top: 10px;">
+    <div class="inline-form mt-2">
       <button type="button" class="btn" onclick="adicionarLinhaRemessa()">+ Adicionar outra peça</button>
       <button type="submit" class="btn btn-primary">Confirmar envio ao Full</button>
     </div>
@@ -105,8 +110,8 @@
 </section>
 
 <section class="card">
-  <div class="page-header" style="margin-bottom: 12px;">
-    <h2 style="margin: 0;">Lista de remessas</h2>
+  <div class="section-head">
+    <h2>Lista de remessas</h2>
     <div class="inline-form">
       <a href="/remessas?filtro=ABERTAS" class="btn btn-sm {% if filtro == 'ABERTAS' %}btn-primary{% endif %}">Em aberto / Parciais</a>
       <a href="/remessas?filtro=TODAS" class="btn btn-sm {% if filtro == 'TODAS' %}btn-primary{% endif %}">Todas</a>
@@ -115,7 +120,7 @@
 
   {% if shipments %}
   <div class="table-wrap">
-    <table>
+    <table class="responsive-table">
       <thead>
         <tr>
           <th>Código</th>
@@ -132,22 +137,22 @@
       <tbody>
         {% for r in shipments %}
         <tr>
-          <td><a href="/remessas/{{ r.id }}"><strong>{{ r.codigo }}</strong></a></td>
-          <td>{{ r.enviada_em | fmt_dt }}</td>
-          <td><span class="badge {% if r.status.value in ['RECEBIDA'] %}badge-ok{% elif r.status.value in ['ABERTA', 'PARCIAL'] %}badge-info{% elif r.status.value == 'ENCERRADA' %}badge-warn{% else %}badge-muted{% endif %}">{{ r.status.value }}</span></td>
-          <td class="num">{{ r.total_enviada }}</td>
-          <td class="num">{{ r.total_recebida }}</td>
-          <td class="num">{{ r.total_retornada }}</td>
-          <td class="num">{{ r.total_perdida }}</td>
-          <td class="num"><strong>{{ r.total_pendente }}</strong></td>
-          <td><a href="/remessas/{{ r.id }}" class="btn btn-sm">Abrir</a></td>
+          <td class="cell-primary" data-label="Código"><a href="/remessas/{{ r.id }}"><strong>{{ r.codigo }}</strong></a></td>
+          <td data-label="Enviada em">{{ r.enviada_em | fmt_dt }}</td>
+          <td data-label="Status"><span class="badge {% if r.status.value in ['RECEBIDA'] %}badge-ok{% elif r.status.value in ['ABERTA', 'PARCIAL'] %}badge-info{% elif r.status.value == 'ENCERRADA' %}badge-warn{% else %}badge-muted{% endif %}">{{ r.status.value }}</span></td>
+          <td class="num" data-label="Enviadas">{{ r.total_enviada }}</td>
+          <td class="num" data-label="Recebidas Full">{{ r.total_recebida }}</td>
+          <td class="num" data-label="Retornadas">{{ r.total_retornada }}</td>
+          <td class="num" data-label="Perdas">{{ r.total_perdida }}</td>
+          <td class="num" data-label="Pendentes"><strong>{{ r.total_pendente }}</strong></td>
+          <td data-label="Ação"><a href="/remessas/{{ r.id }}" class="btn btn-sm">Abrir</a></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <p class="muted" style="margin: 0;">Nenhuma remessa cadastrada neste filtro.</p>
+  <p class="muted mb-0">Nenhuma remessa cadastrada neste filtro.</p>
   {% endif %}
 </section>
 

@@ -1,14 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Importar planilhas</h1>
-    <p class="subtitle">Envie uma planilha <strong>Vendas BR</strong> ou <strong>Estoque Geral do Full</strong> para conferir a prévia.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Importar planilhas</h1>
+      <p class="subtitle">Envie uma planilha <strong>Vendas BR</strong> ou <strong>Estoque Geral do Full</strong> para conferir a prévia.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+</section>
 
 {% if execution_result %}
-<section class="card" style="border-color: var(--success); background: #f4fbf6;">
+<section class="card card-success">
   <h2>Importação confirmada com sucesso</h2>
   <p>
     <strong>Tipo:</strong> {{ "Vendas BR" if execution_result.tipo.value == "VENDAS_BR" else "Estoque Geral do Full" }} ·
@@ -35,11 +40,11 @@
   </div>
 
   {% if execution_result.sugestoes_recebimento_full %}
-  <div class="alert alert-warning" style="margin-top: 14px; margin-bottom: 0;">
+  <div class="alert alert-warning mt-3 mb-0">
     <strong>Sugestão manual de recebimento no Full:</strong>
     o relatório mostrou <strong>0 a caminho</strong> para o(s) código(s) abaixo com remessa aberta.
     Abra a remessa e confirme o que chegou.
-    <ul style="margin: 8px 0 0;">
+    <ul class="list-compact">
       {% for sug in execution_result.sugestoes_recebimento_full %}
       <li>
         <a href="/remessas/{{ sug.remessa_id }}?sugerir_produto={{ sug.produto_id }}">
@@ -68,7 +73,7 @@
     <div class="form-group">
       <label for="arquivo">Arquivo .xlsx (Vendas BR ou Estoque Geral do Full)</label>
       <input type="file" id="arquivo" name="arquivo" accept=".xlsx" required>
-      <p class="muted" style="margin: 4px 0 0;">Dados pessoais de compradores (CPF, nome, endereço e rastreio) são descartados na leitura e nunca são salvos no banco.</p>
+      <p class="muted mt-1 mb-0">Dados pessoais de compradores (CPF, nome, endereço e rastreio) são descartados na leitura e nunca são salvos no banco.</p>
     </div>
 
     <div class="grid-2">
@@ -93,7 +98,7 @@
   <h2>Histórico de importações</h2>
   {% if imports_history %}
   <div class="table-wrap">
-    <table>
+    <table class="responsive-table">
       <thead>
         <tr>
           <th>#</th>
@@ -107,9 +112,9 @@
       <tbody>
         {% for imp in imports_history %}
         <tr>
-          <td>#{{ imp.id }}</td>
-          <td>{{ (imp.confirmed_at or imp.created_at) | fmt_dt }}</td>
-          <td>
+          <td class="cell-primary" data-label="#">#{{ imp.id }}</td>
+          <td data-label="Data confirmação">{{ (imp.confirmed_at or imp.created_at) | fmt_dt }}</td>
+          <td data-label="Tipo">
             <span class="badge badge-info">
               {{ "Vendas BR" if imp.tipo == "VENDAS_BR" else ("Estoque Full" if imp.tipo == "ESTOQUE_FULL" else imp.tipo) }}
             </span>
@@ -117,8 +122,8 @@
             <span class="badge badge-muted">{{ imp.abrangencia }}</span>
             {% endif %}
           </td>
-          <td>{{ imp.nome_arquivo }}</td>
-          <td>
+          <td data-label="Arquivo">{{ imp.nome_arquivo }}</td>
+          <td data-label="Período / Referência">
             {% if imp.periodo_inicio and imp.periodo_fim and imp.periodo_inicio != imp.periodo_fim %}
               {{ imp.periodo_inicio | fmt_dt }} até {{ imp.periodo_fim | fmt_dt }}
             {% elif imp.data_referencia %}
@@ -127,14 +132,14 @@
               —
             {% endif %}
           </td>
-          <td><span class="badge badge-ok">{{ imp.status }}</span></td>
+          <td data-label="Status"><span class="badge badge-ok">{{ imp.status }}</span></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhuma planilha importada ainda.</p>
+  <p class="muted mb-0">Nenhuma planilha importada ainda.</p>
   {% endif %}
 </section>
 {% endblock %}

@@ -1,11 +1,16 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Lançamentos em casa</h1>
-    <p class="subtitle">Registre entrada de compra de fornecedor, retirada de peça do Full para casa e devoluções vendáveis ou avariadas.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Lançamentos em casa</h1>
+      <p class="subtitle">Registre entrada de compra de fornecedor, retirada de peça do Full para casa e devoluções vendáveis ou avariadas.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+</section>
 
 <div class="grid-3">
   <section class="card">
@@ -90,7 +95,7 @@
         </select>
         {% else %}
         <input type="text" id="dev_chave" name="chave_item_externa" placeholder="Chave externa do item" required>
-        <p class="muted" style="margin: 4px 0 0;">Nenhum item despachado ou em devolução aberta no momento.</p>
+        <p class="muted mt-1 mb-0">Nenhum item despachado ou em devolução aberta no momento.</p>
         {% endif %}
       </div>
       <div class="form-group">
@@ -150,7 +155,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhuma movimentação registrada ainda.</p>
+  <p class="muted mb-0">Nenhuma movimentação registrada ainda.</p>
   {% endif %}
 </section>
 {% endblock %}

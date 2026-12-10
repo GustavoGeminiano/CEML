@@ -1,11 +1,16 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Estorno guiado</h1>
-    <p class="subtitle">Corrija lançamentos errados mantendo pedidos, devoluções e remessas consistentes. Cada lançamento só pode ser estornado uma vez.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Estorno guiado</h1>
+      <p class="subtitle">Corrija lançamentos errados mantendo pedidos, devoluções e remessas consistentes. Cada lançamento só pode ser estornado uma vez.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+</section>
 
 <section class="card">
   {% if movements %}
@@ -19,13 +24,13 @@
           <th>Operação</th>
           <th class="num">Físico</th>
           <th class="num">Avariado</th>
-          <th>Motivo & Efeito do Estorno</th>
+          <th>Motivo &amp; Efeito do Estorno</th>
           <th>Ação</th>
         </tr>
       </thead>
       <tbody>
         {% for mov in movements %}
-        <tr {% if selected_mov_id == mov.id %}style="background: #fffbeb;"{% endif %}>
+        <tr {% if selected_mov_id == mov.id %}class="row-highlight"{% endif %}>
           <td>#{{ mov.id }}</td>
           <td>{{ mov.ocorrido_em | fmt_dt }}</td>
           <td><a href="/produtos/{{ mov.produto_id }}"><strong>{{ mov.produto_nome }}</strong></a></td>
@@ -48,8 +53,8 @@
               <span class="badge badge-muted">Estorno</span>
             {% elif mov.pode_estornar %}
               <form method="post" action="/estorno/{{ mov.id }}" class="inline-form">
-                <input type="text" name="motivo" placeholder="Motivo obrigatório" required style="width: 190px;">
-                <input type="datetime-local" name="ocorrido_em" value="{{ now_local }}" required style="width: 185px;">
+                <input type="text" name="motivo" placeholder="Motivo obrigatório" aria-label="Motivo do estorno" required class="compact-input-md">
+                <input type="datetime-local" name="ocorrido_em" value="{{ now_local }}" aria-label="Data e hora do estorno" required class="compact-input-md">
                 <button type="submit" class="btn btn-danger btn-sm">Estornar</button>
               </form>
             {% elif mov.remessa_id_ref %}
@@ -64,7 +69,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted" style="margin: 0;">Nenhuma movimentação registrada ainda.</p>
+  <p class="muted mb-0">Nenhuma movimentação registrada ainda.</p>
   {% endif %}
 </section>
 {% endblock %}

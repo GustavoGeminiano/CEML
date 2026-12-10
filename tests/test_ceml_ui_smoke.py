@@ -1,0 +1,54 @@
+"""UI smoke tests for the CEML visual design system across all pages."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from ml_inventory.adapters.sqlite import migrate_database
+from ml_inventory.adapters.web.app import create_app
+
+
+def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
+    db_path = tmp_path / "ceml_ui.db"
+    backup_dir = tmp_path / "backups"
+    migrate_database(db_path, backup_dir=backup_dir)
+
+    app = create_app(db_path, primary_backup_dir=backup_dir, run_startup_tasks=False)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        css = client.get("/static/styles.css")
+        assert css.status_code == 200
+        assert "--yellow-ml: #FFE600" in css.text
+        assert ".page-stage::before" in css.text
+
+        charts_js = client.get("/static/sales-charts.js")
+        assert charts_js.status_code == 200
+        assert "chart-area" in charts_js.text
+
+        routes = [
+            "/estoque",
+            "/graficos",
+            "/reposicao",
+            "/contagem",
+            "/remessas",
+            "/pendencias",
+            "/importar",
+            "/movimentacoes",
+            "/estorno",
+            "/cadastros",
+            "/cadastros/api",
+            "/integracoes/mercadolivre",
+            "/backup",
+        ]
+        for route in routes:
+            resp = client.get(route)
+            assert resp.status_code == 200, f"GET {route} failed with {resp.status_code}"
+            assert '<span class="brand-wordmark" translate="no">CEML</span>' in resp.text
+            assert '<meta name="theme-color" content="#FFE600">' in resp.text
+            assert 'href="#conteudo-principal"' in resp.text
+            assert 'class="page-stage"' in resp.text
+
+        for offline_route in ("/estoque", "/reposicao"):
+            resp = client.get(offline_route)
+            assert "http://" not in resp.text and "https://" not in resp.text

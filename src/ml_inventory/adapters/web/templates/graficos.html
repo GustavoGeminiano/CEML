@@ -5,82 +5,132 @@
 {% endmacro %}
 
 {% block content %}
-<h1 class="page-title">Gráficos de vendas</h1>
-<section class="card">
-  <form method="get" action="/graficos" class="filter-toolbar" id="chart-filters" data-today="{{ today }}">
-    <div class="form-group">
-      <label for="chart-start">De</label>
-      <input id="chart-start" type="date" name="start" value="{{ start }}" required>
-    </div>
-    <div class="form-group">
-      <label for="chart-end">Até</label>
-      <input id="chart-end" type="date" name="end" value="{{ end }}" required>
-    </div>
-    <div class="form-group">
-      <label for="chart-products">Produtos</label>
-      <select id="chart-products" name="product_ids" multiple size="4">
-        {% for product in chart_data.products %}
-        <option value="{{ product.id }}"{% if product.id in selected_ids %} selected{% endif %}>{{ product.name }} · {{ product.code }}</option>
-        {% endfor %}
-      </select>
-      <small class="muted">{{ selected_ids | length }} selecionado(s). Sem seleção, inclui todos.</small>
-    </div>
+<section class="card page-sheet">
+  <div class="page-header">
     <div>
-      {% for days in [7, 30, 90] %}
-      <button class="btn btn-sm chart-shortcut" type="button" data-days="{{ days }}">{{ days }} dias</button>
-      {% endfor %}
-      <button class="btn" id="chart-all" type="button">Todos os produtos</button>
-      <button class="btn btn-primary" type="submit">Aplicar</button>
+      <h1 class="page-title">Gráficos de vendas</h1>
+      <p class="subtitle">Acompanhe unidades vendidas, faturamento bruto e peças mais procuradas por período.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
+  </div>
+
+  <hr class="sheet-divider">
+
+  <form method="get" action="/graficos" id="chart-filters" data-today="{{ today }}">
+    <div class="chart-filter-grid">
+      <div class="form-group mb-0">
+        <label for="chart-start">De</label>
+        <input id="chart-start" type="date" name="start" value="{{ start }}" required>
+      </div>
+      <div class="form-group mb-0">
+        <label for="chart-end">Até</label>
+        <input id="chart-end" type="date" name="end" value="{{ end }}" required>
+      </div>
+      <div class="form-group mb-0 chart-filter-products">
+        <label for="chart-products">Produtos</label>
+        <select id="chart-products" name="product_ids" multiple size="4">
+          {% for product in chart_data.products %}
+          <option value="{{ product.id }}"{% if product.id in selected_ids %} selected{% endif %}>{{ product.name }} · {{ product.code }}</option>
+          {% endfor %}
+        </select>
+        <small class="muted">{{ selected_ids | length }} selecionado(s). Sem seleção, inclui todos.</small>
+      </div>
+    </div>
+
+    <div class="chart-actions">
+      <div class="inline-form">
+        {% for days in [7, 30, 90] %}
+        <button class="btn btn-sm chart-shortcut" type="button" data-days="{{ days }}">{{ days }} dias</button>
+        {% endfor %}
+        <button class="btn btn-sm" id="chart-all" type="button">Todos os produtos</button>
+      </div>
+      <div class="inline-form">
+        <button class="btn btn-primary" type="submit">Aplicar</button>
+      </div>
     </div>
   </form>
 </section>
+
 {% if chart_data.points %}
 <section class="card">
   <h2>Unidades vendidas</h2>
   <div id="units-chart" class="sales-chart"></div>
 </section>
+
 <section class="card">
   <h2>Faturamento bruto (R$)</h2>
-  <p class="muted">Valor dos produtos antes de tarifas e sem frete.</p>
+  <p class="subtitle mb-2">Valor dos produtos antes de tarifas e sem frete.</p>
   {% if chart_data.points | sum(attribute="missing") %}
-  <p class="muted">Total parcial. Há vendas com valor ausente neste filtro.</p>
+  <div class="alert alert-info">Total parcial. Há vendas com valor ausente neste filtro.</div>
   {% endif %}
   <div id="gross-chart" class="sales-chart"></div>
 </section>
-<details class="card">
+
+<details class="card details-card">
   <summary>Detalhamento por {{ chart_data.granularity }}</summary>
   <div class="table-wrap">
-    <table>
-      <thead><tr><th>Período</th><th>Unidades</th><th>Valor bruto</th><th>Itens sem valor</th></tr></thead>
+    <table class="responsive-table">
+      <thead>
+        <tr>
+          <th>Período</th>
+          <th class="num">Unidades</th>
+          <th class="num">Valor bruto</th>
+          <th class="num">Itens sem valor</th>
+        </tr>
+      </thead>
       <tbody>
         {% for point in chart_data.points %}
-        <tr><td>{{ point.label }}</td><td>{{ point.units }}</td><td>{{ brl(point.gross_cents) }}</td><td>{{ point.missing }}</td></tr>
+        <tr>
+          <td class="cell-primary" data-label="Período"><strong>{{ point.label }}</strong></td>
+          <td class="num" data-label="Unidades">{{ point.units }}</td>
+          <td class="num" data-label="Valor bruto">{{ brl(point.gross_cents) }}</td>
+          <td class="num" data-label="Itens sem valor">{{ point.missing }}</td>
+        </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
 </details>
 {% else %}
-<section class="card"><p>Nenhuma venda encontrada para os filtros selecionados.</p></section>
+<section class="card">
+  <p class="muted mb-0">Nenhuma venda encontrada para os filtros selecionados.</p>
+</section>
 {% endif %}
+
 {% if chart_data.ranking %}
 <section class="card">
-  <h2>Ranking de produtos</h2>
-  <label for="chart-ranking-sort">Ordenar por</label>
-  <select id="chart-ranking-sort">
-    <option value="units">Unidades</option>
-    <option value="gross">Valor bruto</option>
-  </select>
+  <div class="section-head">
+    <h2>Ranking de produtos</h2>
+    <div class="chart-sort-bar">
+      <label for="chart-ranking-sort">Ordenar por</label>
+      <select id="chart-ranking-sort">
+        <option value="units">Unidades</option>
+        <option value="gross">Valor bruto</option>
+      </select>
+    </div>
+  </div>
   <div class="table-wrap">
-    <table>
-      <thead><tr><th>Produto</th><th>Unidades</th><th>Valor bruto</th><th>Itens sem valor</th></tr></thead>
+    <table class="responsive-table">
+      <thead>
+        <tr>
+          <th>Produto</th>
+          <th class="num">Unidades</th>
+          <th class="num">Valor bruto</th>
+          <th class="num">Itens sem valor</th>
+        </tr>
+      </thead>
       <tbody id="chart-ranking">
         {% for product in chart_data.ranking %}
         <tr data-units="{{ product.units }}" data-gross="{{ product.gross_cents if product.gross_cents is not none else -1 }}">
-          <td>
-            {{ product.name }} · {{ product.code }}
+          <td class="cell-primary" data-label="Produto">
+            <strong>{{ product.name }}</strong> <span class="muted">· {{ product.code }}</span>
             <meter class="chart-ranking-bar" min="0" max="1" value="0" aria-hidden="true" hidden></meter>
-          </td><td>{{ product.units }}</td><td>{{ brl(product.gross_cents) }}</td><td>{{ product.missing }}</td>
+          </td>
+          <td class="num" data-label="Unidades"><strong>{{ product.units }}</strong></td>
+          <td class="num" data-label="Valor bruto">{{ brl(product.gross_cents) }}</td>
+          <td class="num" data-label="Itens sem valor">{{ product.missing }}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -88,6 +138,7 @@
   </div>
 </section>
 {% endif %}
+
 <script id="chart-data" type="application/json">{{ chart_data.points | tojson }}</script>
 <script src="{{ url_for('static', path='sales-charts.js') }}" defer></script>
 {% endblock %}

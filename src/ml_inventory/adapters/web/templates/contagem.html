@@ -1,14 +1,26 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Conferir estoque (Em casa)</h1>
-    <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O que não mudou pode ficar em branco.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Conferir estoque (Em casa)</h1>
+      <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O que não mudou pode ficar em branco.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+  {% if abertura_em %}
+  <hr class="sheet-divider">
+  <div class="status-inline" aria-label="Configuração de abertura">
+    <div><strong>Abertura da base:</strong> {{ abertura_em | fmt_dt }}</div>
+    <div><strong>Modo:</strong> {{ "Piloto / Teste" if modo_base == "PILOTO_TESTE" else "Base Real" }}</div>
+  </div>
+  {% endif %}
+</section>
 
 {% if not abertura_em %}
-<section class="card" id="abertura" style="border-color: var(--primary); background: #f8fbff;">
+<section class="card card-highlight" id="abertura">
   <h2>Configurar abertura inicial (data de corte)</h2>
   <p class="muted">
     Defina a data/hora exata da contagem inicial de abertura e as quantidades contadas hoje em casa.
@@ -27,13 +39,13 @@
     </div>
 
     {% if products %}
-    <div class="table-wrap" style="margin-bottom: 12px;">
+    <div class="table-wrap mb-2">
       <table class="responsive-table">
         <thead>
           <tr>
             <th>Peça</th>
-            <th class="num" style="width: 140px;">Físico contado</th>
-            <th class="num" style="width: 140px;">Avariadas</th>
+            <th class="num compact-col">Físico contado</th>
+            <th class="num compact-col">Avariadas</th>
           </tr>
         </thead>
         <tbody>
@@ -54,18 +66,14 @@
     </div>
     <button type="submit" class="btn btn-primary">Salvar abertura inicial</button>
     {% else %}
-    <p><a href="/cadastros">Cadastre as peças</a> para salvar a primeira contagem.</p>
+    <p class="mb-0"><a href="/cadastros">Cadastre as peças</a> para salvar a primeira contagem.</p>
     {% endif %}
   </form>
 </section>
 {% else %}
-<section class="status-compact" aria-label="Configuração de abertura">
-  <div><strong>Abertura da base:</strong> {{ abertura_em | fmt_dt }}</div>
-  <div><strong>Modo:</strong> {{ "Piloto / Teste" if modo_base == "PILOTO_TESTE" else "Base Real" }}</div>
-</section>
 
 {% if stock_items %}
-<section class="card" id="conferencia-manha" style="border-color: var(--primary); background: #f8fbff;">
+<section class="card card-highlight" id="conferencia-manha">
   <h2>Conferência rápida da manhã (o que tem em casa)</h2>
   <p class="muted">Digite o total físico contado apenas nas peças que mudaram. O sistema calcula a diferença sozinho.</p>
   <form method="post" action="/contagem/lote">
@@ -80,13 +88,13 @@
       </div>
     </div>
 
-    <div class="table-wrap" style="margin-bottom: 14px;">
+    <div class="table-wrap mb-3">
       <table class="responsive-table">
         <thead>
           <tr>
             <th>Peça</th>
             <th class="num">Sistema espera (Físico)</th>
-            <th class="num" style="width: 190px;">Contado hoje em casa</th>
+            <th class="num compact-col">Contado hoje em casa</th>
           </tr>
         </thead>
         <tbody>
@@ -171,7 +179,7 @@
     <button type="submit" class="btn btn-primary">Salvar contagem</button>
   </form>
   {% else %}
-  <p class="muted">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre uma peça</a> primeiro.</p>
+  <p class="muted mb-0">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre uma peça</a> primeiro.</p>
   {% endif %}
 </section>
 

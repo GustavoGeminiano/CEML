@@ -1,7 +1,7 @@
-<div class="card" style="border-color: var(--info); background: #f8fbff;">
-  <div class="page-header" style="margin-bottom: 10px;">
+<div class="card card-info">
+  <div class="section-head">
     <div>
-      <h3 style="margin: 0;">Devoluções em trânsito: {{ product.nome }} ({{ product.codigo_interno }})</h3>
+      <h3>Devoluções em trânsito: {{ product.nome }} ({{ product.codigo_interno }})</h3>
       <p class="subtitle">
         Saldo em devolução (Casa): <strong>{{ balance.devolucoes_em_transito }}</strong> unidade(s)
         · Físico: <strong>{{ balance.fisico }}</strong>
@@ -67,18 +67,18 @@
           <td class="num"><strong>{{ ord.quantidade_pendente }}</strong></td>
           <td>
             <details>
-              <summary class="btn btn-sm btn-primary" style="list-style: none; display: inline-flex;">Já chegou</summary>
+              <summary class="btn btn-sm btn-primary details-summary-btn">Já chegou</summary>
               <form
                 method="post"
                 action="/estoque/{{ product.id }}/devolucoes/{{ ord.item_pedido_id }}/receber"
                 hx-post="/estoque/{{ product.id }}/devolucoes/{{ ord.item_pedido_id }}/receber"
                 hx-target="#devolucoes-painel"
                 hx-swap="innerHTML"
-                style="margin-top: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #ffffff;"
+                class="inline-return-box"
               >
                 <input type="hidden" name="q" value="{{ query or '' }}">
-                <div class="inline-form" style="margin-bottom: 8px;">
-                  <label for="qtd-{{ ord.item_pedido_id }}" style="font-size: 0.84rem; font-weight: 600;">Qtd.:</label>
+                <div class="inline-form mb-2">
+                  <label for="qtd-{{ ord.item_pedido_id }}" class="filter-group-label">Qtd.:</label>
                   <input
                     id="qtd-{{ ord.item_pedido_id }}"
                     type="number"
@@ -87,22 +87,24 @@
                     max="{{ ord.quantidade_pendente }}"
                     value="1"
                     required
-                    style="width: 78px;"
+                    class="compact-input-sm"
                   >
                   <input
                     type="datetime-local"
                     name="ocorrido_em"
                     value="{{ now_local }}"
-                    style="width: 180px;"
+                    aria-label="Data e hora do recebimento"
+                    class="compact-input-md"
                   >
                   <input
                     type="text"
                     name="motivo"
                     placeholder="Observação (opcional)"
-                    style="width: 170px;"
+                    aria-label="Observação opcional"
+                    class="compact-input-md"
                   >
                 </div>
-                <p class="muted" style="margin: 0 0 8px; font-size: 0.82rem;">Chegou certo soma no Disponível em Casa. Chegou com avaria marca como avariada e não soma no Disponível.</p>
+                <p class="muted mb-2">Chegou certo soma no Disponível em Casa. Chegou com avaria marca como avariada e não soma no Disponível.</p>
                 <div class="inline-form">
                   <button type="submit" name="tipo_retorno" value="VENDA_OK" class="btn btn-sm btn-primary">Chegou certo</button>
                   <button type="submit" name="tipo_retorno" value="AVARIADA" class="btn btn-sm btn-danger">Chegou com avaria</button>
@@ -116,13 +118,13 @@
     </table>
   </div>
   {% else %}
-  <p class="muted" style="margin: 0;">Nenhuma devolução em trânsito pendente para esta peça.</p>
+  <p class="muted mb-0">Nenhuma devolução em trânsito pendente para esta peça.</p>
   {% endif %}
 
   {% if recent_receipts %}
-  <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);">
-    <strong style="font-size: 0.9rem;">Últimos recebimentos desta peça</strong>
-    <ul style="margin: 6px 0 0; padding-left: 18px; font-size: 0.86rem;">
+  <div class="mt-2 pt-2">
+    <strong>Últimos recebimentos desta peça</strong>
+    <ul class="list-compact">
       {% for rec in recent_receipts %}
       <li>
         Venda <strong>{{ rec.numero_venda }}</strong>: {{ rec.quantidade }}x

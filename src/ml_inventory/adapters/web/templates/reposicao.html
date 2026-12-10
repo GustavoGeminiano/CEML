@@ -1,16 +1,18 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="morning-bar">
-  <div>
-    <h1 class="page-title">Planejar Reposição</h1>
-    <p class="subtitle">Veja o que enviar de Casa para o Full hoje e o que comprar com o fornecedor sem comprar dobrado.</p>
+<section class="card page-sheet">
+  <div class="morning-bar">
+    <div>
+      <h1 class="page-title">Planejar Reposição</h1>
+      <p class="subtitle">Veja o que enviar de Casa para o Full hoje e o que comprar com o fornecedor sem comprar dobrado.</p>
+    </div>
+    <div class="morning-bar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-  <div class="morning-bar-actions">
-    <a href="/estoque" class="btn">Voltar ao Estoque</a>
-  </div>
-</div>
 
-<section class="card">
+  <hr class="sheet-divider">
+
   <form
     method="get"
     action="/reposicao"
@@ -60,12 +62,12 @@
 
 <section class="card" id="compras-caminho">
   <h2>Compras a caminho (Fornecedor → Casa)</h2>
-  <p class="subtitle" style="margin-bottom: 12px;">
+  <p class="subtitle mb-2">
     Pedidos já feitos ao fornecedor reduzem a sugestão de compra imediatamente. Quando chegarem, clique em <strong>Já chegou</strong> para dar entrada em Casa.
   </p>
 
   {% if products %}
-  <form method="post" action="/reposicao/compras" style="margin-bottom: 16px;">
+  <form method="post" action="/reposicao/compras" class="mb-3">
     <input type="hidden" name="semanas" value="{{ semanas }}" class="sync-semanas">
     <input type="hidden" name="nivel" value="{{ nivel }}" class="sync-nivel">
     <div class="grid-3">
@@ -87,8 +89,8 @@
         <input type="date" id="compra_forn_eta" name="previsao_chegada_em" value="{{ default_previsao_chegada }}">
       </div>
     </div>
-    <div class="grid-2" style="align-items: end;">
-      <div class="form-group" style="margin-bottom: 0;">
+    <div class="grid-2 align-end">
+      <div class="form-group mb-0">
         <label for="compra_forn_obs">Observações (opcional)</label>
         <input type="text" id="compra_forn_obs" name="observacoes" placeholder="Ex.: Pedido fábrica lote B">
       </div>
@@ -145,15 +147,13 @@
     </table>
   </div>
   {% else %}
-  <p class="muted" style="margin: 0;">Nenhuma compra a caminho no momento.</p>
+  <p class="muted mb-0">Nenhuma compra a caminho no momento.</p>
   {% endif %}
 
   {% if compras_historico %}
-  <details style="margin-top: 14px;">
-    <summary class="muted" style="cursor: pointer; font-weight: 600;">
-      Histórico recente de compras ({{ compras_historico|length }})
-    </summary>
-    <div class="table-wrap" style="margin-top: 8px;">
+  <details class="details-disclosure mt-3">
+    <summary>Histórico recente de compras ({{ compras_historico|length }})</summary>
+    <div class="table-wrap mt-2">
       <table class="responsive-table">
         <thead>
           <tr>
@@ -199,7 +199,7 @@
 
 <details class="card details-card">
   <summary>Parâmetros e prazos da reposição</summary>
-  <p class="muted" style="margin-top: 0;">
+  <p class="muted mt-1">
     Ajuste os prazos de envio ao Full, entrega do fornecedor e valores padrão da tela.
   </p>
   <form method="post" action="/reposicao/config">

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="card" style="border-color: var(--danger);">
-  <h1 class="page-title" style="color: var(--danger);">{{ error_title or "Não foi possível concluir a operação" }}</h1>
+<section class="card page-sheet card-danger">
+  <h1 class="page-title text-danger">{{ error_title or "Não foi possível concluir a operação" }}</h1>
   <p>{{ error_message }}</p>
   <a href="{{ back_url or '/estoque' }}" class="btn btn-primary">Voltar</a>
 </section>

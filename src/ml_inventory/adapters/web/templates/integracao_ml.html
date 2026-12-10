@@ -1,16 +1,21 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Conta do Mercado Livre</h1>
-    <p class="subtitle">Conecte a conta da loja uma única vez para buscar vendas e o estoque do Full automaticamente.</p>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Conta do Mercado Livre</h1>
+      <p class="subtitle">Conecte a conta da loja uma única vez para buscar vendas e o estoque do Full automaticamente.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
   </div>
-</div>
+</section>
 
 <section class="card">
-  <div class="page-header" style="margin-bottom: 10px;">
+  <div class="section-head">
     <div>
-      <h2 style="margin-bottom: 4px;">
+      <h2>
         Status da conexão:
         {% if ml_status.connected %}
         <span class="badge badge-ok">Conectada</span>
@@ -21,18 +26,18 @@
         {% endif %}
       </h2>
       {% if ml_status.connected %}
-      <p class="muted" style="margin: 0;">
+      <p class="muted mb-0">
         Conta: <strong>{{ ml_status.seller_nickname }}</strong> (ID {{ ml_status.seller_id }})
         · Última sincronização: {{ ml_status.last_sync_at | fmt_dt if ml_status.last_sync_at else "ainda não executada" }}
       </p>
       {% if ml_status.last_sync_summary %}
-      <p style="margin: 6px 0 0;"><strong>Resumo:</strong> {{ ml_status.last_sync_summary }}</p>
+      <p class="mt-2 mb-0"><strong>Resumo:</strong> {{ ml_status.last_sync_summary }}</p>
       {% endif %}
       {% if ml_status.last_sync_error %}
-      <p class="alert alert-error" style="margin: 8px 0 0;">{{ ml_status.last_sync_error }}</p>
+      <div class="alert alert-error mt-2 mb-0">{{ ml_status.last_sync_error }}</div>
       {% endif %}
       {% else %}
-      <p class="muted" style="margin: 0;">
+      <p class="muted mb-0">
         Depois de conectar aqui, o aplicativo busca o estoque do Full e os pedidos automaticamente.
         Se preferir, você ainda pode enviar planilhas manualmente pelo menu.
       </p>
@@ -123,12 +128,11 @@
       </div>
 
       <div class="form-group">
-        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+        <label class="checkbox-row">
           <input
             type="checkbox"
             name="auto_sync_enabled"
             value="1"
-            style="width: 20px; min-height: 20px;"
             {% if ml_status.auto_sync_enabled %}checked{% endif %}
           >
           <span>Sincronizar automaticamente em segundo plano enquanto o aplicativo estiver aberto</span>
@@ -145,17 +149,17 @@
     <p class="muted">
       Clique no botão abaixo para abrir a tela oficial do Mercado Livre, autorize o acesso e depois cole aqui o link (ou código <code>TG-...</code>) de retorno.
     </p>
-    <form method="post" action="/integracoes/mercadolivre/iniciar" style="margin-bottom: 14px;">
+    <form method="post" action="/integracoes/mercadolivre/iniciar" class="mb-2">
       <button type="submit" class="btn btn-primary">1. Gerar link de autorização</button>
     </form>
 
     {% if auth_url %}
     <div class="alert alert-info">
       <strong>Link gerado!</strong>
-      <a href="{{ auth_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="margin-left: 8px;">
+      <a href="{{ auth_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary ml-2">
         Abrir página do Mercado Livre
       </a>
-      <p class="muted" style="margin: 8px 0 0; word-break: break-all;">{{ auth_url }}</p>
+      <p class="muted mt-2 mb-0 break-all">{{ auth_url }}</p>
     </div>
     {% endif %}
 
@@ -173,7 +177,7 @@
       <button type="submit" class="btn btn-primary">Concluir conexão</button>
     </form>
     {% else %}
-    <div class="alert alert-info" style="margin-bottom: 0;">
+    <div class="alert alert-info mb-0">
       Salve primeiro os dados do <strong>Passo 1</strong> ao lado para liberar a autorização da conta.
     </div>
     {% endif %}

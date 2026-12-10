@@ -1,13 +1,18 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="page-header">
-  <div>
-    <h1 class="page-title">Backup e restauração</h1>
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Backup e restauração</h1>
+      <p class="subtitle">Cópias locais automáticas e sincronização opcional para OneDrive ou Google Drive.</p>
+    </div>
+    <div class="toolbar-actions">
+      <form method="post" action="/backup/executar">
+        <button type="submit" class="btn btn-primary">Criar backup agora</button>
+      </form>
+    </div>
   </div>
-  <form method="post" action="/backup/executar">
-    <button type="submit" class="btn btn-primary">Criar backup agora</button>
-  </form>
-</div>
+</section>
 
 <section class="status-strip">
   <div class="status-pill">
@@ -16,11 +21,11 @@
   </div>
   <div class="status-pill">
     <span class="label">Pasta local principal (automática)</span>
-    <span class="value" style="font-size: 0.88rem; word-break: break-all;">{{ primary_dir }}</span>
+    <span class="value break-all">{{ primary_dir }}</span>
   </div>
   <div class="status-pill">
     <span class="label">Cópia secundária (nuvem / outra pasta)</span>
-    <span class="value" style="font-size: 0.88rem; word-break: break-all;">
+    <span class="value break-all">
       {{ secondary_dir or "Não configurada" }}
       {% if secondary_health.configured %}
         {% if secondary_health.ok %}
@@ -31,13 +36,13 @@
       {% endif %}
     </span>
     {% if secondary_health.error %}
-    <div class="muted" style="color: var(--danger); margin-top: 4px;">{{ secondary_health.error }}</div>
+    <div class="muted text-danger mt-1">{{ secondary_health.error }}</div>
     {% endif %}
   </div>
 </section>
 
 {% if restore_validation %}
-<section class="card" id="resultado-validacao" style="border-color: {% if restore_validation.matches_active_db %}var(--success){% else %}var(--warning){% endif %};">
+<section class="card {% if restore_validation.matches_active_db %}card-success{% else %}card-warning{% endif %}" id="resultado-validacao">
   <h2>Validação de restauração isolada (base ativa preservada)</h2>
   <p>
     <strong>Arquivo testado:</strong> <code>{{ restore_validation.backup_path.name }}</code> ·
@@ -52,7 +57,7 @@
   {% if restore_validation.divergences %}
   <div class="alert alert-warning">
     <strong>Diferenças encontradas entre o backup e o estado atual:</strong>
-    <ul style="margin: 6px 0 0;">
+    <ul class="list-compact">
       {% for div in restore_validation.divergences %}
       <li>{{ div }}</li>
       {% endfor %}
@@ -112,7 +117,7 @@
     <form method="post" action="/backup/configurar-secundaria">
       <div class="form-group">
         <label for="pasta_backup">Caminho da pasta secundária</label>
-        <input type="text" id="pasta_backup" name="pasta_backup" value="{{ secondary_dir or '' }}" placeholder="Ex.: C:\Users\...\OneDrive\BackupsEstoque">
+        <input type="text" id="pasta_backup" name="pasta_backup" value="{{ secondary_dir or '' }}" placeholder="Ex.: C:\Users\…\OneDrive\BackupsEstoque">
       </div>
       <div class="inline-form">
         <button type="submit" class="btn btn-primary">Salvar pasta secundária</button>
@@ -178,7 +183,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhum backup local encontrado ainda.</p>
+  <p class="muted mb-0">Nenhum backup local encontrado ainda.</p>
   {% endif %}
 </section>
 
@@ -224,7 +229,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">Nenhum arquivo encontrado ainda na pasta secundária.</p>
+  <p class="muted mb-0">Nenhum arquivo encontrado ainda na pasta secundária.</p>
   {% endif %}
 </section>
 {% endif %}

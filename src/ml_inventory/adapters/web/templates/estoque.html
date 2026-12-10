@@ -1,58 +1,62 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="morning-bar">
-  <div>
-    <h1 class="page-title">Estoque atual</h1>
-    <p class="subtitle">Veja o que tem em casa, no Full e o que está voltando.</p>
+<section class="card page-sheet">
+  <div class="morning-bar">
+    <div>
+      <h1 class="page-title">Estoque atual</h1>
+      <p class="subtitle">Veja o que tem em casa, no Full e o que está voltando.</p>
+    </div>
+    <div class="morning-bar-actions">
+      <a href="/contagem" class="btn btn-primary">Conferir estoque</a>
+      <a href="/remessas#nova-remessa" class="btn">Registrar envio ao Full</a>
+      <a href="/estoque/exportar.xlsx" class="btn btn-sm">Exportar (.xlsx)</a>
+    </div>
   </div>
-  <div class="morning-bar-actions">
-    <a href="/contagem" class="btn btn-primary">Conferir estoque</a>
-    <a href="/remessas#nova-remessa" class="btn">Registrar envio ao Full</a>
-    <a href="/estoque/exportar.xlsx" class="btn btn-sm">Exportar (.xlsx)</a>
-  </div>
-</div>
 
-<section class="status-compact" aria-label="Últimas atualizações">
-  <div>
-    {% if ml_status.connected %}
-      <strong>Mercado Livre:</strong> conectado ({{ ml_status.seller_nickname }})
-      {% if ml_status.last_sync_at %}
-        · Atualizado em {{ ml_status.last_sync_at | fmt_dt }}
+  <hr class="sheet-divider">
+
+  <div class="status-inline" aria-label="Últimas atualizações">
+    <div>
+      {% if ml_status.connected %}
+        <strong>Mercado Livre:</strong> conectado ({{ ml_status.seller_nickname }})
+        {% if ml_status.last_sync_at %}
+          · Atualizado em {{ ml_status.last_sync_at | fmt_dt }}
+        {% else %}
+          · Ainda não sincronizado
+        {% endif %}
       {% else %}
-        · Ainda não sincronizado
+        <strong>Mercado Livre:</strong> automático desligado · <a href="/integracoes/mercadolivre">Conectar conta</a>
       {% endif %}
-    {% else %}
-      <strong>Mercado Livre:</strong> automático desligado · <a href="/integracoes/mercadolivre">Conectar conta</a>
-    {% endif %}
-  </div>
-  <div>
-    <strong>Vendas:</strong>
-    {% if report_dates.vendas_br %}
-      {{ (report_dates.vendas_br.data_referencia or report_dates.vendas_br.confirmed_at) | fmt_dt }}
-    {% else %}
-      sem dados
-    {% endif %}
-    · <strong>Full:</strong>
-    {% if report_dates.estoque_full %}
-      {{ report_dates.estoque_full.referencia_em | fmt_dt }}
-      <span class="badge {% if report_dates.estoque_full.abrangencia == 'completo' %}badge-ok{% else %}badge-warn{% endif %}">
-        {{ "Completo" if report_dates.estoque_full.abrangencia == "completo" else "Parcial" }}
-      </span>
-    {% else %}
-      sem dados
-    {% endif %}
+    </div>
+    <div>
+      <strong>Vendas:</strong>
+      {% if report_dates.vendas_br %}
+        {{ (report_dates.vendas_br.data_referencia or report_dates.vendas_br.confirmed_at) | fmt_dt }}
+      {% else %}
+        sem dados
+      {% endif %}
+      · <strong>Full:</strong>
+      {% if report_dates.estoque_full %}
+        {{ report_dates.estoque_full.referencia_em | fmt_dt }}
+        <span class="badge {% if report_dates.estoque_full.abrangencia == 'completo' %}badge-ok{% else %}badge-warn{% endif %}">
+          {{ "Completo" if report_dates.estoque_full.abrangencia == "completo" else "Parcial" }}
+        </span>
+      {% else %}
+        sem dados
+      {% endif %}
+    </div>
   </div>
 </section>
 
 {% if ml_status.last_sync_status == 'erro' and ml_status.last_sync_error %}
-<div class="alert alert-error">
+<div class="alert alert-error" role="alert">
   <strong>Erro na última sincronização do Mercado Livre:</strong> {{ ml_status.last_sync_error }}
-  <a href="/integracoes/mercadolivre" style="margin-left: 8px;">Ver conta</a>
+  <a href="/integracoes/mercadolivre" class="ml-2">Ver conta</a>
 </div>
 {% endif %}
 
 {% if not abertura_em %}
-<div class="alert alert-warning">
+<div class="alert alert-warning" role="status">
   <strong>Base sem data de abertura.</strong> Configure as peças e a contagem inicial em
   <a href="/cadastros/api">Cadastros API</a> ou informe a contagem de peças já cadastradas em
   <a href="/contagem#abertura">Conferir estoque</a>.
@@ -60,7 +64,7 @@
 {% endif %}
 
 {% if negative_products %}
-<div class="alert alert-error">
+<div class="alert alert-error" role="alert">
   <strong>Atenção — estoque negativo:</strong>
   {% for item in negative_products %}
     <a href="/produtos/{{ item.product.id }}"><strong>{{ item.product.nome }}</strong> ({{ item.balance.disponivel }} disponível)</a>{% if not loop.last %}; {% endif %}
@@ -69,14 +73,14 @@
 {% endif %}
 
 {% if open_pendencias_count %}
-<div class="alert alert-info">
+<div class="alert alert-info" role="status">
   Você tem <strong>{{ open_pendencias_count }}</strong> pendência(s) para confirmar.
-  <a href="/pendencias" class="btn btn-sm" style="margin-left: 8px;">Resolver agora</a>
+  <a href="/pendencias" class="btn btn-sm ml-2">Resolver agora</a>
 </div>
 {% endif %}
 
 {% if full_suggestions %}
-<div class="alert alert-warning">
+<div class="alert alert-warning" role="status">
   <strong>Remessa ao Full ({{ full_suggestions|length }}):</strong>
   o Full acusou <em>0 a caminho</em> para envio(s) em aberto.
   <a href="/remessas">Confirmar chegada</a>.
@@ -88,17 +92,23 @@
 
 <section class="card">
   <form method="get" action="/estoque" class="search-bar">
-    <input
-      type="text"
-      name="q"
-      value="{{ query }}"
-      placeholder="Buscar calça por modelo, cor, tamanho ou código..."
-      aria-label="Buscar peça por modelo, cor ou tamanho"
-      hx-get="/estoque/tabela"
-      hx-trigger="input changed delay:200ms, search"
-      hx-target="#estoque-tabela-container"
-      hx-include="this"
-    >
+    <div class="search-input-wrap">
+      <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input
+        type="text"
+        name="q"
+        value="{{ query }}"
+        placeholder="Buscar calça por modelo, cor, tamanho ou código…"
+        aria-label="Buscar peça por modelo, cor ou tamanho"
+        hx-get="/estoque/tabela"
+        hx-trigger="input changed delay:200ms, search"
+        hx-target="#estoque-tabela-container"
+        hx-include="this"
+      >
+    </div>
     <button type="submit" class="btn">Buscar</button>
     {% if query %}
     <a href="/estoque" class="btn">Limpar</a>
