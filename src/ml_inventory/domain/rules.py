@@ -303,17 +303,24 @@ def classify_vendas_br_channel(
     dep_fold = strip_accents(normalize_whitespace(deposito)).casefold()
     forma_fold = strip_accents(normalize_whitespace(forma_entrega)).casefold()
 
-    if dep_fold:
-        if "full" in dep_fold:
-            return CanalLogistico.FULL
-        if any(tok in dep_fold for tok in ("loja", "casa", "proprio", "vendedor", "seller")):
-            return CanalLogistico.CASA
+    deposit_channel = None
+    if "full" in dep_fold:
+        deposit_channel = CanalLogistico.FULL
+    elif any(token in dep_fold for token in ("loja", "casa", "proprio", "vendedor", "seller")):
+        deposit_channel = CanalLogistico.CASA
 
-    if forma_fold:
-        if "full" in forma_fold:
-            return CanalLogistico.FULL
-        return CanalLogistico.CASA
+    delivery_channel = None
+    if "full" in forma_fold:
+        delivery_channel = CanalLogistico.FULL
+    elif forma_fold == "mercado envios" or any(
+        token in forma_fold for token in ("correios", "pontos de envio", "flex", "proprio", "retirada")
+    ):
+        delivery_channel = CanalLogistico.CASA
 
+    if deposit_channel and delivery_channel and deposit_channel != delivery_channel:
+        return None
+    if dep_fold or forma_fold:
+        return deposit_channel or delivery_channel
     return inherited_channel
 
 

@@ -159,6 +159,12 @@ def _apply_v5(conn: sqlite3.Connection) -> None:
     )
 
 
+def _apply_v6(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE itens_pedido ADD COLUMN receita_produtos_centavos INTEGER "
+                 "CHECK (receita_produtos_centavos >= 0);")
+    conn.execute("ALTER TABLE itens_pedido ADD COLUMN receita_fonte TEXT;")
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -185,6 +191,7 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         description="Phase 6A replenishment config, supplier purchases, and daily stock snapshots",
         apply=_apply_v5,
     ),
+    MigrationStep(6, "Receita de produtos por item para os gráficos de vendas", _apply_v6),
 )
 
 LATEST_SCHEMA_VERSION = DEFAULT_MIGRATIONS[-1].version

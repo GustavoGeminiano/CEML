@@ -75,6 +75,9 @@ def _now_iso() -> str:
     return datetime.now(SAO_PAULO_TZ).isoformat()
 
 
+CATALOG_API_LINK_SOURCE = "Catálogo API Mercado Livre"
+
+
 class InventoryService:
     """Facade for all Phase 1 inventory operations over SQLite."""
 
@@ -326,6 +329,38 @@ class InventoryService:
         observacoes: str | None = None,
     ) -> Product:
         """Create a physical product, kit definition, or out-of-scope catalog entry."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                return self._register_product_in_conn(
+                    conn, codigo_interno=codigo_interno, nome=nome, modelo=modelo, cor=cor, tamanho=tamanho,
+                    categoria=categoria, eh_kit=eh_kit, controla_estoque=controla_estoque,
+                    fora_de_escopo=fora_de_escopo, ativo=ativo, origem_ods_aba=origem_ods_aba,
+                    origem_ods_bloco=origem_ods_bloco, origem_ods_rotulo=origem_ods_rotulo,
+                    observacoes=observacoes,
+                )
+        finally:
+            conn.close()
+
+    def _register_product_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        codigo_interno: str,
+        nome: str,
+        modelo: str | None = None,
+        cor: str | None = None,
+        tamanho: str | None = None,
+        categoria: str = "CALCA",
+        eh_kit: bool = False,
+        controla_estoque: bool = True,
+        fora_de_escopo: bool = False,
+        ativo: bool = True,
+        origem_ods_aba: str | None = None,
+        origem_ods_bloco: str | None = None,
+        origem_ods_rotulo: str | None = None,
+        observacoes: str | None = None,
+    ) -> Product:
         code = normalize_code(codigo_interno)
         clean_name = normalize_whitespace(nome)
         if not code or not clean_name:
@@ -334,43 +369,38 @@ class InventoryService:
             controla_estoque = False
 
         now = _now_iso()
-        conn = self._connect()
         try:
-            with transaction(conn):
-                try:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO produtos (
-                            codigo_interno, nome, modelo, cor, tamanho, categoria,
-                            eh_kit, controla_estoque, fora_de_escopo, ativo,
-                            origem_ods_aba, origem_ods_bloco, origem_ods_rotulo,
-                            observacoes, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                        """,
-                        (
-                            code,
-                            clean_name,
-                            normalize_whitespace(modelo) or None,
-                            normalize_code(cor) or None,
-                            normalize_code(tamanho) or None,
-                            normalize_code(categoria) or "CALCA",
-                            int(eh_kit),
-                            int(controla_estoque),
-                            int(fora_de_escopo),
-                            int(ativo),
-                            normalize_whitespace(origem_ods_aba) or None,
-                            normalize_whitespace(origem_ods_bloco) or None,
-                            normalize_whitespace(origem_ods_rotulo) or None,
-                            normalize_whitespace(observacoes) or None,
-                            now,
-                            now,
-                        ),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise DuplicateError(f"Product with codigo_interno={code!r} already exists.") from exc
-                return self._fetch_product(conn, int(cur.lastrowid))
-        finally:
-            conn.close()
+            cur = conn.execute(
+                """
+                INSERT INTO produtos (
+                    codigo_interno, nome, modelo, cor, tamanho, categoria,
+                    eh_kit, controla_estoque, fora_de_escopo, ativo,
+                    origem_ods_aba, origem_ods_bloco, origem_ods_rotulo,
+                    observacoes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    code,
+                    clean_name,
+                    normalize_whitespace(modelo) or None,
+                    normalize_code(cor) or None,
+                    normalize_code(tamanho) or None,
+                    normalize_code(categoria) or "CALCA",
+                    int(eh_kit),
+                    int(controla_estoque),
+                    int(fora_de_escopo),
+                    int(ativo),
+                    normalize_whitespace(origem_ods_aba) or None,
+                    normalize_whitespace(origem_ods_bloco) or None,
+                    normalize_whitespace(origem_ods_rotulo) or None,
+                    normalize_whitespace(observacoes) or None,
+                    now,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateError(f"Product with codigo_interno={code!r} already exists.") from exc
+        return self._fetch_product(conn, int(cur.lastrowid))
 
     def register_kit(
         self,
@@ -642,85 +672,99 @@ class InventoryService:
         Each item in `physical_counts` is `(produto_id, fisico)` or
         `(produto_id, fisico, indisponivel)`.
         """
-        cutoff_iso = format_iso_sao_paulo(abertura_em, field_name="abertura_em")
-        now = _now_iso()
-
         conn = self._connect()
         try:
             with transaction(conn):
-                existing_cfg = conn.execute(
-                    "SELECT * FROM configuracoes WHERE id = 1;"
-                ).fetchone()
-                if existing_cfg is not None and existing_cfg["abertura_em"]:
-                    raise DuplicateError(
-                        f"Opening cutoff already initialized at {existing_cfg['abertura_em']}."
-                    )
-
-                backup_val = (
-                    str(pasta_backup).strip()
-                    if pasta_backup is not None and str(pasta_backup).strip()
-                    else (existing_cfg["pasta_backup"] if existing_cfg else None)
+                return self._record_opening_in_conn(
+                    conn, abertura_em=abertura_em, physical_counts=physical_counts,
+                    pasta_backup=pasta_backup, motivo=motivo,
                 )
-                conn.execute(
-                    """
-                    INSERT INTO configuracoes (id, abertura_em, pasta_backup, created_at, updated_at)
-                    VALUES (1, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        abertura_em = excluded.abertura_em,
-                        pasta_backup = COALESCE(excluded.pasta_backup, configuracoes.pasta_backup),
-                        updated_at = excluded.updated_at;
-                    """,
-                    (cutoff_iso, backup_val, now, now),
-                )
-
-                created: list[MovementRecord] = []
-                seen_products: set[int] = set()
-                for entry in physical_counts:
-                    if len(entry) == 2:
-                        produto_id, fisico = entry
-                        indisponivel = 0
-                    else:
-                        produto_id, fisico, indisponivel = entry
-
-                    if produto_id in seen_products:
-                        raise ValidationError(f"Duplicate product {produto_id} in opening counts.")
-                    seen_products.add(produto_id)
-
-                    if fisico < 0 or indisponivel < 0:
-                        raise ValidationError("Opening physical and damaged counts must be >= 0.")
-                    if indisponivel > fisico:
-                        raise ValidationError("Opening damaged count cannot exceed physical count.")
-
-                    product = self._fetch_product(conn, produto_id)
-                    if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
-                        raise ValidationError(
-                            f"Opening physical count applies only to tracked physical products ({product.codigo_interno})."
-                        )
-
-                    mov = self._insert_movement(
-                        conn,
-                        produto_id=produto_id,
-                        tipo=TipoMovimentacao.ABERTURA,
-                        delta_fisico=fisico,
-                        delta_indisponivel=indisponivel,
-                        quantidade_contada=fisico,
-                        motivo=motivo,
-                        referencia_tipo="abertura",
-                        referencia_id=None,
-                        ocorrido_em=cutoff_iso,
-                    )
-                    created.append(mov)
-
-                for snapshot_date in {
-                    ensure_aware_sao_paulo(cutoff_iso).date(),
-                    ensure_aware_sao_paulo(now).date(),
-                }:
-                    self._record_daily_snapshots_in_conn(
-                        conn, snapshot_date=snapshot_date, produto_ids=None, fonte="ABERTURA"
-                    )
-                return created
         finally:
             conn.close()
+
+    def _record_opening_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        abertura_em: datetime | str,
+        physical_counts: Sequence[tuple[int, int] | tuple[int, int, int]],
+        pasta_backup: str | None = None,
+        motivo: str = "Contagem física inicial de abertura",
+    ) -> list[MovementRecord]:
+        cutoff_iso = format_iso_sao_paulo(abertura_em, field_name="abertura_em")
+        now = _now_iso()
+
+        existing_cfg = conn.execute(
+            "SELECT * FROM configuracoes WHERE id = 1;"
+        ).fetchone()
+        if existing_cfg is not None and existing_cfg["abertura_em"]:
+            raise DuplicateError(
+                f"Opening cutoff already initialized at {existing_cfg['abertura_em']}."
+            )
+
+        backup_val = (
+            str(pasta_backup).strip()
+            if pasta_backup is not None and str(pasta_backup).strip()
+            else (existing_cfg["pasta_backup"] if existing_cfg else None)
+        )
+        conn.execute(
+            """
+            INSERT INTO configuracoes (id, abertura_em, pasta_backup, created_at, updated_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                abertura_em = excluded.abertura_em,
+                pasta_backup = COALESCE(excluded.pasta_backup, configuracoes.pasta_backup),
+                updated_at = excluded.updated_at;
+            """,
+            (cutoff_iso, backup_val, now, now),
+        )
+
+        created: list[MovementRecord] = []
+        seen_products: set[int] = set()
+        for entry in physical_counts:
+            if len(entry) == 2:
+                produto_id, fisico = entry
+                indisponivel = 0
+            else:
+                produto_id, fisico, indisponivel = entry
+
+            if produto_id in seen_products:
+                raise ValidationError(f"Duplicate product {produto_id} in opening counts.")
+            seen_products.add(produto_id)
+
+            if fisico < 0 or indisponivel < 0:
+                raise ValidationError("Opening physical and damaged counts must be >= 0.")
+            if indisponivel > fisico:
+                raise ValidationError("Opening damaged count cannot exceed physical count.")
+
+            product = self._fetch_product(conn, produto_id)
+            if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                raise ValidationError(
+                    f"Opening physical count applies only to tracked physical products ({product.codigo_interno})."
+                )
+
+            mov = self._insert_movement(
+                conn,
+                produto_id=produto_id,
+                tipo=TipoMovimentacao.ABERTURA,
+                delta_fisico=fisico,
+                delta_indisponivel=indisponivel,
+                quantidade_contada=fisico,
+                motivo=motivo,
+                referencia_tipo="abertura",
+                referencia_id=None,
+                ocorrido_em=cutoff_iso,
+            )
+            created.append(mov)
+
+        for snapshot_date in {
+            ensure_aware_sao_paulo(cutoff_iso).date(),
+            ensure_aware_sao_paulo(now).date(),
+        }:
+            self._record_daily_snapshots_in_conn(
+                conn, snapshot_date=snapshot_date, produto_ids=None, fonte="ABERTURA"
+            )
+        return created
 
     def record_purchase(
         self,
@@ -1232,6 +1276,22 @@ class InventoryService:
         finally:
             conn.close()
 
+    @staticmethod
+    def _record_sale_revenue(
+        conn: sqlite3.Connection, item_id: int, cents: int | None, source: str | None
+    ) -> int:
+        if cents is None or source is None:
+            return 0
+        return conn.execute(
+            """
+            UPDATE itens_pedido SET receita_produtos_centavos = ?, receita_fonte = ?
+            WHERE id = ? AND (
+                receita_produtos_centavos IS NULL OR (? = 'VENDAS_BR' AND receita_fonte = 'API_ML')
+            );
+            """,
+            (cents, source, item_id, source),
+        ).rowcount
+
     def _sync_order_item_in_conn(
         self,
         conn: sqlite3.Connection,
@@ -1334,6 +1394,7 @@ class InventoryService:
                 ),
             )
             item_id = int(cur.lastrowid)
+            self._record_sale_revenue(conn, item_id, item_input.receita_produtos_centavos, item_input.receita_fonte)
             pairs = self._freeze_order_item_components_in_conn(conn, item_id)
             if apply_dispatch_now and not item_input.fora_de_escopo:
                 self._apply_dispatch_deduction(
@@ -1354,6 +1415,7 @@ class InventoryService:
 
         # Existing order item: monotonic transition + known-date event ordering
         item_id = int(existing["id"])
+        self._record_sale_revenue(conn, item_id, item_input.receita_produtos_centavos, item_input.receita_fonte)
         current_state = EstadoEstoqueItem(existing["estado_estoque"])
         is_casa_tracked = (
             existing["canal"] == CanalLogistico.CASA.value
@@ -2434,6 +2496,18 @@ class InventoryService:
                     (comp_ref, comp_ref, comp_id, comp_ref, comp_ref, comp_id),
                 ).fetchall()
 
+        excluded_codes = {
+            row["valor_identificador"]
+            for row in conn.execute(
+                """
+                SELECT link.valor_identificador
+                FROM vinculos_externos link
+                LEFT JOIN produtos prod ON prod.id = link.produto_id
+                WHERE link.tipo_identificador = 'codigo_ml' AND link.confirmado = 1
+                  AND (link.fora_de_escopo = 1 OR prod.fora_de_escopo = 1);
+                """
+            )
+        }
         return [
             FullPositionSnapshot(
                 codigo_ml=r["codigo_ml"],
@@ -2448,7 +2522,7 @@ class InventoryService:
                 devolvidas_comprador=int(r["devolvidas_comprador"]),
                 produto_id=int(r["produto_id"]) if r["produto_id"] is not None else None,
             )
-            for r in rows
+            for r in rows if r["codigo_ml"] not in excluded_codes
         ]
 
     # ------------------------------------------------------------------

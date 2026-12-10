@@ -9,11 +9,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ml_inventory.adapters.mercadolivre.catalog import fetch_item_details
 from ml_inventory.adapters.mercadolivre.client import (
     MercadoLivreAPIError,
     MercadoLivreClient,
 )
 from ml_inventory.adapters.mercadolivre.credentials import MercadoLivreConfigStore
+from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_brl_cents
 from ml_inventory.application.imports import ImportService
 from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
@@ -349,12 +351,14 @@ class MercadoLivreSyncService:
 
         try:
             item_ids = self.client.list_seller_item_ids(seller_id)
-            item_details = self.client.get_items_details(item_ids) if item_ids else []
+            item_details, missing_ids = fetch_item_details(self.client, item_ids)
+            if missing_ids:
+                errors.append(f"Full: faltam detalhes de {len(missing_ids)} anúncio(s).")
             collected: dict[str, tuple[str | None, bool, str | None]] = {}
             # value = (sku_bruto, is_full_logistic, user_product_id_fallback)
             user_product_candidates: list[tuple[str, str | None]] = []
 
-            for item in item_details:
+            for item in item_details.values():
                 item_sku = _extract_item_sku(item)
                 shipping = item.get("shipping") or {}
                 item_is_full = str((shipping or {}).get("logistic_type") or "").lower() == "fulfillment"
@@ -363,7 +367,7 @@ class MercadoLivreSyncService:
                     for var in variations:
                         if not isinstance(var, dict):
                             continue
-                        var_sku = _extract_item_sku(var) or item_sku
+                        var_sku = _extract_item_sku(var)
                         inv_id = normalize_code(var.get("inventory_id"))
                         if inv_id:
                             if inv_id not in collected:
@@ -383,7 +387,7 @@ class MercadoLivreSyncService:
                             user_product_candidates.append((up_id, item_sku))
 
             entries_by_code: dict[str, FullPositionEntry] = {}
-            full_partial = False
+            full_partial = bool(missing_ids)
 
             for inv_id, (sku_bruto, is_full_item, _) in sorted(collected.items()):
                 try:
@@ -438,7 +442,7 @@ class MercadoLivreSyncService:
                     for e in entries
                 ]
                 full_hash = hashlib.sha256(
-                    json.dumps(canonical_full, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                    json.dumps([full_abrangencia.value, canonical_full], ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
                 full_report = ParsedEstoqueFullReport(
                     nome_arquivo=f"API_ML_FULL_{now_tag}",
@@ -479,7 +483,7 @@ class MercadoLivreSyncService:
         if not abertura_em:
             skipped_sales_no_abertura = True
             sales_note = (
-                "Vendas aguardando contagem inicial (configure em Conferir estoque)."
+                "Vendas aguardando contagem inicial (configure em Cadastros API ou Conferir estoque)."
             )
         else:
             try:
@@ -627,6 +631,12 @@ class MercadoLivreSyncService:
                                 data_evento_efetivo=data_evento_efetivo,
                                 despachado_em=despachado_em,
                                 observado_em=now_iso,
+                                receita_produtos_centavos=(
+                                    parse_brl_cents(oi.get("unit_price"), quantity=qty)
+                                    if (oi.get("currency_id") or ord_obj.get("currency_id")) == "BRL"
+                                    else None
+                                ),
+                                receita_fonte="API_ML",
                             )
                         )
 
@@ -643,6 +653,7 @@ class MercadoLivreSyncService:
                             r.variation_id_bruto,
                             r.data_evento_efetivo,
                             r.despachado_em,
+                            r.receita_produtos_centavos,
                         )
                         for r in sorted(parsed_rows, key=lambda x: x.chave_item_externa)
                     ]

@@ -74,6 +74,17 @@ Default data and backup folder resolution:
 
 You can also override the database file explicitly with `--db` / `CONTROLE_ESTOQUE_DB_PATH` or pass `--no-browser` when running headless.
 
+## Configurar a base pelo Mercado Livre
+
+1. Abra **Menu → Cadastros API**, conecte a conta do vendedor e clique em **Buscar catálogo**. A consulta lista os anúncios ativos e pausados, incluindo suas variações.
+2. Adicione um grupo por peça física e selecione esse grupo em cada anúncio ou variação que vende uma unidade da mesma peça. Escolha uma peça cadastrada ou informe nome e código interno para criar uma nova. Para kits, use **Cadastros** para registrar a composição e selecione o kit no grupo. Deixe combinações incertas em **Revisão**. Marque **Fora de escopo** para excluir um anúncio ou variação da análise.
+3. Ao abrir a base, informe a quantidade física em casa de cada grupo de peça e a data e hora da contagem. Salvar grava os cadastros, vínculos e abertura de uma vez. Em uma base já aberta, use **Conferir estoque** para lançar quantidades de novas peças ou ajustar saldos existentes.
+4. Use **Sincronizar Full e vendas** para atualizar a posição Full e importar as movimentações da API. Em **Pendências**, use **Reaplicar pendências de vínculo** para processar registros históricos depois de cadastrar um vínculo. A importação ODS continua em **Cadastros**, abaixo da entrada **Cadastros API**.
+
+A quantidade em casa vem da contagem física. O Full usa o `inventory_id` ou, quando esse código falta, o identificador do produto Full retornado pela API. Se a sincronização trouxer outro código, revise-o em **Pendências**. Quando faltarem anúncios na consulta, salve os identificadores de anúncio/variação disponíveis e repita **Buscar catálogo**. Use **Atualizar identificadores dos vínculos existentes** para completar SKUs e códigos Full após uma consulta completa. SKUs compartilhados entre destinos diferentes e conflitos com vínculos anteriores ficam para revisão.
+
+O fluxo foi testado com transporte HTTP simulado. A validação com uma loja real depende de uma conta conectada e das permissões da aplicação no Mercado Livre.
+
 ## Gerar o executável no Windows
 
 No Windows, instale o Python 3.11 ou mais recente e o `uv`. Abra o PowerShell na pasta do projeto e execute:

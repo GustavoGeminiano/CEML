@@ -1284,11 +1284,11 @@ def test_optional_real_xlsx_structures_import_safely(tmp_path: Path) -> None:
         assert parsed_v.pacotes_pai_ignorados >= 0
         for item in parsed_v.items:
             assert item.data_venda.endswith("-03:00") or item.data_venda.endswith("-02:00")
-            assert item.canal in (CanalLogistico.CASA, CanalLogistico.FULL)
-            assert item.estado_alvo is not None
 
         prev_v = imp.preview_xlsx_import(real_vendas)
         assert prev_v.total_itens == len(parsed_v.items)
+        unresolved = {item.chave_item_externa for item in parsed_v.items if item.canal is None or item.estado_alvo is None}
+        assert unresolved <= {p["chave_item_externa"] for p in prev_v.detalhes_pendentes}
         res_v = imp.confirm_xlsx_import(real_vendas)
         assert res_v.pendencias_abertas + res_v.novos_aplicados == len(parsed_v.items)
 
@@ -1304,3 +1304,188 @@ def test_optional_real_xlsx_structures_import_safely(tmp_path: Path) -> None:
         res_f = imp.confirm_xlsx_import(real_full, abrangencia=AbrangenciaLoteFull.COMPLETO)
         assert res_f.lote_full_id is not None
         assert len(inv.get_latest_full_positions()) == len(parsed_f.entries)
+
+
+def test_sales_charts_backfill_api_overlap_and_product_filter(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from datetime import date
+
+    from fastapi.testclient import TestClient
+
+    from ml_inventory.adapters.web.app import create_app
+    from ml_inventory.application.sales_charts import SalesChartService
+
+    db_path, inv, imp, ids = _setup_catalog(tmp_path)
+    report_path = _build_vendas_br_xlsx(
+        tmp_path / "vendas_graficos.xlsx",
+        [
+            {
+                "numero_venda": "991001",
+                "data_venda": "8 de dezembro de 2026 13:45 hs.",
+                "deposito": "Loja",
+                "estado": "Entregue",
+                "unidades": 1,
+                "sku": "SKU-PRETO-M",
+                "anuncio_id": "MLB9000001",
+                "variacao": "Cor: Preto | Tamanho: M",
+            },
+        ],
+    )
+    wb = openpyxl.load_workbook(report_path)
+    ws = wb.active
+    column = ws.max_column + 1
+    ws.cell(5, column, "Receita por produtos (BRL)")
+    ws.cell(6, column, "R$ 89,90")
+    wb.save(report_path)
+    wb.close()
+    report = parse_vendas_br_xlsx(report_path)
+    row = report.items[0]
+    assert row.receita_produtos_centavos == 8990
+
+    old_report = replace(report, items=(replace(row, receita_produtos_centavos=None, receita_fonte=None),))
+    assert imp.confirm_parsed_report(old_report).novos_aplicados == 1
+    before = inv.get_stock_balance(ids["preto_m"])
+    charts = SalesChartService(db_path)
+    start, end = date(2026, 12, 7), date(2026, 12, 9)
+    assert charts.build(start, end)["points"][1]["gross_cents"] is None
+    assert not imp.preview_parsed_report(report).ja_importado_identico
+    assert imp.confirm_parsed_report(report).atualizados_aplicados == 1
+    assert inv.get_stock_balance(ids["preto_m"]) == before
+
+    api_row = replace(row, chave_item_externa="API-formats-the-variation-differently",
+                      receita_produtos_centavos=8991, receita_fonte="API_ML")
+    imp.confirm_parsed_report(replace(report, arquivo_hash="api-overlap", items=(api_row,)))
+    result = charts.build(start, end, (ids["preto_m"],))
+    assert result["points"][1] == {"label": "08/12/2026", "units": 1, "gross_cents": 8990, "missing": 0}
+    assert result["points"][0]["units"] == 0
+    assert not charts.build(start, end, (ids["azul_g"],))["points"]
+    with TestClient(create_app(db_path), base_url="http://127.0.0.1:8765") as client:
+        page = client.get("/graficos?start=2026-12-07&end=2026-12-09")
+        assert page.status_code == 200
+        assert "Unidades vendidas" in page.text and "Faturamento bruto" in page.text
+        assert client.get("/static/sales-charts.js").status_code == 200
+        assert client.get("/graficos?start=2026-12-09&end=2026-12-07").status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("header", "has_unchanged_item"),
+    [
+        ("Venda com solicitação de alteração", False),
+        ("Pacote de 2 produtos com 1 alteração", True),
+    ],
+)
+def test_exchange_groups_and_incomplete_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], header: str, has_unchanged_item: bool
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from ml_inventory.adapters.web.app import create_app
+
+    db_path, inv, imp, ids = _setup_catalog(tmp_path)
+    parent_date = "8 de dezembro de 2026 16:00 hs."
+    original_date = "5 de dezembro de 2026 14:00 hs."
+    child = {"pacote_diversos": "Sim", "sku": "SKU-PRETO-M", "unidades": 1}
+    rows = [
+        {
+            "numero_venda": "PARENT",
+            "data_venda": parent_date,
+            "estado": header,
+            "envio_forma_entrega": "Mercado Envios Full",
+            "envio_data_a_caminho": "8 de dezembro de 2026 17:00 hs.",
+        },
+        dict(child, numero_venda="REPLACEMENT", data_venda=parent_date, estado="Troca entregue."),
+        dict(child, numero_venda="ORIGINAL", data_venda=original_date, estado="Venda entregue"),
+    ]
+    if has_unchanged_item:
+        rows.append(dict(child, numero_venda="UNCHANGED", data_venda=original_date, estado="Entregue"))
+    rows.append(dict(
+        child, numero_venda="NEXT", data_venda=parent_date,
+        estado="Entregue", deposito="Loja", envio_forma_entrega="Correios e pontos de envio",
+    ))
+    rows.append(dict(
+        child, numero_venda="CONFLICT", data_venda=parent_date,
+        estado="Entregue", deposito="Loja", envio_forma_entrega="Mercado Envios Full",
+    ))
+    path = _build_vendas_br_xlsx(tmp_path / "vendas-alteracoes.xlsx", rows)
+    with path.open("rb") as stream:
+        workbook = openpyxl.load_workbook(stream)
+    sheet = workbook.active
+    sheet["A2"] = "Não foi possível exibir alguns dados."
+    revenue_column = sheet.max_column + 1
+    sheet.cell(5, revenue_column, "Receita por produtos (BRL)")
+    sheet.cell(6, revenue_column, "R$ 200,00")
+    sheet.cell(6 + len(rows) - 2, revenue_column, "R$ 89,90")
+    workbook.save(path)
+    workbook.close()
+
+    report = parse_vendas_br_xlsx(path)
+    assert report.pacotes_pai_ignorados == 1
+    assert len(report.items) == len(rows) - 1
+    replacement, original, *remaining = report.items
+    for exchanged in (replacement, original):
+        assert exchanged.pacote_id == "PARENT"
+        assert exchanged.canal == CanalLogistico.FULL
+        assert exchanged.despachado_em is None
+        assert exchanged.requer_revisao_troca
+        assert exchanged.receita_produtos_centavos is None
+    if has_unchanged_item:
+        assert remaining[0].pacote_id == "PARENT"
+        assert remaining[0].canal == CanalLogistico.FULL
+        assert remaining[0].despachado_em is None
+        assert remaining[0].receita_produtos_centavos is None
+    next_sale, conflict = remaining[-2:]
+    assert next_sale.pacote_id is None and next_sale.canal == CanalLogistico.CASA
+    assert next_sale.receita_produtos_centavos == 8990
+    assert conflict.pacote_id is None and conflict.canal is None
+
+    assert cli_main(["preview-xlsx", "--db", str(db_path), "--xlsx", str(path)]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["pendentes"] == 3
+    assert "alguns dados não foram exibidos" in preview["avisos"][0]
+    with TestClient(create_app(db_path, run_startup_tasks=False), base_url="http://127.0.0.1:8765") as client:
+        response = client.post("/importar/previa", files={"arquivo": (path.name, path.read_bytes())})
+        assert response.status_code == 200
+        assert "alguns dados não foram exibidos" in response.text
+
+    before = inv.get_stock_balance(ids["preto_m"])
+    result = imp.confirm_xlsx_import(path)
+    assert result.avisos == report.avisos
+    assert result.pendencias_abertas == 3
+    assert result.novos_aplicados == 1 + has_unchanged_item
+    assert imp.reapply_open_pendencias().itens_aplicados == 0
+    assert inv.get_stock_balance(ids["preto_m"]) == before
+    with connect_sqlite(db_path) as conn:
+        stored = {
+            row["numero_venda"]: (row["quantidade_pedida"], row["receita_produtos_centavos"])
+            for row in conn.execute(
+                "SELECT numero_venda, quantidade_pedida, receita_produtos_centavos "
+                "FROM pedidos JOIN itens_pedido ON pedidos.id = itens_pedido.pedido_id;"
+            )
+        }
+        assert stored == ({"NEXT": (1, 8990), "UNCHANGED": (1, None)} if has_unchanged_item else {"NEXT": (1, 8990)})
+        assert conn.execute("SELECT COUNT(*) FROM pendencias WHERE tipo = 'OUTRO' AND status = 'ABERTA';").fetchone()[0] == 3
+    with pytest.raises(DuplicateError):
+        imp.confirm_xlsx_import(path)
+
+
+def test_yearless_shipping_dates_follow_historical_sale_over_new_year(tmp_path: Path) -> None:
+    db_path, inv, imp, ids = _setup_catalog(tmp_path)
+    path = _build_vendas_br_xlsx(
+        tmp_path / "vendas-ano-anterior.xlsx",
+        [{
+            "numero_venda": "PRE-ABERTURA",
+            "data_venda": "28 de dezembro de 2025 10:00 hs.",
+            "deposito": "Loja",
+            "sku": "SKU-PRETO-M",
+            "unidades": 2,
+            "estado": "Entregue",
+            "envio_data_a_caminho": "31 de dezembro | 02:37",
+            "envio_data_entrega": "2 de janeiro | 11:05",
+        }],
+    )
+    (item,) = parse_vendas_br_xlsx(path).items
+    assert item.despachado_em == "2025-12-31T02:37:00-03:00"
+    assert item.data_evento_efetivo == "2026-01-02T11:05:00-03:00"
+    before = inv.get_stock_balance(ids["preto_m"])
+    assert imp.confirm_xlsx_import(path).novos_aplicados == 1
+    assert inv.get_stock_balance(ids["preto_m"]) == before

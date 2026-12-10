@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import (
     parse_xlsx_report,
 )
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
-from ml_inventory.application.services import InventoryService
+from ml_inventory.application.services import CATALOG_API_LINK_SOURCE, InventoryService
 from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
     CanalLogistico,
@@ -678,9 +679,56 @@ class ImportService:
     # Internal Classification, Preview & Confirm Implementations
     # ------------------------------------------------------------------
 
+    def _match_sales_items(
+        self, conn: sqlite3.Connection, report: ParsedVendasBrReport
+    ) -> tuple[ParsedVendasBrRow, ...]:
+        """Reconcile a uniquely matched order line when a source formats its variation differently."""
+        counts = Counter((row.numero_venda, row.anuncio_id_bruto) for row in report.items)
+        matched = []
+        for row in report.items:
+            key = (row.numero_venda, row.anuncio_id_bruto)
+            if row.receita_fonte and row.anuncio_id_bruto and counts[key] == 1:
+                items = conn.execute(
+                    """
+                    SELECT ip.chave_item_externa, ip.sku_bruto, ip.quantidade_pedida, ip.variation_id_bruto
+                    FROM itens_pedido ip
+                    JOIN pedidos p ON p.id = ip.pedido_id
+                    WHERE p.numero_venda = ? AND ip.anuncio_id_bruto = ? LIMIT 2;
+                    """,
+                    key,
+                ).fetchall()
+                if len(items) == 1:
+                    item = items[0]
+                    same_sku = not row.sku_bruto or not item["sku_bruto"] or row.sku_bruto == item["sku_bruto"]
+                    same_variation = (
+                        not row.variation_id_bruto or not item["variation_id_bruto"]
+                        or row.variation_id_bruto == item["variation_id_bruto"]
+                    )
+                    if same_sku and same_variation and item["quantidade_pedida"] == row.quantidade_pedida:
+                        row = replace(row, chave_item_externa=item["chave_item_externa"])
+            matched.append(row)
+        return tuple(matched)
+
+    @staticmethod
+    def _existing_revenue_item(
+        conn: sqlite3.Connection, row: ParsedVendasBrRow
+    ) -> int | None:
+        if row.requer_revisao_troca or row.receita_produtos_centavos is None or row.receita_fonte is None:
+            return None
+        item = conn.execute(
+            """
+            SELECT id FROM itens_pedido
+            WHERE chave_item_externa = ? AND quantidade_pedida = ?
+              AND (receita_produtos_centavos IS NULL OR (? = 'VENDAS_BR' AND receita_fonte = 'API_ML'));
+            """,
+            (row.chave_item_externa, row.quantidade_pedida, row.receita_fonte),
+        ).fetchone()
+        return int(item["id"]) if item is not None else None
+
     def _preview_vendas_br(
         self, conn: sqlite3.Connection, report: ParsedVendasBrReport
     ) -> ImportPreviewResult:
+        rows = self._match_sales_items(conn, report)
         ja_identico = self._has_confirmed_hash(conn, TipoImportacao.VENDAS_BR, report.arquivo_hash)
         cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
         abertura_em = cfg["abertura_em"] if cfg is not None else None
@@ -694,9 +742,14 @@ class ImportService:
         }
         detalhes_pendentes: list[dict[str, object]] = []
 
-        for row in report.items:
+        backfill = 0
+        for row in rows:
             if ja_identico:
-                counts["ja_importados"] += 1
+                if self._existing_revenue_item(conn, row) is not None:
+                    counts["atualizados"] += 1
+                    backfill += 1
+                else:
+                    counts["ja_importados"] += 1
                 continue
             cls = self._classify_vendas_row(conn, row, abertura_em)
             counts[cls.bucket] += 1
@@ -716,7 +769,7 @@ class ImportService:
             tipo=TipoImportacao.VENDAS_BR,
             nome_arquivo=report.nome_arquivo,
             arquivo_hash=report.arquivo_hash,
-            ja_importado_identico=ja_identico,
+            ja_importado_identico=ja_identico and not backfill,
             data_referencia=report.data_referencia,
             periodo_inicio=report.periodo_inicio,
             periodo_fim=report.periodo_fim,
@@ -729,14 +782,46 @@ class ImportService:
             pendentes=counts["pendentes"],
             pacotes_pai_ignorados=report.pacotes_pai_ignorados,
             detalhes_pendentes=tuple(detalhes_pendentes),
+            avisos=report.avisos,
         )
 
     def _confirm_vendas_br(
         self, conn: sqlite3.Connection, report: ParsedVendasBrReport
     ) -> ImportExecutionResult:
-        if self._has_confirmed_hash(conn, TipoImportacao.VENDAS_BR, report.arquivo_hash):
-            raise DuplicateError(
-                f"Arquivo Vendas BR idêntico já importado (hash={report.arquivo_hash[:12]})."
+        rows = self._match_sales_items(conn, report)
+        existing_import = conn.execute(
+            "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
+            (report.arquivo_hash,),
+        ).fetchone()
+        if existing_import is not None:
+            updated = 0
+            for row in rows:
+                item_id = self._existing_revenue_item(conn, row)
+                if item_id is not None:
+                    updated += self.inventory._record_sale_revenue(
+                        conn, item_id, row.receita_produtos_centavos, row.receita_fonte
+                    )
+            if not updated:
+                raise DuplicateError(
+                    f"Arquivo Vendas BR idêntico já importado (hash={report.arquivo_hash[:12]})."
+                )
+            return ImportExecutionResult(
+                importacao_id=int(existing_import["id"]),
+                tipo=TipoImportacao.VENDAS_BR,
+                nome_arquivo=report.nome_arquivo,
+                arquivo_hash=report.arquivo_hash,
+                data_referencia=report.data_referencia,
+                periodo_inicio=report.periodo_inicio,
+                periodo_fim=report.periodo_fim,
+                abrangencia=None,
+                lote_full_id=None,
+                novos_aplicados=0,
+                atualizados_aplicados=updated,
+                ja_importados_ignorados=len(rows) - updated,
+                fora_escopo_registrados=0,
+                pendencias_abertas=0,
+                pacotes_pai_ignorados=report.pacotes_pai_ignorados,
+                avisos=report.avisos,
             )
 
         cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
@@ -777,10 +862,19 @@ class ImportService:
             "pendentes": 0,
         }
 
-        for row in report.items:
+        for row in rows:
             cls = self._classify_vendas_row(conn, row, abertura_em)
             counts[cls.bucket] += 1
 
+            if cls.bucket in ("ja_importados", "pendentes"):
+                item_id = self._existing_revenue_item(conn, row)
+                if item_id is not None:
+                    self.inventory._record_sale_revenue(
+                        conn, item_id, row.receita_produtos_centavos, row.receita_fonte
+                    )
+                    if cls.bucket == "ja_importados":
+                        counts["ja_importados"] -= 1
+                        counts["atualizados"] += 1
             if cls.bucket == "ja_importados":
                 continue
 
@@ -834,6 +928,7 @@ class ImportService:
             "fora_escopo_registrados": counts["fora_escopo"],
             "pendencias_abertas": counts["pendentes"],
             "pacotes_pai_ignorados": report.pacotes_pai_ignorados,
+            "avisos": report.avisos,
         }
         conn.execute(
             "UPDATE importacoes SET resumo_json = ? WHERE id = ?;",
@@ -862,6 +957,7 @@ class ImportService:
             fora_escopo_registrados=counts["fora_escopo"],
             pendencias_abertas=counts["pendentes"],
             pacotes_pai_ignorados=report.pacotes_pai_ignorados,
+            avisos=report.avisos,
         )
 
     def _preview_estoque_full(
@@ -1074,11 +1170,24 @@ class ImportService:
         ).fetchone()
         existing_id = int(existing["id"]) if existing is not None else None
 
+        if link is None and existing is not None and existing["vinculo_id"] is not None:
+            link = self.inventory._fetch_external_link(conn, int(existing["vinculo_id"]))
+            is_oos = bool(existing["fora_de_escopo"])
+
         if is_oos:
             return _VendasClassification(
                 bucket="fora_escopo",
                 link=link,
                 is_oos=True,
+                existing_item_id=existing_id,
+            )
+
+        if row.requer_revisao_troca:
+            return _VendasClassification(
+                bucket="pendentes",
+                link=link,
+                pendencia_tipo=TipoPendencia.OUTRO,
+                pendencia_reason=row.ambiguity_reason or "Troca requer conferência no Mercado Livre.",
                 existing_item_id=existing_id,
             )
 
@@ -1248,7 +1357,13 @@ class ImportService:
         self, conn: sqlite3.Connection, row: ParsedVendasBrRow
     ) -> tuple[ExternalLink | None, bool]:
         candidates: list[tuple[TipoIdentificadorExterno, str]] = []
-        if row.anuncio_id_bruto:
+        if row.variation_id_bruto:
+            val, _, _ = build_external_identifier_value(
+                TipoIdentificadorExterno.VARIATION_ID,
+                valor=row.variation_id_bruto,
+            )
+            candidates.append((TipoIdentificadorExterno.VARIATION_ID, val))
+        if row.anuncio_id_bruto and (row.variacao_bruta or not row.variation_id_bruto):
             val, _, _ = build_external_identifier_value(
                 TipoIdentificadorExterno.ANUNCIO_VARIACAO,
                 anuncio_id=row.anuncio_id_bruto,
@@ -1261,13 +1376,6 @@ class ImportService:
                 valor=row.sku_bruto,
             )
             candidates.append((TipoIdentificadorExterno.SKU_LOJA, val))
-        if row.variation_id_bruto:
-            val, _, _ = build_external_identifier_value(
-                TipoIdentificadorExterno.VARIATION_ID,
-                valor=row.variation_id_bruto,
-            )
-            candidates.append((TipoIdentificadorExterno.VARIATION_ID, val))
-
         for tipo, val in candidates:
             link_row = conn.execute(
                 """
@@ -1279,6 +1387,12 @@ class ImportService:
                 (tipo.value, val),
             ).fetchone()
             if link_row is not None:
+                if link_row["observacoes"] == CATALOG_API_LINK_SOURCE and (
+                    (tipo == TipoIdentificadorExterno.SKU_LOJA and (row.anuncio_id_bruto or row.variation_id_bruto))
+                    or (tipo == TipoIdentificadorExterno.ANUNCIO_VARIACAO and row.variation_id_bruto)
+                ):
+                    # The order identified an exact listing/variant we did not confirm.
+                    continue
                 link = self.inventory._row_to_external_link(link_row)
                 is_oos = link.fora_de_escopo
                 if link.produto_id is not None:
@@ -1484,7 +1598,9 @@ class ImportService:
         )
         return int(cur.lastrowid)
 
-    def _reapply_open_pendencias_in_conn(self, conn: sqlite3.Connection) -> ReapplyResult:
+    def _reapply_open_pendencias_in_conn(
+        self, conn: sqlite3.Connection, *, exclusions_only: bool = False,
+    ) -> ReapplyResult:
         now = _now_iso()
         cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
         abertura_em = cfg["abertura_em"] if cfg is not None else None
@@ -1513,7 +1629,7 @@ class ImportService:
             if origin == TipoImportacao.ESTOQUE_FULL.value:
                 code_ml = normalize_code(payload.get("codigo_ml") or p_row["codigo_ml_bruto"])
                 link, is_oos = self._resolve_link_for_full_code(conn, code_ml)
-                if link is None:
+                if link is None or (exclusions_only and not is_oos):
                     ainda_abertas += 1
                     continue
                 if not is_oos and link.produto_id is not None:
@@ -1549,6 +1665,9 @@ class ImportService:
             if origin == TipoImportacao.VENDAS_BR.value:
                 parsed_row = self._vendas_row_from_payload(payload)
                 cls = self._classify_vendas_row(conn, parsed_row, abertura_em)
+                if exclusions_only and not cls.is_oos:
+                    ainda_abertas += 1
+                    continue
                 if cls.bucket == "pendentes":
                     if cls.pendencia_tipo == TipoPendencia.VINCULO_PRODUTO:
                         ainda_abertas += 1
@@ -1588,7 +1707,7 @@ class ImportService:
 
                 assert cls.link is not None
                 item_id = cls.existing_item_id
-                if cls.bucket != "ja_importados" and (
+                if not exclusions_only and cls.bucket != "ja_importados" and (
                     not cls.is_oos or self._can_record_excluded_vendas_row(parsed_row)
                 ):
                     assert parsed_row.canal is not None
@@ -1742,6 +1861,9 @@ class ImportService:
             "data_evento_efetivo": row.data_evento_efetivo,
             "despachado_em": row.despachado_em,
             "observado_em": row.observado_em,
+            "receita_produtos_centavos": row.receita_produtos_centavos,
+            "receita_fonte": row.receita_fonte,
+            "requer_revisao_troca": row.requer_revisao_troca,
         }
 
     @staticmethod
@@ -1771,6 +1893,9 @@ class ImportService:
             data_evento_efetivo=payload.get("data_evento_efetivo"),
             despachado_em=payload.get("despachado_em"),
             observado_em=payload.get("observado_em"),
+            receita_produtos_centavos=payload.get("receita_produtos_centavos"),
+            receita_fonte=payload.get("receita_fonte"),
+            requer_revisao_troca=bool(payload.get("requer_revisao_troca")),
         )
 
     def _merge_vendas_payload_monotonically(
@@ -1796,6 +1921,11 @@ class ImportService:
             except StateTransitionError:
                 chosen = new_row
         merged = self._vendas_row_to_payload(chosen)
+        money_row = new_row if new_row.receita_produtos_centavos is not None else old_row
+        if old_row.receita_fonte == "VENDAS_BR" and old_row.receita_produtos_centavos is not None:
+            money_row = old_row
+        merged["receita_produtos_centavos"] = money_row.receita_produtos_centavos
+        merged["receita_fonte"] = money_row.receita_fonte
         merged["dispatch_evidence"] = bool(old_row.dispatch_evidence or new_row.dispatch_evidence)
         merged["return_evidence"] = bool(old_row.return_evidence or new_row.return_evidence)
         if not merged.get("data_evento_efetivo"):
@@ -1839,6 +1969,8 @@ class ImportService:
             confirmacao_manual=confirmacao_manual,
             despachado_em=row.despachado_em,
             observado_em=row.observado_em,
+            receita_produtos_centavos=row.receita_produtos_centavos,
+            receita_fonte=row.receita_fonte,
         )
 
     @staticmethod

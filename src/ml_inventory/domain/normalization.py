@@ -44,7 +44,7 @@ _PT_MONTHS: dict[str, int] = {
 _PT_FULL_DT_RE = re.compile(
     r"(?P<day>\d{1,2})\s+de\s+(?P<month>[a-z]+)"
     r"(?:\s+de\s+(?P<year>\d{4}))?"
-    r"(?:\s*,?\s*(?:as\s+)?(?P<hour>\d{1,2})\s*(?:h|:)\s*(?P<minute>\d{2})(?:\s*(?:h|hs)\.?)?)?",
+    r"(?:\s*[,|]?\s*(?:as\s+)?(?P<hour>\d{1,2})\s*(?:h|:)\s*(?P<minute>\d{2})(?:\s*(?:h|hs)\.?)?)?",
     re.IGNORECASE,
 )
 
@@ -206,6 +206,42 @@ def format_portuguese_datetime_sao_paulo(
         reference_now=reference_now,
         field_name=field_name,
     ).isoformat()
+
+
+def parse_portuguese_sale_event(
+    value: datetime | date | str,
+    *,
+    sale_at: datetime,
+    observed_at: datetime | None,
+    field_name: str,
+) -> datetime | None:
+    """Resolve a yearless logistics date only when the sale and export bound it to one year."""
+    match = None
+    if isinstance(value, str):
+        match = _PT_FULL_DT_RE.search(strip_accents(normalize_whitespace(value)).casefold())
+    if match is None or match.group("year") is not None:
+        return parse_portuguese_datetime_sao_paulo(value, field_name=field_name)
+
+    sale_day = sale_at.date()
+    observed_day = (observed_at or datetime.now(SAO_PAULO_TZ)).date()
+    month = _PT_MONTHS.get(match.group("month"), 0)
+    day = int(match.group("day"))
+    hour = int(match.group("hour") or "0")
+    minute = int(match.group("minute") or "0")
+    try:
+        datetime(2000, month, day, hour, minute)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid date components in {field_name}.") from exc
+
+    candidates = []
+    for year in range(sale_day.year, observed_day.year + 1):
+        try:
+            event = datetime(year, month, day, hour, minute, tzinfo=SAO_PAULO_TZ)
+        except ValueError:
+            continue  # February 29 in a non-leap year
+        if sale_day <= event.date() <= observed_day:
+            candidates.append(event)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def build_external_identifier_value(

@@ -591,6 +591,10 @@ tr.row-alert {
   margin-bottom: 12px;
 }
 
+#catalog-groups [data-new-product][hidden] {
+  display: none;
+}
+
 .form-group label {
   display: block;
   font-weight: 600;
@@ -861,3 +865,12 @@ textarea:focus {
     justify-content: flex-end;
   }
 }
+
+.sales-chart { width: 100%; overflow-x: auto; }
+.sales-chart svg { display: block; width: 100%; min-width: 320px; height: auto; }
+#chart-products { min-width: 200px; max-width: 100%; }
+.sales-chart text { fill: currentColor; font-size: 14px; }
+.sales-chart .chart-grid { stroke: currentColor; opacity: .18; }
+.sales-chart .chart-line { fill: none; stroke: #2563eb; stroke-width: 3px; }
+.sales-chart .chart-point { fill: #2563eb; }
+.chart-ranking-bar:not([hidden]) { display: block; width: 100%; max-width: 14rem; }

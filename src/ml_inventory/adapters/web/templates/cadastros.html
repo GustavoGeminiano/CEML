@@ -7,6 +7,22 @@
   </div>
 </div>
 
+<section class="card">
+  <h2>Configurar pelo catálogo do Mercado Livre</h2>
+  <p>Escolha os anúncios e agrupe os que correspondem à mesma peça.</p>
+  <p><a href="/cadastros/api" class="btn btn-primary">Abrir Cadastros API</a></p>
+  <details>
+    <summary>Cadastrar calças pela planilha ODS</summary>
+    <p>O aplicativo cria as calças com cor e tamanho reconhecidos na aba de estoque.</p>
+    <form method="post" action="/cadastros/automatico" enctype="multipart/form-data">
+      <label for="catalogo-ods">Planilha de estoque</label>
+      <input id="catalogo-ods" type="file" name="arquivo" accept=".ods" required>
+      <button type="submit" class="btn">Cadastrar pela planilha</button>
+    </form>
+    <p>Configure a abertura em <a href="/contagem#abertura">Conferir estoque</a>.</p>
+  </details>
+</section>
+
 <div class="grid-2">
   <section class="card" id="novo-produto">
     <h2>Cadastrar peça física</h2>

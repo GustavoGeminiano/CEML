@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from ml_inventory.domain.normalization import (
     normalize_code,
     normalize_variation,
     normalize_whitespace,
+    parse_portuguese_sale_event,
     strip_accents,
 )
 from ml_inventory.domain.rules import (
@@ -58,7 +60,19 @@ FULL_RESUMO_REQUIRED_HEADERS: tuple[str, ...] = (
     "Temporariamente não aptas para venda",
 )
 
-_PACKAGE_HEADER_RE = re.compile(r"^pacote\s+de\s+(\d+)\s+produtos?$", re.IGNORECASE)
+_PACKAGE_HEADER_RE = re.compile(
+    r"^pacote\s+de\s+(\d+)\s+produtos?(?:\s+com\s+(\d+)\s+altera(?:cao|coes))?$"
+)
+_EXCHANGE_HEADER = "venda com solicitacao de alteracao"
+_INCOMPLETE_EXPORT_MARKER = "nao foi possivel exibir alguns dados"
+_INCOMPLETE_EXPORT_WARNING = (
+    "O Mercado Livre informou que alguns dados não foram exibidos. "
+    "Gere novamente a planilha de vendas para conferir a cobertura do período."
+)
+_EXCHANGE_REVIEW_REASON = (
+    "Troca requer conferência no Mercado Livre. Confira a venda original, "
+    "o envio da substituição e o destino da devolução antes de registrar as unidades."
+)
 _VENDAS_REPORT_DATE_RE = re.compile(r"status\s+das\s+suas\s+vendas\s+em\s+(.+)$", re.IGNORECASE)
 _FULL_UPDATED_DATE_RE = re.compile(r"atualizado\s+em\s+(.+)$", re.IGNORECASE)
 
@@ -101,7 +115,31 @@ class _PackageContext:
     canal: CanalLogistico | None
     shipped_iso: str | None
     delivered_iso: str | None
-    remaining: int | None
+    remaining: int
+    exchange_rows_remaining: int = 0
+    has_exchanges: bool = False
+    original_sale_date: str | None = None
+
+    def accepts(
+        self, *, flag: bool | None, sale_date: str, status: str, has_own_logistics: bool
+    ) -> bool:
+        if flag is False:
+            return False
+        if self.exchange_rows_remaining:
+            if flag is not True:
+                return False
+            if self.exchange_rows_remaining % 2 == 0:
+                return status.startswith("troca") and (
+                    sale_date == self.data_venda or (self.original_sale_date is not None and not has_own_logistics)
+                )
+            return sale_date <= self.data_venda and (
+                status.startswith("troca") or (not has_own_logistics and status.startswith(("devol", "venda entregue")))
+            )
+
+        anchor = self.original_sale_date or self.data_venda
+        # Sales inside a package can straddle a minute in the export.
+        distance = abs(datetime.fromisoformat(sale_date) - datetime.fromisoformat(anchor))
+        return distance.total_seconds() <= 60 and (flag is True or not has_own_logistics)
 
 
 def _header_token(cell: Any) -> str:
@@ -314,6 +352,22 @@ def _find_vendas_br_header_row(rows: list[list[Any]]) -> int:
     raise SpreadsheetParseError("Cabeçalho obrigatório do relatório Vendas BR não encontrado.")
 
 
+def parse_brl_cents(value: Any, *, quantity: int = 1) -> int | None:
+    """Convert a BRL amount to exact cents, leaving missing or invalid values unknown."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).replace("R$", "").strip()
+    if "," in raw:
+        raw = raw.replace(".", "").replace(",", ".")
+    try:
+        cents = Decimal(raw) * quantity * 100
+        if cents.is_finite() and 0 <= cents <= 2**63 - 1 and cents == cents.to_integral_value():
+            return int(cents)
+    except InvalidOperation:
+        pass
+    return None
+
+
 def _map_vendas_br_columns(rows: list[list[Any]], header_idx: int) -> dict[str, int]:
     header_row = rows[header_idx]
     group_row = rows[header_idx - 1] if header_idx > 0 else []
@@ -355,6 +409,8 @@ def _map_vendas_br_columns(rows: list[list[Any]], header_idx: int) -> dict[str, 
             col_map.setdefault("estado", col_idx)
         elif tok_fold == "descricao do status":
             col_map["descricao_status"] = col_idx
+        elif tok_fold == "receita por produtos (brl)":
+            col_map["receita_produtos"] = col_idx
         elif tok_fold == "pacote de diversos produtos":
             col_map["pacote_diversos"] = col_idx
         elif tok_fold == "pertence a um kit":
@@ -433,12 +489,19 @@ def _optional_date_iso(
     reference_now: datetime | None,
     field_name: str,
     row_num: int,
+    sale_at: datetime | None = None,
+    observed_at: datetime | None = None,
 ) -> str | None:
     if cell is None:
         return None
     if isinstance(cell, str) and not normalize_whitespace(cell):
         return None
     try:
+        if sale_at is not None:
+            event = parse_portuguese_sale_event(
+                cell, sale_at=sale_at, observed_at=observed_at or reference_now, field_name=field_name
+            )
+            return event.isoformat() if event is not None else None
         return format_portuguese_datetime_sao_paulo(
             cell,
             default_year=default_year,
@@ -478,10 +541,21 @@ def _parse_vendas_br_sheet(
     header_idx = _find_vendas_br_header_row(rows)
     col_map = _map_vendas_br_columns(rows, header_idx)
     data_referencia = _extract_vendas_report_timestamp(rows, header_idx, reference_now)
+    avisos = (
+        (_INCOMPLETE_EXPORT_WARNING,)
+        if any(
+            _INCOMPLETE_EXPORT_MARKER in strip_accents(_clean_text(cell)).casefold()
+            for row in rows[:header_idx]
+            for cell in row
+        )
+        else ()
+    )
 
     default_year: int | None = None
+    observed_at = None
     if data_referencia is not None:
-        default_year = datetime.fromisoformat(data_referencia).year
+        observed_at = datetime.fromisoformat(data_referencia)
+        default_year = observed_at.year
 
     items: list[ParsedVendasBrRow] = []
     active_package: _PackageContext | None = None
@@ -522,6 +596,7 @@ def _parse_vendas_br_sheet(
         )
         if data_venda_iso is None:
             raise SpreadsheetParseError(f"Linha {idx}: 'Data de venda' ausente.")
+        sale_at = datetime.fromisoformat(data_venda_iso)
 
         shipped_iso = _optional_date_iso(
             _cell_at(row, col_map.get("envio_data_a_caminho")),
@@ -529,6 +604,8 @@ def _parse_vendas_br_sheet(
             reference_now=reference_now,
             field_name="Envios.Data a caminho",
             row_num=idx,
+            sale_at=sale_at,
+            observed_at=observed_at,
         )
         delivered_iso = _optional_date_iso(
             _cell_at(row, col_map.get("envio_data_entrega")),
@@ -536,18 +613,22 @@ def _parse_vendas_br_sheet(
             reference_now=reference_now,
             field_name="Envios.Data de entrega",
             row_num=idx,
+            sale_at=sale_at,
+            observed_at=observed_at,
         )
 
-        # Detect parent package wrapper row ("Pacote de N produtos") and inherit its logistics
         estado_fold = strip_accents(estado_raw).casefold()
         pkg_match = _PACKAGE_HEADER_RE.match(estado_fold)
-        is_parent_pkg = bool(pkg_match) or (
-            not sku_raw
-            and not anuncio_raw
-            and _clean_text(unidades_cell) == ""
-            and estado_fold.startswith("pacote de ")
+        is_parent_pkg = (
+            not (sku_raw or anuncio_raw)
+            and not _clean_text(unidades_cell)
+            and (pkg_match is not None or estado_fold == _EXCHANGE_HEADER)
         )
         if is_parent_pkg:
+            if pkg_match is None:
+                products, exchanges = 1, 1
+            else:
+                products, exchanges = int(pkg_match[1]), int(pkg_match[2] or "0")
             parent_canal = classify_vendas_br_channel(
                 deposito=deposito_raw,
                 forma_entrega=forma_raw,
@@ -559,36 +640,45 @@ def _parse_vendas_br_sheet(
                 canal=parent_canal,
                 shipped_iso=shipped_iso,
                 delivered_iso=delivered_iso,
-                remaining=int(pkg_match.group(1)) if pkg_match else None,
+                remaining=products + exchanges,
+                exchange_rows_remaining=2 * exchanges,
+                has_exchanges=exchanges > 0,
             )
             pacotes_pai_ignorados += 1
             continue
 
-        # Determine if this item row inherits from an active parent package row
         inherited_channel: CanalLogistico | None = None
         pacote_id: str | None = None
         eh_pacote = pkg_flag is True
+        review_exchange = estado_fold.startswith("troca") or estado_fold == _EXCHANGE_HEADER
 
         if active_package is not None:
-            can_consume = active_package.remaining is None or active_package.remaining > 0
-            matches_pkg = pkg_flag is True or (
-                pkg_flag is None
-                and data_venda_iso == active_package.data_venda
-                and not deposito_raw
-                and not forma_raw
+            has_own_logistics = bool(deposito_raw or forma_raw)
+            matches_pkg = active_package.accepts(
+                flag=pkg_flag,
+                sale_date=data_venda_iso,
+                status=estado_fold,
+                has_own_logistics=has_own_logistics,
             )
-            if can_consume and matches_pkg:
+            if matches_pkg:
                 pacote_id = active_package.pacote_id
                 eh_pacote = True
                 inherited_channel = active_package.canal
-                if shipped_iso is None:
-                    shipped_iso = active_package.shipped_iso
-                if delivered_iso is None:
-                    delivered_iso = active_package.delivered_iso
-                if active_package.remaining is not None:
-                    active_package.remaining -= 1
-                    if active_package.remaining <= 0:
-                        active_package = None
+                if active_package.exchange_rows_remaining:
+                    review_exchange = True
+                    active_package.exchange_rows_remaining -= 1
+                    if active_package.exchange_rows_remaining % 2 == 0:
+                        active_package.original_sale_date = data_venda_iso
+                if (
+                    not active_package.has_exchanges
+                    and not has_own_logistics
+                    and "cancelad" not in estado_fold
+                ):
+                    shipped_iso = shipped_iso or active_package.shipped_iso
+                    delivered_iso = delivered_iso or active_package.delivered_iso
+                active_package.remaining -= 1
+                if active_package.remaining <= 0:
+                    active_package = None
             else:
                 active_package = None
 
@@ -620,6 +710,8 @@ def _parse_vendas_br_sheet(
             reference_now=reference_now,
             field_name="Devoluções.Data a caminho",
             row_num=idx,
+            sale_at=sale_at,
+            observed_at=observed_at,
         )
         dev_ent_iso = _optional_date_iso(
             _cell_at(row, col_map.get("dev_data_entrega")),
@@ -627,6 +719,8 @@ def _parse_vendas_br_sheet(
             reference_now=reference_now,
             field_name="Devoluções.Data de entrega",
             row_num=idx,
+            sale_at=sale_at,
+            observed_at=observed_at,
         )
         dev_rev_iso = _optional_date_iso(
             _cell_at(row, col_map.get("dev_data_revisao")),
@@ -634,6 +728,8 @@ def _parse_vendas_br_sheet(
             reference_now=reference_now,
             field_name="Devoluções.Data de revisão",
             row_num=idx,
+            sale_at=sale_at,
+            observed_at=observed_at,
         )
         dev_revisado = _clean_text(_cell_at(row, col_map.get("dev_revisado")))
         dev_resultado = _clean_text(_cell_at(row, col_map.get("dev_resultado")))
@@ -689,9 +785,9 @@ def _parse_vendas_br_sheet(
                 data_venda=data_venda_iso,
                 canal=canal,
                 quantidade_pedida=unidades,
-                estado_alvo=status_cls.target_state,
-                is_ambiguous_status=status_cls.is_ambiguous,
-                ambiguity_reason=status_cls.ambiguity_reason,
+                estado_alvo=status_cls.target_state if not review_exchange else None,
+                is_ambiguous_status=status_cls.is_ambiguous or review_exchange,
+                ambiguity_reason=_EXCHANGE_REVIEW_REASON if review_exchange else status_cls.ambiguity_reason,
                 dispatch_evidence=status_cls.dispatch_evidence,
                 return_evidence=status_cls.return_evidence,
                 pacote_id=pacote_id,
@@ -707,6 +803,9 @@ def _parse_vendas_br_sheet(
                 data_evento_efetivo=data_evento_efetivo,
                 despachado_em=shipped_iso,
                 observado_em=data_referencia,
+                receita_produtos_centavos=parse_brl_cents(_cell_at(row, col_map.get("receita_produtos"))),
+                receita_fonte="VENDAS_BR",
+                requer_revisao_troca=review_exchange,
             )
         )
 
@@ -719,6 +818,7 @@ def _parse_vendas_br_sheet(
         total_linhas_lidas=total_linhas_lidas,
         pacotes_pai_ignorados=pacotes_pai_ignorados,
         items=tuple(items),
+        avisos=avisos,
     )
 
 

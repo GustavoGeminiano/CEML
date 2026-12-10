@@ -104,6 +104,7 @@ class MercadoLivreClient:
         self.store = store
         self.timeout = timeout
         self._http_request: HttpTransport = http_request or self._default_http_request
+        self._items_bulk_path = "/items/bulk"
 
     def _default_http_request(
         self,
@@ -371,45 +372,85 @@ class MercadoLivreClient:
 
     def list_seller_item_ids(self, seller_id: str) -> list[str]:
         """List active and paused listing IDs (`MLB...`) for the seller."""
-        seen: set[str] = set()
-        ordered: list[str] = []
+        path = f"/users/{seller_id}/items/search"
+        ordered: dict[str, None] = {}
+        limit = 50
         for status in ("active", "paused"):
             offset = 0
-            limit = 50
             while True:
                 page = self._api_get_json(
-                    f"/users/{seller_id}/items/search",
+                    path,
                     params={"status": status, "limit": limit, "offset": offset},
                 )
-                results = page.get("results") if isinstance(page, dict) else None
-                if not isinstance(results, list) or not results:
+                results = self._seller_item_results(page)
+                paging = page.get("paging") or {}
+                raw_total = paging.get("total") if isinstance(paging, dict) else None
+                total = int(raw_total) if raw_total is not None else None
+                if offset == 0 and total is not None and total > 1000:
+                    ordered.update(dict.fromkeys(self._scan_seller_item_ids(path, status, limit)))
                     break
-                for item_id in results:
-                    s_id = str(item_id).strip()
-                    if s_id and s_id not in seen:
-                        seen.add(s_id)
-                        ordered.append(s_id)
-                paging = page.get("paging") if isinstance(page, dict) else {}
-                total = int((paging or {}).get("total") or 0)
+                if not results:
+                    if total is not None and offset < total:
+                        raise MercadoLivreAPIError("A paginação do catálogo terminou antes do total informado.")
+                    break
+                ordered.update(dict.fromkeys(results))
                 offset += len(results)
-                if offset >= total or len(results) < limit:
+                has_more = offset < total if total is not None else len(results) == limit
+                if not has_more:
                     break
-        return ordered
+        return list(ordered)
+
+    @staticmethod
+    def _seller_item_results(page: Any) -> list[str]:
+        results = page.get("results") if isinstance(page, dict) else None
+        if not isinstance(results, list) or any(not isinstance(item, str) or not item.strip() for item in results):
+            raise MercadoLivreAPIError("Formato inesperado na busca de anúncios do vendedor.")
+        return [item.strip() for item in results]
+
+    def _scan_seller_item_ids(self, path: str, status: str, limit: int) -> list[str]:
+        scanned: dict[str, None] = {}
+        params = {"status": status, "limit": str(limit), "search_type": "scan"}
+        while True:
+            page = self._api_get_json(path, params=params)
+            if page is None or (isinstance(page, dict) and "results" in page and page["results"] is None):
+                break
+            results = self._seller_item_results(page)
+            if not results:
+                break
+            scroll_id = page.get("scroll_id") or params.get("scroll_id")
+            if not scroll_id or all(item in scanned for item in results):
+                raise MercadoLivreAPIError("A busca de anúncios por cursor ficou incompleta.")
+            scanned.update(dict.fromkeys(results))
+            params["scroll_id"] = scroll_id
+        return list(scanned)
 
     def get_items_details(self, item_ids: list[str]) -> list[dict[str, Any]]:
-        """Batch-fetch item payloads in chunks of 20 (`GET /items?ids=...`)."""
+        """Batch-fetch item payloads in chunks of 20."""
         details: list[dict[str, Any]] = []
         for start in range(0, len(item_ids), 20):
             chunk = item_ids[start : start + 20]
             if not chunk:
                 continue
-            resp = self._api_get_json("/items", params={"ids": ",".join(chunk)})
+            params = {"ids": ",".join(chunk)}
+            try:
+                resp = self._api_get_json(self._items_bulk_path, params=params)
+            except MercadoLivreAPIError as exc:
+                if self._items_bulk_path == "/items" or exc.status_code not in (404, 405, 410):
+                    raise
+                self._items_bulk_path = "/items"
+                resp = self._api_get_json(self._items_bulk_path, params=params)
             if not isinstance(resp, list):
                 continue
             for entry in resp:
-                if isinstance(entry, dict) and entry.get("code") == 200 and isinstance(entry.get("body"), dict):
-                    details.append(entry["body"])
-                elif isinstance(entry, dict) and "id" in entry and "code" not in entry:
+                if not isinstance(entry, dict):
+                    continue
+                status = entry.get("status_code", entry.get("code"))
+                if status == 200 and isinstance(entry.get("body"), dict):
+                    body = entry["body"]
+                    if "id" not in body and entry.get("id"):
+                        body = {**body, "id": entry["id"]}
+                    details.append(body)
+                elif status is None and "id" in entry:
                     details.append(entry)
         return details
 

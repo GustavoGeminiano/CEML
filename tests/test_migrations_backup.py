@@ -146,9 +146,9 @@ def test_incremental_v1_to_v2_migration_preserves_data_and_creates_backup(tmp_pa
     assert svc.get_stock_balance(prod.id).fisico == 10
     assert svc.get_config()["modo_base"] == "REAL"
 
-    res_v5 = migrate_database(db_path)
+    res_v5 = migrate_database(db_path, target_version=5)
     assert res_v5.previous_version == 4
-    assert res_v5.current_version == LATEST_SCHEMA_VERSION == 5
+    assert res_v5.current_version == 5
     assert res_v5.applied_versions == (5,)
     assert res_v5.backup_path is not None and res_v5.backup_path.exists()
     assert svc.get_stock_balance(prod.id).fisico == 10

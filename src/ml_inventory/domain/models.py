@@ -151,6 +151,8 @@ class OrderItemInput:
     confirmacao_manual: bool = False
     despachado_em: str | None = None
     observado_em: str | None = None
+    receita_produtos_centavos: int | None = None
+    receita_fonte: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,11 +255,14 @@ class ParsedVendasBrRow:
     data_evento_efetivo: str | None = None
     despachado_em: str | None = None
     observado_em: str | None = None
+    receita_produtos_centavos: int | None = None
+    receita_fonte: str | None = None
+    requer_revisao_troca: bool = False
 
 
 @dataclass(frozen=True)
 class ParsedVendasBrReport:
-    """Complete sanitized parse result for a `Vendas BR` XLSX file."""
+    """Sanitized parse result for a `Vendas BR` XLSX file."""
 
     nome_arquivo: str
     arquivo_hash: str
@@ -267,6 +272,7 @@ class ParsedVendasBrReport:
     total_linhas_lidas: int
     pacotes_pai_ignorados: int
     items: tuple[ParsedVendasBrRow, ...]
+    avisos: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -300,6 +306,7 @@ class ImportPreviewResult:
     pendentes: int
     pacotes_pai_ignorados: int = 0
     detalhes_pendentes: tuple[dict[str, object], ...] = ()
+    avisos: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -322,6 +329,7 @@ class ImportExecutionResult:
     pendencias_abertas: int
     pacotes_pai_ignorados: int = 0
     sugestoes_recebimento_full: tuple[dict[str, object], ...] = ()
+    avisos: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ from ml_inventory.domain.enums import (
     TipoMovimentacao,
     TipoRetorno,
 )
+from ml_inventory.domain.errors import ValidationError
 from ml_inventory.domain.forecasting import (
     CalendarProfile,
     DailyDemandPoint,
@@ -201,6 +202,75 @@ class ReplenishmentService:
 
     def _connect(self) -> sqlite3.Connection:
         return connect_sqlite(self.db_path)
+
+    def load_backtest_series(
+        self, *, start_date: date, end_date: date
+    ) -> tuple[SkuForecastInput, ...]:
+        """Load point-in-time availability and reconstructed net sales for an explicit period."""
+        if start_date > end_date:
+            raise ValidationError("A data inicial deve ser anterior ou igual à data final.")
+        database = Path(self.db_path).resolve()
+        if not database.is_file():
+            raise ValidationError(f"Banco de estoque não encontrado: {database}")
+        conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN;")
+            availability = self._build_daily_availability_in_conn(
+                conn, start_date=start_date, end_date=end_date
+            )
+            demand = self._extract_daily_demand_in_conn(
+                conn, start_date=start_date, end_date=end_date
+            )
+            sales = {(row.produto_id, row.data, row.canal): row for row in demand}
+            full_products = {row.produto_id for row in demand if row.canal == CanalLogistico.FULL}
+            full_products.update(
+                {
+                    row["produto_id"]
+                    for row in conn.execute(
+                        """
+                        SELECT DISTINCT produto_id FROM vinculos_externos
+                        WHERE tipo_identificador = 'codigo_ml' AND confirmado = 1
+                          AND fora_de_escopo = 0 AND produto_id IS NOT NULL;
+                        """
+                    )
+                }
+            )
+            inputs = []
+            for product_id, days in availability.items():
+                product = self.inventory._fetch_product(conn, product_id)
+                points = []
+                for day in days:
+                    casa = sales.get((product_id, day.data, CanalLogistico.CASA))
+                    full = sales.get((product_id, day.data, CanalLogistico.FULL))
+                    points.append(
+                        DailyDemandPoint(
+                            data=day.data,
+                            demanda_casa=casa.demanda_liquida if casa else 0,
+                            demanda_full=full.demanda_liquida if full else 0,
+                            status_casa=day.status_casa,
+                            status_full=day.status_full,
+                            demanda_pre_corte=(casa.demanda_pre_corte if casa else 0)
+                            + (full.demanda_pre_corte if full else 0),
+                        )
+                    )
+                inputs.append(
+                    SkuForecastInput(
+                        produto_id=product.id,
+                        codigo_interno=product.codigo_interno,
+                        nome=product.nome,
+                        modelo=product.modelo,
+                        cor=product.cor,
+                        tamanho=product.tamanho,
+                        has_full_channel=product_id in full_products or any(
+                            day.status_full != StatusDisponibilidade.DESCONHECIDO for day in days
+                        ),
+                        daily_points=tuple(points),
+                    )
+                )
+            return tuple(inputs)
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # Daily Demand Extractor & Availability Series

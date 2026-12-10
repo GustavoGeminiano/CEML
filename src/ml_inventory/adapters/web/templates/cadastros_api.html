@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Cadastros API</h1>
+    <p class="subtitle">Organize os anúncios do Mercado Livre por peça física para configurar o estoque.</p>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Catálogo do Mercado Livre</h2>
+  {% if not ml_connected %}
+  <a href="/integracoes/mercadolivre" class="btn btn-primary">Conectar Mercado Livre</a>
+  {% else %}
+  <form method="post" action="/cadastros/api/buscar">
+    <button type="submit" class="btn btn-primary">Buscar catálogo</button>
+  </form>
+  {% endif %}
+  <p><a href="/cadastros">Cadastros manuais, kits e planilha ODS</a></p>
+</section>
+
+{% if abertura_em %}
+<section class="card">
+  <p>Abertura em {{ abertura_em | fmt_dt }}. Os vínculos podem ser atualizados aqui. Para lançar ou ajustar quantidades, use <a href="/contagem">Conferir estoque</a>.</p>
+  {% if ml_connected %}
+  <form method="post" action="/integracoes/mercadolivre/sincronizar">
+    <input type="hidden" name="redirect_to" value="/cadastros/api">
+    <button type="submit" class="btn">Sincronizar Full e vendas</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if catalog %}
+  {% if catalog.failed_item_ids %}
+  <div class="alert alert-warning" role="alert">
+    Detalhes indisponíveis para {{ catalog.failed_item_ids|length }} anúncio(s).
+    Os SKUs e códigos Full consultados ficam para revisão até uma busca completa.
+    <details>
+      <summary>Ver anúncios indisponíveis</summary>
+      <p>{{ catalog.failed_item_ids|join(', ') }}</p>
+    </details>
+  </div>
+  {% endif %}
+  {% if catalog.rows %}
+  <script src="/static/catalog-setup.js" defer></script>
+  <script type="application/json" id="catalog-submitted">{{ submitted|tojson }}</script>
+  <noscript><p class="alert alert-warning">Ative o JavaScript para agrupar anúncios.</p></noscript>
+  <form method="post" action="/cadastros/api/salvar" id="catalog-form">
+    <input type="hidden" name="token" value="{{ catalog_token }}">
+    <input type="hidden" name="selecao">
+    <section class="card">
+      <h2>Grupos de peças e kits</h2>
+      <p>Crie um grupo para cada peça física e associe todos os anúncios que vendem uma unidade dessa peça. Para kits, selecione um kit com composição cadastrada ou deixe o anúncio em revisão.</p>
+      {% if not abertura_em %}
+      <p>Informe o total físico em casa uma vez por peça, incluindo unidades reservadas que ainda estão em casa. As quantidades do Full vêm da sincronização.</p>
+      {% endif %}
+      <div id="catalog-groups"></div>
+      <button type="button" class="btn" id="catalog-add-group">Adicionar grupo</button>
+    </section>
+    <section class="card">
+      <h2>Anúncios e variações ({{ catalog.rows|length }})</h2>
+      <p>Associe os relevantes a um grupo, marque os que deseja excluir como Fora de escopo e deixe os incertos em Revisão.</p>
+      <div class="form-group">
+        <label for="catalog-filter">Filtrar por título, anúncio, variação ou SKU</label>
+        <input type="search" id="catalog-filter">
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Anúncio e variação</th><th>Identificadores</th><th>Destino</th></tr></thead>
+          <tbody>
+          {% for row in catalog.rows %}
+            {% set linked = known.get(loop.index0) %}
+            <tr data-catalog-row>
+              <td>
+                <strong>{{ row.title or row.item_id }}</strong>
+                {% if row.kit_hint %}<span class="badge badge-warn">Possível kit</span>{% endif %}
+                <div>{{ row.item_id }}{% if row.variation_id %} · Variação {{ row.variation_id }}{% endif %}</div>
+                {% if row.description %}<div class="muted">{{ row.description }}</div>{% endif %}
+                {% if row.status == 'paused' %}<div class="muted">Pausado</div>{% endif %}
+              </td>
+              <td>
+                {% if row.sku %}<div>SKU {{ row.sku }}</div>{% endif %}
+                {% if row.codigo_ml %}<div>Full {{ row.codigo_ml }}</div>
+                {% elif row.full_fallback_id %}<div>Produto Full {{ row.full_fallback_id }}</div>{% endif %}
+                {% if not row.sku and not row.codigo_ml and not row.full_fallback_id %}—{% endif %}
+              </td>
+              <td>
+                {% set target_product = registered_by_id.get(linked.produto_id) if linked else none %}
+                {% if linked and (abertura_em or linked.fora_de_escopo) %}
+                  {% if linked.fora_de_escopo %}Fora de escopo{% elif target_product %}{{ target_product.codigo_interno }} · {{ target_product.nome }}{% else %}Vínculo cadastrado{% endif %}
+                {% else %}
+                {% if linked %}<div class="muted">Vínculo cadastrado{% if target_product %} com {{ target_product.codigo_interno }}{% endif %}. Selecione a peça correspondente.</div>{% endif %}
+                <select data-catalog-assignment="{{ loop.index0 }}"
+                        aria-label="Destino de {{ row.item_id }}{% if row.variation_id %}, variação {{ row.variation_id }}{% endif %}">
+                  <option value="">Revisão</option>
+                  <option value="exclude">Fora de escopo</option>
+                </select>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% if not abertura_em %}
+    <div class="form-group">
+      <label for="catalog-opening">Data e hora da contagem de abertura</label>
+      <input type="datetime-local" id="catalog-opening" value="{{ now_local }}" max="{{ now_local }}">
+    </div>
+    {% endif %}
+    <p id="catalog-form-error" class="alert alert-error" role="alert" hidden></p>
+    <button type="submit" class="btn btn-primary">Salvar seleção</button>
+    {% if known %}
+    <button type="submit" class="btn" id="catalog-refresh-links" formnovalidate>Atualizar identificadores dos vínculos existentes</button>
+    {% endif %}
+  </form>
+  <template id="catalog-group-template">
+    <fieldset class="card">
+      <legend data-group-label></legend>
+      <div class="form-group">
+        <label>Peça ou kit do grupo
+          <select data-group-product>
+            <option value="">Nova peça física unitária</option>
+            {% for product in registered %}
+            <option value="{{ product.id }}" data-kit="{{ 'yes' if product.eh_kit else 'no' }}">
+              {{ product.codigo_interno }} · {{ product.nome }}{% if product.eh_kit %} (kit){% endif %}
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <div data-new-product class="grid-2">
+        <label>Código interno <input type="text" maxlength="100" data-group-code></label>
+        <label>Nome da peça <input type="text" maxlength="250" data-group-name></label>
+      </div>
+      {% if not abertura_em %}
+      <div class="form-group" data-quantity-field>
+        <label>Quantidade física em casa
+          <input type="number" min="0" max="2147483647" step="1" data-group-quantity>
+        </label>
+      </div>
+      {% endif %}
+      <button type="button" class="btn btn-sm" data-remove-group>Remover grupo</button>
+    </fieldset>
+  </template>
+  {% else %}
+  <p>{{ "Nenhum detalhe de anúncio disponível nesta busca." if catalog.failed_item_ids else "Nenhum anúncio ativo ou pausado encontrado." }}</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

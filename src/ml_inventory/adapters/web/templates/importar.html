@@ -17,6 +17,9 @@
     · <span class="badge badge-info">{{ execution_result.abrangencia.value | capitalize }}</span>
     {% endif %}
   </p>
+  {% for aviso in execution_result.avisos %}
+  <div class="alert alert-warning" role="status">{{ aviso }}</div>
+  {% endfor %}
   <div class="stat-row">
     <div class="stat-box"><span class="stat-label">Novos aplicados</span><span class="stat-val">{{ execution_result.novos_aplicados }}</span></div>
     <div class="stat-box"><span class="stat-label">Atualizados</span><span class="stat-val">{{ execution_result.atualizados_aplicados }}</span></div>

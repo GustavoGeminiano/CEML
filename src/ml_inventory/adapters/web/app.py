@@ -8,9 +8,9 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -18,6 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field, ValidationError as PayloadError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -28,6 +29,7 @@ from ml_inventory.adapters.mercadolivre import (
     MercadoLivreSyncService,
 )
 from ml_inventory.adapters.mercadolivre.client import HttpTransport
+from ml_inventory.adapters.mercadolivre.catalog import CatalogResult, fetch_catalog
 from ml_inventory.adapters.spreadsheets.xlsx_export import (
     export_replenishment_workbook_bytes,
     export_stock_workbook_bytes,
@@ -36,6 +38,7 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
 from ml_inventory.adapters.sqlite.migrations import migrate_database
 from ml_inventory.adapters.web.paths import resolve_web_resource_dir
 from ml_inventory.application.backups import BackupService
+from ml_inventory.application.catalog_setup import CatalogGroup, CatalogSetupService
 from ml_inventory.application.imports import ImportService
 from ml_inventory.application.replenishment import (
     ReplenishmentService,
@@ -90,22 +93,19 @@ _PEND_LABELS = {
 }
 
 
-class _StagedPreviewStore:
-    """Short-lived in-memory store for sanitized import previews (no raw PII stored)."""
+_Preview = TypeVar("_Preview")
+
+
+class _StagedPreviewStore(Generic[_Preview]):
+    """Short-lived in-memory store for previews."""
 
     def __init__(self, *, ttl_seconds: float = 1800.0, max_items: int = 20) -> None:
         self._ttl = ttl_seconds
         self._max_items = max_items
         self._lock = threading.Lock()
-        self._entries: dict[
-            str, tuple[float, ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull]
-        ] = {}
+        self._entries: dict[str, tuple[float, _Preview]] = {}
 
-    def put(
-        self,
-        report: ParsedVendasBrReport | ParsedEstoqueFullReport,
-        abrangencia: AbrangenciaLoteFull,
-    ) -> str:
+    def put(self, preview: _Preview) -> str:
         now = time.monotonic()
         token = secrets.token_urlsafe(24)
         with self._lock:
@@ -113,22 +113,41 @@ class _StagedPreviewStore:
             if len(self._entries) >= self._max_items:
                 oldest_key = min(self._entries, key=lambda k: self._entries[k][0])
                 self._entries.pop(oldest_key, None)
-            self._entries[token] = (now, report, abrangencia)
+            self._entries[token] = (now, preview)
         return token
 
-    def pop(
-        self, token: str
-    ) -> tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull] | None:
+    def pop(self, token: str) -> _Preview | None:
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
             item = self._entries.pop(token, None)
-        return (item[1], item[2]) if item is not None else None
+        return item[1] if item is not None else None
+
+    def get(self, token: str) -> _Preview | None:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            item = self._entries.get(token)
+        return item[1] if item is not None else None
 
     def _prune_locked(self, now: float) -> None:
-        expired = [k for k, (ts, _, _) in self._entries.items() if (now - ts) > self._ttl]
+        expired = [k for k, (ts, _) in self._entries.items() if (now - ts) > self._ttl]
         for k in expired:
             self._entries.pop(k, None)
+
+
+class _CatalogGroupForm(BaseModel):
+    code: str = Field(default="", max_length=100)
+    name: str = Field(default="", max_length=250)
+    product_id: int | None = Field(default=None, gt=0, strict=True)
+    home_quantity: int | None = Field(default=None, ge=0, le=2_147_483_647, strict=True)
+
+
+class _CatalogForm(BaseModel):
+    groups: list[_CatalogGroupForm]
+    assignments: dict[int, int | None]
+    opening_at: str = Field(default="", max_length=32)
+    refresh_aliases: bool = False
 
 
 def _now_local_input() -> str:
@@ -385,7 +404,10 @@ def create_app(
     app.state.db_path = db_path_obj
     app.state.primary_backup_dir = backup_dir_obj
     app.state.ml_config_path = ml_config_path
-    app.state.preview_store = _StagedPreviewStore()
+    app.state.preview_store = _StagedPreviewStore[
+        tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull]
+    ]()
+    catalog_previews = _StagedPreviewStore[CatalogResult]()
 
     def _services() -> tuple[InventoryService, ImportService, BackupService]:
         return (
@@ -465,6 +487,28 @@ def create_app(
             }
         )
         return templates.TemplateResponse(request, "estoque.html", ctx)
+
+    @app.get("/graficos", response_class=HTMLResponse)
+    def graficos_page(request: Request) -> HTMLResponse:
+        from ml_inventory.application.sales_charts import SalesChartService
+
+        today = datetime.now(SAO_PAULO_TZ).date()
+        try:
+            start = date.fromisoformat(request.query_params.get("start") or (today - timedelta(days=29)).isoformat())
+            end = date.fromisoformat(request.query_params.get("end") or today.isoformat())
+            product_ids = tuple(int(value) for value in request.query_params.getlist("product_ids"))
+            if start > end or any(value <= 0 for value in product_ids):
+                raise ValueError
+        except ValueError:
+            inv, _, _ = _services()
+            ctx = _base_ctx(request, inv, active_nav="graficos", page_title="Gráficos")
+            ctx.update(error_title="Confira os filtros", error_message="Informe datas válidas e uma data inicial anterior à final.", back_url="/graficos")
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+        data = SalesChartService(db_path_obj).build(start, end, product_ids)
+        inv, _, _ = _services()
+        ctx = _base_ctx(request, inv, active_nav="graficos", page_title="Gráficos")
+        ctx.update(chart_data=data, start=start.isoformat(), end=end.isoformat(), selected_ids=product_ids, today=today.isoformat())
+        return templates.TemplateResponse(request, "graficos.html", ctx)
 
     @app.get("/estoque/tabela", response_class=HTMLResponse)
     def estoque_tabela_partial(request: Request, q: str = "") -> HTMLResponse:
@@ -702,7 +746,7 @@ def create_app(
                 referencia_em=ref_dt,
             )
             preview = imp.preview_parsed_report(report, abrangencia=abr_enum)
-            token = app.state.preview_store.put(report, abr_enum)
+            token = app.state.preview_store.put((report, abr_enum))
         except (InventoryError, ValueError) as exc:
             ctx = _base_ctx(
                 request,
@@ -1908,6 +1952,121 @@ def create_app(
     @app.get("/cadastros", response_class=HTMLResponse)
     def cadastros_page(request: Request) -> HTMLResponse:
         return _render_cadastros(request)
+
+    def _render_catalogo_api(
+        request: Request,
+        *,
+        catalog: CatalogResult | None = None,
+        token: str | None = None,
+        submitted: _CatalogForm | None = None,
+        error_msg: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request, inv, active_nav="cadastros_api", page_title="Cadastros API", error_msg=error_msg,
+        )
+        registered = [product for product in inv.list_products(include_kits=True) if product.controla_estoque]
+        ctx.update({
+            "catalog": catalog,
+            "catalog_token": token,
+            "submitted": submitted.model_dump(mode="json") if submitted else None,
+            "known": CatalogSetupService(inv).existing_assignments(catalog) if catalog else {},
+            "registered": registered,
+            "registered_by_id": {product.id: product for product in registered},
+        })
+        return templates.TemplateResponse(request, "cadastros_api.html", ctx, status_code=status_code)
+
+    @app.get("/cadastros/api", response_class=HTMLResponse)
+    def catalogo_api_page(request: Request) -> HTMLResponse:
+        return _render_catalogo_api(request)
+
+    @app.post("/cadastros/api/buscar", response_class=HTMLResponse)
+    def catalogo_api_buscar(request: Request) -> HTMLResponse:
+        store, client, _ = _ml_services()
+        state = store.load()
+        if not state.connected:
+            return _render_catalogo_api(request, error_msg="Conecte sua conta do Mercado Livre.", status_code=400)
+        try:
+            catalog = fetch_catalog(client)
+            if catalog.seller_id != state.seller_id:
+                raise ValidationError("A conta do catálogo é diferente da conta conectada. Reconecte o Mercado Livre.")
+        except (InventoryError, ValueError, OSError) as exc:
+            return _render_catalogo_api(request, error_msg=str(exc), status_code=400)
+        return _render_catalogo_api(request, catalog=catalog, token=catalog_previews.put(catalog))
+
+    @app.post("/cadastros/api/salvar")
+    def catalogo_api_salvar(
+        request: Request, token: str = Form(...), selecao: str = Form(...),
+    ) -> Response:
+        store, _, _ = _ml_services()
+        state = store.load()
+        catalog = catalog_previews.get(token)
+        if not state.connected or catalog is None or catalog.seller_id != state.seller_id:
+            return _render_catalogo_api(
+                request, error_msg="A prévia expirou ou a conta mudou. Busque o catálogo novamente.", status_code=400,
+            )
+        submitted = None
+        try:
+            submitted = _CatalogForm.model_validate_json(selecao)
+            opening_at = (
+                _parse_form_datetime(submitted.opening_at, field_label="Data/hora de abertura")
+                if submitted.opening_at else None
+            )
+            inv, _, _ = _services()
+            result = CatalogSetupService(inv).save(
+                catalog,
+                groups=[CatalogGroup(**group.model_dump()) for group in submitted.groups],
+                assignments=submitted.assignments,
+                opening_at=opening_at,
+                refresh_aliases=submitted.refresh_aliases,
+            )
+        except PayloadError:
+            return _render_catalogo_api(
+                request, catalog=catalog, token=token,
+                error_msg="Confira os códigos, nomes, quantidades e grupos da seleção.", status_code=400,
+            )
+        except (InventoryError, ValueError) as exc:
+            return _render_catalogo_api(
+                request, catalog=catalog, token=token, submitted=submitted,
+                error_msg=str(exc), status_code=400,
+            )
+        message = f"{result.linked} anúncio(s) ou variação(ões) vinculados e {result.excluded} fora de escopo."
+        if submitted.refresh_aliases:
+            message = "Identificadores dos vínculos existentes conferidos."
+        if result.opening_counts:
+            message += f" Abertura registrada para {result.opening_counts} peça(s)."
+        return _redirect_with_msg(
+            "/cadastros/api", ok=message,
+            warn=(
+                f"{result.aliases_in_review} identificador(es) auxiliares ficaram sem novo vínculo. "
+                "Confira SKUs, códigos Full e variações com conflito ou dados incompletos."
+                if result.aliases_in_review else None
+            ),
+        )
+
+    @app.post("/cadastros/automatico")
+    def cadastros_automatico(request: Request, arquivo: UploadFile = File(...)) -> Response:
+        from tempfile import TemporaryDirectory
+        from ml_inventory.application.automatic_catalog import create_catalog
+
+        try:
+            if not (arquivo.filename or "").lower().endswith(".ods"):
+                raise ValidationError("Selecione a planilha de estoque .ods.")
+            content = arquivo.file.read(20 * 1024 * 1024 + 1)
+            if not content or len(content) > 20 * 1024 * 1024:
+                raise ValidationError("Envie uma planilha de até 20 MB.")
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "estoque.ods"
+                path.write_bytes(content)
+                result = create_catalog(db_path_obj, path)
+            message = (
+                f"{result['created']} calças cadastradas; {result['existing']} já existentes. "
+                f"{len(result['review'])} linhas de outros produtos ou rótulos ambíguos ficaram fora do cadastro automático."
+            )
+            return _redirect_with_msg("/cadastros", ok=message)
+        except (InventoryError, ValueError, OSError) as exc:
+            return _render_cadastros(request, error_msg=str(exc), status_code=400)
 
     @app.post("/cadastros/produtos")
     def cadastros_produto_create(

@@ -35,6 +35,10 @@
   </div>
   {% endif %}
 
+  {% for aviso in preview.avisos %}
+  <div class="alert alert-warning" role="status">{{ aviso }}</div>
+  {% endfor %}
+
   <div class="stat-row">
     <div class="stat-box"><span class="stat-label">Total analisado</span><span class="stat-val">{{ preview.total_itens }}</span></div>
     <div class="stat-box"><span class="stat-label">Novos</span><span class="stat-val">{{ preview.novos }}</span></div>

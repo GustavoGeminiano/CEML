@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Sequence
 
@@ -192,6 +194,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fp = sub.add_parser("full-positions", help="Show latest official Full stock positions.")
     p_fp.add_argument("--db", required=True, help="Path to SQLite database.")
 
+    p_backtest = sub.add_parser(
+        "validar-previsao", help="Compara previsões de reposição no histórico local e imprime JSON."
+    )
+    p_backtest.add_argument("--db", required=True, help="Caminho para o banco SQLite existente.")
+    p_backtest.add_argument("--inicio", required=True, type=date.fromisoformat, help="Início do período (AAAA-MM-DD).")
+    p_backtest.add_argument("--fim", required=True, type=date.fromisoformat, help="Fim do período (AAAA-MM-DD).")
+    p_backtest.add_argument("--janelas", type=int, default=8, help="Máximo de janelas de avaliação (padrão: 8).")
+
     p_srv = sub.add_parser("serve", help="Start the local web UI on 127.0.0.1:8765.")
     p_srv.add_argument("--db", help="Optional explicit path to SQLite database.")
     p_srv.add_argument("--data-dir", help="Optional explicit data directory.")
@@ -215,6 +225,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "validar-previsao":
+        from ml_inventory.application.replenishment import ReplenishmentService
+        from ml_inventory.domain.forecast_validation import run_backtest
+
+        if args.janelas < 1:
+            parser.error("--janelas deve ser maior que zero.")
+        try:
+            series = ReplenishmentService(args.db).load_backtest_series(
+                start_date=args.inicio, end_date=args.fim
+            )
+            report = run_backtest(series, max_folds=args.janelas)
+        except (InventoryError, sqlite3.Error, ValueError) as exc:
+            print(f"Falha ao validar previsão: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
 
     try:
         if args.command == "init-db":
@@ -383,6 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "pendentes": res.pendentes,
                         "pacotes_pai_ignorados": res.pacotes_pai_ignorados,
                         "detalhes_pendentes": list(res.detalhes_pendentes),
+                        "avisos": res.avisos,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -416,6 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "pendencias_abertas": res.pendencias_abertas,
                         "pacotes_pai_ignorados": res.pacotes_pai_ignorados,
                         "sugestoes_recebimento_full": list(res.sugestoes_recebimento_full),
+                        "avisos": res.avisos,
                     },
                     indent=2,
                     ensure_ascii=False,
