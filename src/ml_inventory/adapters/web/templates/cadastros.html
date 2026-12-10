@@ -12,8 +12,7 @@
   </div>
 </section>
 
-<section class="card card-highlight">
-  <h2>Configurar pelo catálogo do Mercado Livre</h2>
+<details class="card card-highlight disclosure" id="options-cadastros-1" data-disclosure><summary>Configurar pelo catálogo do Mercado Livre</summary><div class="disclosure-body">
   <p>Escolha os anúncios e agrupe os que correspondem à mesma peça.</p>
   <p><a href="/cadastros/api" class="btn btn-primary">Buscar e agrupar pelo Mercado Livre</a></p>
   <details class="details-disclosure mt-2">
@@ -28,11 +27,10 @@
     </form>
     <p class="muted mt-2 mb-0">Configure a abertura em <a href="/contagem#abertura">Conferir estoque</a>.</p>
   </details>
-</section>
+</div></details>
 
 <div class="grid-2">
-  <section class="card" id="novo-produto">
-    <h2>Cadastrar peça física</h2>
+  <details class="card disclosure" id="novo-produto" data-disclosure><summary>Cadastrar peça física</summary><div class="disclosure-body">
     <form method="post" action="/cadastros/produtos">
       <div class="grid-2">
         <div class="form-group">
@@ -60,10 +58,9 @@
       </div>
       <button type="submit" class="btn btn-primary">Salvar peça</button>
     </form>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Vincular anúncio, SKU ou Código ML</h2>
+  <details class="card disclosure" id="options-cadastros-3" data-disclosure><summary>Vincular anúncio, SKU ou Código ML</summary><div class="disclosure-body">
     <form method="post" action="/cadastros/vinculos">
       <div class="form-group">
         <label for="vinc_prod">Peça ou kit</label>
@@ -101,11 +98,10 @@
       </div>
       <button type="submit" class="btn btn-primary">Adicionar vínculo</button>
     </form>
-  </section>
+  </div></details>
 </div>
 
-<section class="card">
-  <h2>Cadastrar kit</h2>
+<details class="card disclosure" id="options-cadastros-4" data-disclosure><summary>Cadastrar kit</summary><div class="disclosure-body">
   <form method="post" action="/cadastros/kits">
     <div class="grid-2">
       <div class="form-group">
@@ -138,7 +134,7 @@
     </div>
     <button type="submit" class="btn btn-primary">Criar kit</button>
   </form>
-</section>
+</div></details>
 
 <section class="card">
   <h2>Catálogo cadastrado ({{ all_items|length }})</h2>

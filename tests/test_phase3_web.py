@@ -108,6 +108,7 @@ def _build_full_xlsx_bytes(entries: list[dict[str, object]]) -> bytes:
             "Código ML",
             "SKU",
             "Anúncios com este produto",
+            "Produto",
             "Entrada pendente",
             "Em transferência",
             "Devolvidas pelo comprador",
@@ -122,6 +123,7 @@ def _build_full_xlsx_bytes(entries: list[dict[str, object]]) -> bytes:
                 e["codigo_ml"],
                 e.get("sku", ""),
                 e.get("anuncios", ""),
+                e.get("produto", ""),
                 int(e.get("entrada_pendente", 0)),
                 int(e.get("em_transferencia", 0)),
                 int(e.get("devolvidas_comprador", 0)),
@@ -217,7 +219,7 @@ def test_static_vendored_htmx_and_zero_external_deps(
     assert home.status_code == 200
     assert "/static/htmx.min.js" in home.text
     assert "https://" not in home.text and "http://" not in home.text
-    assert "Importar planilhas" in home.text
+    assert "Importação" in home.text
     assert "Registrar envio ao Full" in home.text
     assert "Conferir estoque" in home.text
 
@@ -723,3 +725,92 @@ def test_web_cadastros_opening_setup_and_ui_return_confirmation(tmp_path: Path) 
     assert ret_ui.status_code == 200
     bal = inv.get_stock_balance(vinho.id)
     assert (bal.fisico, bal.indisponivel, bal.disponivel) == (5, 1, 4)
+
+
+def test_report_catalog_opening_history_and_count_replay(tmp_path: Path) -> None:
+    db = tmp_path / "catalog.db"
+    migrate_database(db)
+    inv = InventoryService(db)
+    client = TestClient(create_app(db, run_startup_tasks=False), base_url="http://127.0.0.1:8765")
+    sample = {
+        "data_venda": "7 de dezembro de 2026 08:00 hs.",
+        "estado": "Entregue",
+        "data_a_caminho": "7 de dezembro de 2026 09:00 hs.",
+        "titulo_anuncio": "Calça Legging Preta M",
+        "variacao": "Cor : Preto | Tamanho : M",
+        "sku": "LEGGING-PRETA-M",
+    }
+    sales = _build_vendas_xlsx_bytes([
+        dict(sample, numero_venda="200000001", anuncio_id="MLB101"),
+        dict(sample, numero_venda="200000002", anuncio_id="MLB102"),
+        dict(sample, numero_venda="200000003", anuncio_id="MLB103", sku="KIT",
+             titulo_anuncio="Kit Calça Legging + Faixa"),
+        dict(sample, numero_venda="200000004", anuncio_id="MLB104", sku="OUTRO-MODELO"),
+        dict(sample, numero_venda="200000005", anuncio_id="MLB105", sku="CONFLITO"),
+        dict(sample, numero_venda="200000006", anuncio_id="MLB106", sku="CONFLITO",
+             variacao="Cor : Azul | Tamanho : G"),
+    ])
+    full = _build_full_xlsx_bytes([
+        {"codigo_ml": "FULL01", "sku": sample["sku"], "anuncios": "101",
+         "produto": "Calça Legging Preta M", "aptas_venda": 47},
+        {"codigo_ml": "FULL02", "sku": "LEGGING-AZUL-G",
+         "produto": "Calça Legging Azul G", "aptas_venda": 20},
+    ])
+
+    def preview(slot: str):
+        return client.post(f"/importar/arquivos/{slot}/previa")
+
+    def confirm(page):
+        return client.post("/importar/confirmar", data={"token": _extract_preview_token(page.text)})
+
+    client.post("/importar/arquivos/vendas/salvar", files={"arquivo": ("vendas.xlsx", sales)})
+    page = preview("vendas")
+    assert "Cadastrar peças" in page.text
+    assert "Peças a cadastrar: 2" in page.text
+    assert inv.list_products() == []
+    assert "Cadastro concluído" in confirm(page).text
+    products = inv.list_products()
+    assert len(products) == 2
+    assert {len(inv.list_external_links_for_product(p.id)) for p in products} == {1, 2}
+    assert inv.list_movements() == []
+    assert "0 peça(s) nova(s)" in confirm(preview("vendas")).text
+
+    client.post("/importar/arquivos/estoque_full/salvar", files={"arquivo": ("full.xlsx", full)})
+    assert "Importação confirmada" in confirm(preview("estoque_full")).text
+    products = inv.list_products()
+    assert len(products) == 3
+    assert inv.list_movements() == []
+    linked = next(p for p in products if len(inv.list_external_links_for_product(p.id)) == 3)
+    opening = client.post("/configuracoes/abertura", data={
+        "abertura_em": "2026-12-09T08:00", "motivo": "Inventário inicial",
+        "abertura_produto_id": [str(p.id) for p in products],
+        "abertura_fisico": ["12" if p.id == linked.id else "" for p in products],
+        "abertura_indisponivel": ["0"] * len(products),
+    })
+    assert "Contagem inicial de abertura registrada" in opening.text
+    page = preview("vendas")
+    assert "Confirmar importação" in page.text
+    assert "Importação confirmada" in confirm(page).text
+    assert inv.get_stock_balance(linked.id).fisico == 12
+    assert len(inv.list_movements()) == 1
+    assert "Arquivo idêntico" in preview("vendas").text
+    assert "Arquivo idêntico" in preview("estoque_full").text
+
+    uncounted = next(p for p in products if p.cor == "AZUL")
+    endpoint = f"/contagem/linha/{uncounted.id}"
+    payload = {"version": "0", "request_id": "123", "quantidade": "0"}
+    saved = client.post(endpoint, data=payload)
+    assert saved.status_code == 200
+    assert saved.json()["quantity"] == 0
+    assert client.post(endpoint, data=payload).status_code == 200
+    stale = client.post(endpoint, data=dict(payload, request_id="124", quantidade="7"))
+    assert stale.status_code == 409
+    assert stale.json()["quantity"] == 0
+    assert len(inv.list_movements(produto_id=uncounted.id)) == 1
+    applied = client.post(endpoint, data=dict(
+        payload, version=stale.json()["version"], request_id="124", quantidade="7",
+    ))
+    assert applied.status_code == 200
+    assert inv.get_stock_balance(uncounted.id).fisico == 7
+    assert client.post(endpoint, data=payload).json()["quantity"] == 7
+    assert len(inv.list_movements(produto_id=uncounted.id)) == 2

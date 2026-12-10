@@ -14,6 +14,11 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import (
     parse_xlsx_report,
 )
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+from ml_inventory.application.report_catalog import (
+    REPORT_CATALOG_SOURCE,
+    is_composite_title,
+    register_report_products,
+)
 from ml_inventory.application.services import CATALOG_API_LINK_SOURCE, InventoryService
 from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
@@ -80,6 +85,10 @@ class _FullClassification:
     is_oos: bool = False
 
 
+class IdenticalReportError(DuplicateError):
+    """The report was already applied and has no new data to backfill."""
+
+
 class ImportService:
     """Read-only preview, transactional import, and sanitized pending-queue replay engine."""
 
@@ -103,13 +112,40 @@ class ImportService:
         """Analyze an already-parsed sanitized report without mutating SQLite."""
         conn = self._connect()
         try:
-            conn.execute("BEGIN;")
-            if isinstance(report, ParsedVendasBrReport):
-                return self._preview_vendas_br(conn, report)
-            return self._preview_estoque_full(conn, report, abrangencia=abrangencia)
+            conn.execute("BEGIN IMMEDIATE;")
+            kind = (
+                TipoImportacao.VENDAS_BR if isinstance(report, ParsedVendasBrReport)
+                else TipoImportacao.ESTOQUE_FULL
+            )
+            if self._has_confirmed_hash(conn, kind, report.arquivo_hash):
+                return self._report_preview_in_conn(conn, report, abrangencia)
+            created = register_report_products(conn, self.inventory, report)
+            return replace(
+                self._report_preview_in_conn(conn, report, abrangencia),
+                produtos_cadastrados=created,
+            )
         finally:
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
+            conn.close()
+
+    def _report_preview_in_conn(
+        self, conn: sqlite3.Connection,
+        report: ParsedVendasBrReport | ParsedEstoqueFullReport, abrangencia: AbrangenciaLoteFull,
+    ) -> ImportPreviewResult:
+        if isinstance(report, ParsedVendasBrReport):
+            return self._preview_vendas_br(conn, report)
+        return self._preview_estoque_full(conn, report, abrangencia=abrangencia)
+
+    def confirm_report_catalog(
+        self, report: ParsedVendasBrReport | ParsedEstoqueFullReport
+    ) -> int:
+        """Register catalog identities while leaving all report movements untouched."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                return register_report_products(conn, self.inventory, report)
+        finally:
             conn.close()
 
     def confirm_parsed_report(
@@ -122,11 +158,29 @@ class ImportService:
         conn = self._connect()
         try:
             with transaction(conn):
-                if isinstance(report, ParsedVendasBrReport):
-                    return self._confirm_vendas_br(conn, report)
-                return self._confirm_estoque_full(conn, report, abrangencia=abrangencia)
+                return self._confirm_parsed_report_in_conn(conn, report, abrangencia=abrangencia)
         finally:
             conn.close()
+
+    def _confirm_parsed_report_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        report: ParsedVendasBrReport | ParsedEstoqueFullReport,
+        *,
+        abrangencia: AbrangenciaLoteFull,
+    ) -> ImportExecutionResult:
+        kind = (
+            TipoImportacao.VENDAS_BR if isinstance(report, ParsedVendasBrReport)
+            else TipoImportacao.ESTOQUE_FULL
+        )
+        created = 0
+        if not self._has_confirmed_hash(conn, kind, report.arquivo_hash):
+            created = register_report_products(conn, self.inventory, report)
+        if kind == TipoImportacao.VENDAS_BR:
+            result = self._confirm_vendas_br(conn, report)
+        else:
+            result = self._confirm_estoque_full(conn, report, abrangencia=abrangencia)
+        return replace(result, produtos_cadastrados=created)
 
     def preview_xlsx_import(
         self,
@@ -802,7 +856,7 @@ class ImportService:
                         conn, item_id, row.receita_produtos_centavos, row.receita_fonte
                     )
             if not updated:
-                raise DuplicateError(
+                raise IdenticalReportError(
                     f"Arquivo Vendas BR idêntico já importado (hash={report.arquivo_hash[:12]})."
                 )
             return ImportExecutionResult(
@@ -1025,7 +1079,7 @@ class ImportService:
         abrangencia: AbrangenciaLoteFull,
     ) -> ImportExecutionResult:
         if self._has_confirmed_hash(conn, TipoImportacao.ESTOQUE_FULL, report.arquivo_hash):
-            raise DuplicateError(
+            raise IdenticalReportError(
                 f"Arquivo Estoque Geral Full idêntico já importado (hash={report.arquivo_hash[:12]})."
             )
 
@@ -1387,6 +1441,10 @@ class ImportService:
                 (tipo.value, val),
             ).fetchone()
             if link_row is not None:
+                if link_row["observacoes"] == REPORT_CATALOG_SOURCE and (
+                    row.pertence_a_kit or is_composite_title(row.titulo_anuncio_bruto)
+                ):
+                    continue
                 if link_row["observacoes"] == CATALOG_API_LINK_SOURCE and (
                     (tipo == TipoIdentificadorExterno.SKU_LOJA and (row.anuncio_id_bruto or row.variation_id_bruto))
                     or (tipo == TipoIdentificadorExterno.ANUNCIO_VARIACAO and row.variation_id_bruto)

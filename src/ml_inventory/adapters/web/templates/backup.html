@@ -111,8 +111,7 @@
 {% endif %}
 
 <div class="grid-2">
-  <section class="card">
-    <h2>Configurar pasta da cópia secundária</h2>
+  <details class="card disclosure" id="options-backup-1" data-disclosure><summary>Configurar pasta da cópia secundária</summary><div class="disclosure-body">
     <p class="muted">Informe uma pasta sincronizada (ex.: OneDrive ou Google Drive) para receber uma cópia verificada de cada backup.</p>
     <form method="post" action="/backup/configurar-secundaria">
       <div class="form-group">
@@ -124,10 +123,9 @@
         <button type="submit" name="limpar" value="1" class="btn">Desativar cópia secundária</button>
       </div>
     </form>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Restaurar enviando um arquivo .db</h2>
+  <details class="card disclosure" id="options-backup-2" data-disclosure><summary>Restaurar enviando um arquivo .db</summary><div class="disclosure-body">
     <p class="muted">Antes de restaurar, o sistema verifica a integridade do arquivo e cria um backup de segurança do estado atual.</p>
     <form method="post" action="/backup/restaurar-arquivo" enctype="multipart/form-data">
       <div class="form-group">
@@ -138,11 +136,10 @@
         Restaurar arquivo enviado
       </button>
     </form>
-  </section>
+  </div></details>
 </div>
 
-<section class="card">
-  <h2>Backups locais disponíveis ({{ backups.primary | length }})</h2>
+<details class="card disclosure" id="options-backup-3" data-disclosure><summary>Backups locais disponíveis ({{ backups.primary | length }})</summary><div class="disclosure-body">
   {% if backups.primary %}
   <div class="table-wrap">
     <table>
@@ -185,11 +182,10 @@
   {% else %}
   <p class="muted mb-0">Nenhum backup local encontrado ainda.</p>
   {% endif %}
-</section>
+</div></details>
 
 {% if secondary_dir %}
-<section class="card">
-  <h2>Backups na pasta secundária ({{ backups.secondary | length }})</h2>
+<details class="card disclosure" id="options-backup-4" data-disclosure><summary>Backups na pasta secundária ({{ backups.secondary | length }})</summary><div class="disclosure-body">
   {% if backups.secondary %}
   <div class="table-wrap">
     <table>
@@ -231,6 +227,6 @@
   {% else %}
   <p class="muted mb-0">Nenhum arquivo encontrado ainda na pasta secundária.</p>
   {% endif %}
-</section>
+</div></details>
 {% endif %}
 {% endblock %}

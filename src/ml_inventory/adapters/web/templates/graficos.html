@@ -18,6 +18,7 @@
 
   <hr class="sheet-divider">
 
+  <details class="inline-disclosure" id="chart-options" data-disclosure><summary>Filtrar período e produtos · {{ start }} a {{ end }}</summary><div class="disclosure-body">
   <form method="get" action="/graficos" id="chart-filters" data-today="{{ today }}">
     <div class="chart-filter-grid">
       <div class="form-group mb-0">
@@ -51,6 +52,7 @@
       </div>
     </div>
   </form>
+  </div></details>
 </section>
 
 {% if chart_data.points %}

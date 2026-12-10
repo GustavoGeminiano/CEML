@@ -153,8 +153,7 @@
 </section>
 
 <div class="grid-2">
-  <section class="card" id="reservas">
-    <h3>Pedidos reservando em casa</h3>
+  <details class="card disclosure" id="reservas" data-disclosure><summary>Pedidos reservando em casa</summary><div class="disclosure-body">
     {% if reserving_orders %}
     <div class="table-wrap">
       <table>
@@ -181,10 +180,9 @@
     {% else %}
     <p class="muted mb-0">Nenhum pedido ativo reservando esta peça.</p>
     {% endif %}
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h3>Última posição oficial no Full (por Código ML)</h3>
+  <details class="card disclosure" id="options-produto_detalhe-2" data-disclosure><summary>Última posição oficial no Full (por Código ML)</summary><div class="disclosure-body">
     {% if full_positions %}
     <div class="table-wrap">
       <table>
@@ -213,11 +211,10 @@
     {% else %}
     <p class="muted mb-0">Nenhum Código ML com posição oficial importada para esta peça.</p>
     {% endif %}
-  </section>
+  </div></details>
 </div>
 
-<section class="card">
-  <h3>Vínculos externos (anúncios, SKUs e Códigos ML)</h3>
+<details class="card disclosure" id="options-produto_detalhe-3" data-disclosure><summary>Vínculos externos (anúncios, SKUs e Códigos ML)</summary><div class="disclosure-body">
   {% if links %}
   <div class="table-wrap">
     <table>
@@ -244,10 +241,9 @@
   {% else %}
   <p class="muted mb-0">Sem vínculos externos cadastrados.</p>
   {% endif %}
-</section>
+</div></details>
 
-<section class="card">
-  <h3>Histórico completo da peça</h3>
+<details class="card disclosure" id="options-produto_detalhe-4" data-disclosure><summary>Histórico completo da peça</summary><div class="disclosure-body">
   {% if movements %}
   <div class="table-wrap">
     <table>
@@ -298,5 +294,5 @@
   {% else %}
   <p class="muted mb-0">Nenhuma movimentação registrada ainda para esta peça.</p>
   {% endif %}
-</section>
+</div></details>
 {% endblock %}

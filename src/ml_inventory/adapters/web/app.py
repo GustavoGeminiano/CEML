@@ -7,15 +7,16 @@ import logging
 import secrets
 import threading
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, ValidationError as PayloadError
@@ -37,6 +38,8 @@ from ml_inventory.adapters.spreadsheets.xlsx_export import (
 from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
 from ml_inventory.adapters.sqlite.migrations import migrate_database
 from ml_inventory.adapters.web.paths import resolve_web_resource_dir
+from ml_inventory.adapters.web.report_files import ReportFiles, MAX_FILE_BYTES
+from ml_inventory.application.batch_status import latest_batch_status
 from ml_inventory.application.backups import BackupService
 from ml_inventory.application.catalog_setup import CatalogGroup, CatalogSetupService
 from ml_inventory.application.imports import ImportService
@@ -394,6 +397,8 @@ def create_app(
         return await call_next(request)
     app.mount("/static", StaticFiles(directory=str(resource_dir / "static")), name="static")
 
+    report_files = ReportFiles(db_path_obj.parent / (db_path_obj.stem + "-planilhas"))
+
     templates = Jinja2Templates(directory=str(resource_dir / "templates"))
     templates.env.filters["fmt_dt"] = _fmt_dt
     templates.env.filters["fmt_date"] = _fmt_date
@@ -405,7 +410,7 @@ def create_app(
     app.state.primary_backup_dir = backup_dir_obj
     app.state.ml_config_path = ml_config_path
     app.state.preview_store = _StagedPreviewStore[
-        tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull]
+        tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull, bool]
     ]()
     catalog_previews = _StagedPreviewStore[CatalogResult]()
 
@@ -433,6 +438,7 @@ def create_app(
         return {
             "request": request,
             "active_nav": active_nav,
+            "report_slots": report_files.list_slots() if active_nav == "importar" else [],
             "page_title": page_title,
             "open_pendencias_count": open_count,
             "abertura_em": cfg.get("abertura_em"),
@@ -473,8 +479,8 @@ def create_app(
     @app.get("/estoque", response_class=HTMLResponse)
     def estoque_page(request: Request, q: str = "") -> HTMLResponse:
         inv, imp, _ = _services()
-        rows = inv.list_stock_overview(query=q or None)
-        all_rows = inv.list_stock_overview() if q else rows
+        rows = inv.list_stock_overview(query=q or None, include_count_state=True)
+        all_rows = inv.list_stock_overview(include_count_state=True) if q else rows
         negative_products = [r for r in all_rows if r["balance"].alerta_estoque_negativo]
         ctx = _base_ctx(request, inv, active_nav="estoque", page_title="Estoque Atual")
         ctx.update(
@@ -482,11 +488,80 @@ def create_app(
                 "query": q,
                 "rows": rows,
                 "report_dates": inv.get_last_report_dates(),
+                "batch_status": latest_batch_status(db_path_obj),
+                "overview": all_rows,
+                "unrouted_returns": inv.list_unrouted_full_returns(),
                 "negative_products": negative_products,
                 "full_suggestions": imp.suggest_full_shipment_receipts(),
             }
         )
         return templates.TemplateResponse(request, "estoque.html", ctx)
+
+    @app.post("/devolucoes/full/{item_id}/destino")
+    def destino_devolucao_full(item_id: int, destino: str = Form(...)):
+        inv, _, _ = _services()
+        try:
+            inv.route_full_return(item_id, destino)
+        except InventoryError as exc:
+            return _redirect_with_msg("/estoque", err=str(exc))
+        return _redirect_with_msg("/estoque", ok="Destino da devolução registrado.")
+
+    from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+    from ml_inventory.application import finance
+
+    @app.get("/financeiro", response_class=HTMLResponse)
+    def financeiro(request: Request, month: str | None = None):
+        today = datetime.now(SAO_PAULO_TZ).date()
+        month = month or today.strftime("%Y-%m")
+        ctx = _base_ctx(request, InventoryService(db_path_obj), active_nav="financeiro", page_title="Financeiro")
+        try:
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                ctx.update(finance.page(conn, month))
+        except (ValueError, OverflowError):
+            ctx.update(error_title="Competência inválida", error_message="Escolha um mês válido.", back_url="/financeiro")
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+        ctx.update(today=today.isoformat(), token=secrets.token_hex(12))
+        return templates.TemplateResponse(request, "financeiro.html", ctx)
+
+    @app.post("/financeiro/{action}")
+    async def financeiro_save(request: Request, action: str):
+        form = await request.form()
+        month = str(form.get("month", "")).strip()
+        try:
+            finance.first(month)
+            month_valid = True
+        except (ValueError, OverflowError):
+            month_valid = False
+
+        def apply_finance():
+            finance.first(month)
+            if action == "tarifas":
+                filename, data = report_files.content("vendas")
+                report = parse_xlsx_bytes(data, filename=filename)
+                if not isinstance(report, ParsedVendasBrReport):
+                    raise ValueError("Selecione um relatório Vendas BR.")
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                if action == "tarifas":
+                    count = finance.import_fees(conn, report, month)
+                    return f"{count} tarifas identificadas na competência. Confira a cobertura do extrato."
+                if action == "custos":
+                    finance.save_cost(conn, form.getlist("product"), form["start"], form.get("amount", ""))
+                elif action == "encerrar-serie":
+                    finance.end_series(conn, form["origin"], form["end_month"])
+                elif action == "lancamento":
+                    finance.save_entry(conn, form)
+                elif action in ("close", "reopen"):
+                    finance.record(conn, month, action, form.get("reason", ""))
+                else:
+                    raise ValueError("Operação inválida.")
+        try:
+            message = await run_in_threadpool(apply_finance)
+        except (KeyError, ValueError, OverflowError, InventoryError) as exc:
+            params: dict[str, str] = {"err": str(exc)}
+            if month_valid:
+                params["month"] = month
+            return RedirectResponse("/financeiro?" + urlencode(params), status_code=303)
+        return RedirectResponse("/financeiro?" + urlencode({"month": month, "ok": message or "Registro salvo."}), status_code=303)
 
     @app.get("/graficos", response_class=HTMLResponse)
     def graficos_page(request: Request) -> HTMLResponse:
@@ -513,7 +588,7 @@ def create_app(
     @app.get("/estoque/tabela", response_class=HTMLResponse)
     def estoque_tabela_partial(request: Request, q: str = "") -> HTMLResponse:
         inv, _, _ = _services()
-        rows = inv.list_stock_overview(query=q or None)
+        rows = inv.list_stock_overview(query=q or None, include_count_state=True)
         return templates.TemplateResponse(
             request,
             "partials/estoque_table.html",
@@ -561,7 +636,8 @@ def create_app(
             "include_table_oob": include_table_oob,
         }
         if include_table_oob:
-            ctx["rows"] = inv.list_stock_overview(query=query or None)
+            ctx["rows"] = inv.list_stock_overview(query=query or None, include_count_state=True)
+            ctx["overview"] = inv.list_stock_overview(include_count_state=True) if query else ctx["rows"]
         return ctx
 
     @app.get("/estoque/{produto_id}/devolucoes", response_class=HTMLResponse)
@@ -712,10 +788,11 @@ def create_app(
     # Importação de Planilhas (.xlsx) & Prévia Protegida
     # ------------------------------------------------------------------
 
+    @app.get("/importacao", response_class=HTMLResponse)
     @app.get("/importar", response_class=HTMLResponse)
     def importar_page(request: Request) -> HTMLResponse:
         inv, imp, _ = _services()
-        ctx = _base_ctx(request, inv, active_nav="importar", page_title="Importar Planilhas")
+        ctx = _base_ctx(request, inv, active_nav="importar", page_title="Importação")
         ctx.update(
             {
                 "imports_history": imp.list_imports()[:20],
@@ -723,6 +800,73 @@ def create_app(
             }
         )
         return templates.TemplateResponse(request, "importar.html", ctx)
+
+    @app.post("/importar/arquivos/salvar-todos")
+    async def salvar_todas_planilhas(request: Request) -> RedirectResponse:
+        saved = 0
+        errors = []
+        async with request.form() as form:
+            for slot in report_files.list_slots():
+                upload = form.get(slot["key"])
+                if not getattr(upload, "filename", None):
+                    continue
+                try:
+                    report_files.save(slot["key"], upload.filename,
+                                      upload.file.read(MAX_FILE_BYTES + 1))
+                    saved += 1
+                except (InventoryError, ValueError, OSError) as exc:
+                    errors.append(f"{slot['title']}: {exc}")
+        message = f"{saved} relatório(s) salvo(s)."
+        params = {}
+        if saved:
+            params["ok"] = message + " Os dados de estoque não foram alterados."
+        if errors:
+            params["err"] = " ".join(errors)
+        elif not saved:
+            params["err"] = "Selecione pelo menos um arquivo antes de salvar."
+        return RedirectResponse("/importacao?" + urlencode(params), status_code=303)
+
+    @app.post("/importar/arquivos/{kind}/salvar")
+    async def salvar_planilha(request: Request, kind: str) -> RedirectResponse:
+        try:
+            async with request.form() as form:
+                arquivo = form.get(kind) or form.get("arquivo")
+                if not getattr(arquivo, "filename", None):
+                    raise ValidationError("Selecione um arquivo para este relatório antes de salvar.")
+                report_files.save(kind, arquivo.filename, arquivo.file.read(MAX_FILE_BYTES + 1))
+        except (InventoryError, ValueError, OSError) as exc:
+            return RedirectResponse("/importacao?" + urlencode({"err": str(exc)}), status_code=303)
+        return RedirectResponse("/importacao?" + urlencode({"ok": "Arquivo salvo. O histórico de estoque não foi alterado."}), status_code=303)
+
+    @app.post("/importar/arquivos/{kind}/remover")
+    def remover_planilha(kind: str) -> RedirectResponse:
+        try:
+            report_files.remove(kind)
+        except InventoryError as exc:
+            return RedirectResponse("/importacao?" + urlencode({"err": str(exc)}), status_code=303)
+        return RedirectResponse("/importacao?" + urlencode({"ok": "Arquivo removido. As importações já confirmadas foram preservadas."}), status_code=303)
+
+    @app.get("/importar/arquivos/{kind}/baixar")
+    def baixar_planilha(kind: str) -> Response:
+        try:
+            filename, content = report_files.content(kind)
+        except InventoryError as exc:
+            return Response(str(exc), status_code=404)
+        return Response(content, media_type="application/octet-stream", headers={
+            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename, safe="")})
+
+    @app.post("/importar/arquivos/{kind}/previa", response_class=HTMLResponse)
+    def previa_planilha_salva(request: Request, kind: str,
+                             abrangencia: str = Form("completo"),
+                             referencia_em: str = Form("")) -> Response:
+        try:
+            if not report_files.definition(kind)[3]:
+                raise ValidationError("Este relatório está disponível para armazenamento e consulta; a leitura automática ainda não está integrada.")
+            filename, content = report_files.content(kind)
+        except InventoryError as exc:
+            return RedirectResponse("/importacao?" + urlencode({"err": str(exc)}), status_code=303)
+        return importar_previa(request, UploadFile(file=BytesIO(content), filename=filename),
+                              abrangencia, referencia_em)
 
     @app.post("/importar/previa", response_class=HTMLResponse)
     def importar_previa(
@@ -746,49 +890,60 @@ def create_app(
                 referencia_em=ref_dt,
             )
             preview = imp.preview_parsed_report(report, abrangencia=abr_enum)
-            token = app.state.preview_store.put((report, abr_enum))
+            catalog_only = (
+                isinstance(report, ParsedVendasBrReport) and not inv.get_config().get("abertura_em")
+            )
+            token = app.state.preview_store.put((report, abr_enum, catalog_only))
         except (InventoryError, ValueError) as exc:
             ctx = _base_ctx(
                 request,
                 inv,
                 active_nav="importar",
-                page_title="Importar Planilhas",
+                page_title="Importação",
                 error_msg=str(exc),
             )
             ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         ctx = _base_ctx(request, inv, active_nav="importar", page_title="Prévia da Importação")
-        ctx.update({"preview": preview, "preview_token": token})
+        ctx.update({"preview": preview, "preview_token": token, "catalog_only": catalog_only})
         return templates.TemplateResponse(request, "importar_previa.html", ctx)
 
     @app.post("/importar/confirmar", response_class=HTMLResponse)
     def importar_confirmar(
         request: Request,
         token: str = Form(...),
-    ) -> HTMLResponse:
+        mode: str = Form("import"),
+    ) -> Response:
         inv, imp, _ = _services()
-        staged = app.state.preview_store.pop(token)
+        staged = app.state.preview_store.get(token)
         if staged is None:
             ctx = _base_ctx(
                 request,
                 inv,
                 active_nav="importar",
-                page_title="Importar Planilhas",
+                page_title="Importação",
                 error_msg="Prévia expirada ou já confirmada. Envie a planilha novamente.",
             )
             ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         try:
-            report, abr_enum = staged
+            report, abr_enum, catalog_only = staged
+            if catalog_only or mode == "catalog":
+                created = imp.confirm_report_catalog(report)
+                app.state.preview_store.pop(token)
+                return _redirect_with_msg(
+                    "/contagem", ok=f"Cadastro concluído. {created} peça(s) nova(s).",
+                )
             result = imp.confirm_parsed_report(report, abrangencia=abr_enum)
+            app.state.preview_store.pop(token)
         except (InventoryError, ValueError) as exc:
             ctx = _base_ctx(
                 request,
                 inv,
                 active_nav="importar",
-                page_title="Importar Planilhas",
+                page_title="Importação",
                 error_msg=str(exc),
             )
             ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
@@ -1738,27 +1893,47 @@ def create_app(
         selected_produto_id: int | None = None,
         error_msg: str | None = None,
         status_code: int = 200,
+        opening_draft: dict[str, Any] | None = None,
     ) -> HTMLResponse:
         inv, _, _ = _services()
         ctx = _base_ctx(
             request, inv, active_nav="contagem", page_title="Conferir Estoque", error_msg=error_msg
         )
-        ctx.update(
-            {
-                "stock_items": inv.list_stock_overview(),
-                "products": [
-                    product
-                    for product in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
-                    if product.controla_estoque
-                ],
-                "selected_produto_id": selected_produto_id,
-            }
-        )
+        entries = inv.list_stock_overview(include_count_state=True)
+        for entry in entries:
+            entry["request_id"] = secrets.randbits(62) + 1
+        ctx.update({
+            "stock_items": entries,
+            "selected_produto_id": selected_produto_id,
+            "opening_draft": opening_draft or {},
+        })
         return templates.TemplateResponse(request, "contagem.html", ctx, status_code=status_code)
 
     @app.get("/contagem", response_class=HTMLResponse)
     def contagem_page(request: Request, produto_id: int | None = None) -> HTMLResponse:
         return _render_contagem(request, selected_produto_id=produto_id)
+
+    @app.post("/contagem/linha/{produto_id}")
+    def contagem_linha(
+        produto_id: int, quantidade: str = Form(...),
+        version: str = Form(...), request_id: str = Form(...),
+    ) -> JSONResponse:
+        inv, _, _ = _services()
+        try:
+            count = _parse_non_negative_int(quantidade, field_label="Quantidade")
+            revision = _parse_non_negative_int(version, field_label="Versão")
+            token = _parse_positive_int(request_id, field_label="Envio")
+            if count > 2_147_483_647 or token > 2**63 - 1:
+                raise ValidationError("Valor fora do intervalo permitido.")
+            state, conflict = inv.save_count_row(
+                produto_id=produto_id, quantidade=count, version=revision, request_id=token,
+            )
+        except (InventoryError, ValueError) as exc:
+            return JSONResponse({"message": str(exc)}, status_code=400)
+        return JSONResponse(
+            {**state, "request_id": str(secrets.randbits(62) + 1)},
+            status_code=409 if conflict else 200,
+        )
 
     @app.post("/contagem")
     def contagem_submit(
@@ -1854,27 +2029,45 @@ def create_app(
         fisicos = form.getlist("abertura_fisico")
         indisps = form.getlist("abertura_indisponivel")
 
+        opening_draft = {
+            "date": abertura_em,
+            "reason": motivo,
+            "rows": {
+                str(pid): (str(physical), str(damaged))
+                for pid, physical, damaged in zip(pids, fisicos, indisps)
+            },
+        }
         try:
             dt = _parse_form_datetime(abertura_em, field_label="Data/hora de abertura")
             if not pids or len(pids) != len(fisicos) or len(pids) != len(indisps):
                 raise ValidationError("Cadastre as peças e informe todas as quantidades da primeira contagem.")
             counts: list[tuple[int, int, int]] = []
+            submitted_ids: set[int] = set()
             for raw_p, raw_f, raw_i in zip(pids, fisicos, indisps, strict=True):
                 pid = _parse_positive_int(str(raw_p), field_label="Peça")
-                f_val = _parse_non_negative_int(str(raw_f), field_label="Físico contado")
+                if pid in submitted_ids:
+                    raise ValidationError("Uma peça foi informada mais de uma vez.")
+                submitted_ids.add(pid)
                 i_val = _parse_non_negative_int(str(raw_i), field_label="Avariadas")
+                if str(raw_f).strip().upper() in ("", "N/A"):
+                    if i_val:
+                        raise ValidationError("Informe o total contado para registrar peças avariadas.")
+                    continue
+                f_val = _parse_non_negative_int(str(raw_f), field_label="Físico contado")
+                if f_val > 2_147_483_647:
+                    raise ValidationError("Quantidade fora do intervalo permitido.")
                 counts.append((pid, f_val, i_val))
-            expected_ids = {
-                product.id
-                for product in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
-                if product.controla_estoque
-            }
-            if {pid for pid, _, _ in counts} != expected_ids:
-                raise ValidationError("Confira as quantidades de todas as peças cadastradas.")
-            inv.record_opening(abertura_em=dt, physical_counts=counts, motivo=motivo)
+            if not counts:
+                raise ValidationError("Informe pelo menos uma quantidade para salvar a abertura.")
+            inv.record_opening(
+                abertura_em=dt, physical_counts=counts, motivo=motivo,
+                expected_product_ids=submitted_ids,
+            )
             return _redirect_with_msg("/estoque", ok="Contagem inicial de abertura registrada com sucesso.")
         except (InventoryError, ValueError) as exc:
-            return _render_contagem(request, error_msg=str(exc), status_code=400)
+            return _render_contagem(
+                request, error_msg=str(exc), status_code=400, opening_draft=opening_draft,
+            )
 
     # ------------------------------------------------------------------
     # Estorno Guiado

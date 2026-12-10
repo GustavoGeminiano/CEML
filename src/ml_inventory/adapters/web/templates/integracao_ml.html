@@ -59,8 +59,7 @@
 </section>
 
 <div class="grid-2">
-  <section class="card">
-    <h2>Passo 1 — Dados do aplicativo (só configura 1 vez)</h2>
+  <details class="card disclosure" id="options-integracao_ml-1" data-disclosure><summary>Passo 1 — Dados do aplicativo (só configura 1 vez)</summary><div class="disclosure-body">
     <p class="muted">
       1. Entre no <a href="https://developers.mercadolivre.com.br/devcenter" target="_blank" rel="noopener noreferrer">DevCenter do Mercado Livre</a> com a conta da loja e crie um aplicativo pessoal (gratuito).<br>
       2. Copie abaixo o <strong>App ID</strong>, a <strong>Client Secret</strong> e a <strong>URL de redirecionamento (HTTPS)</strong> cadastrada lá.
@@ -141,10 +140,9 @@
 
       <button type="submit" class="btn btn-primary">Salvar configurações</button>
     </form>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Passo 2 — Autorizar a conta da loja</h2>
+  <details class="card disclosure" id="options-integracao_ml-2" data-disclosure><summary>Passo 2 — Autorizar a conta da loja</summary><div class="disclosure-body">
     {% if ml_status.configured %}
     <p class="muted">
       Clique no botão abaixo para abrir a tela oficial do Mercado Livre, autorize o acesso e depois cole aqui o link (ou código <code>TG-...</code>) de retorno.
@@ -181,6 +179,6 @@
       Salve primeiro os dados do <strong>Passo 1</strong> ao lado para liberar a autorização da conta.
     </div>
     {% endif %}
-  </section>
+  </div></details>
 </div>
 {% endblock %}

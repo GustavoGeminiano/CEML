@@ -3,8 +3,8 @@
 <section class="card page-sheet">
   <div class="page-header">
     <div>
-      <h1 class="page-title">Importar planilhas</h1>
-      <p class="subtitle">Envie uma planilha <strong>Vendas BR</strong> ou <strong>Estoque Geral do Full</strong> para conferir a prévia.</p>
+      <h1 class="page-title">Importação</h1>
+      <p class="subtitle">Guarde cada relatório no seu espaço. Substitua o arquivo quando baixar uma versão nova.</p>
     </div>
     <div class="toolbar-actions">
       <a href="/estoque" class="btn">Voltar ao Estoque</a>
@@ -25,6 +25,9 @@
   {% for aviso in execution_result.avisos %}
   <div class="alert alert-warning" role="status">{{ aviso }}</div>
   {% endfor %}
+  {% if execution_result.produtos_cadastrados %}
+  <p>Peças cadastradas: {{ execution_result.produtos_cadastrados }}</p>
+  {% endif %}
   <div class="stat-row">
     <div class="stat-box"><span class="stat-label">Novos aplicados</span><span class="stat-val">{{ execution_result.novos_aplicados }}</span></div>
     <div class="stat-box"><span class="stat-label">Atualizados</span><span class="stat-val">{{ execution_result.atualizados_aplicados }}</span></div>
@@ -60,42 +63,79 @@
 {% endif %}
 
 <section class="card">
-  <h2>Enviar planilha (.xlsx)</h2>
+  <h2>Suas planilhas</h2>
+  <details class="inline-disclosure" id="report-help" data-disclosure>
+    <summary>Como os arquivos são usados</summary>
+    <div class="disclosure-body">
+      <p class="muted">Salvar um arquivo não altera os saldos. Use “Analisar e ver prévia” nos relatórios com leitura disponível e confirme os dados para atualizar o sistema.</p>
+      <p class="muted">Remover ou substituir arquivos não desfaz importações confirmadas. Os originais ficam neste computador, podem conter dados de compradores e não fazem parte do backup do banco.</p>
+    </div>
+  </details>
   {% if not abertura_em %}
-  <div class="alert alert-warning">
-    <strong>Falta registrar a primeira contagem de estoque.</strong>
-    Você já pode visualizar prévias, mas para confirmar uma planilha <strong>Vendas BR</strong> configure primeiro a abertura em
-    <a href="/contagem#abertura">Conferir estoque → Abertura inicial</a>.
-  </div>
+  <p class="alert alert-warning">Use a prévia de Vendas BR ou Full para cadastrar as peças. Depois, registre a <a href="/contagem#abertura">contagem inicial em casa</a> para liberar a importação das vendas.</p>
   {% endif %}
-
-  <form method="post" action="/importar/previa" enctype="multipart/form-data">
-    <div class="form-group">
-      <label for="arquivo">Arquivo .xlsx (Vendas BR ou Estoque Geral do Full)</label>
-      <input type="file" id="arquivo" name="arquivo" accept=".xlsx" required>
-      <p class="muted mt-1 mb-0">Dados pessoais de compradores (CPF, nome, endereço e rastreio) são descartados na leitura e nunca são salvos no banco.</p>
-    </div>
-
-    <div class="grid-2">
-      <div class="form-group">
-        <label for="abrangencia">Abrangência (apenas se for Estoque Geral do Full)</label>
-        <select id="abrangencia" name="abrangencia">
-          <option value="completo" selected>Relatório completo (todos os produtos do Full)</option>
-          <option value="parcial">Relatório parcial (mantém saldos anteriores de códigos ausentes)</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label for="referencia_em">Data/hora de referência opcional (caso o Full não traga no cabeçalho)</label>
-        <input type="datetime-local" id="referencia_em" name="referencia_em">
-      </div>
-    </div>
-
-    <button type="submit" class="btn btn-primary">Analisar e ver prévia</button>
+  <form id="salvar-relatorios" method="post" action="/importar/arquivos/salvar-todos" enctype="multipart/form-data">
+    <button class="btn btn-primary" type="submit">Salvar todos os relatórios</button>
+    <p class="muted mt-1">Salva os arquivos selecionados abaixo. Os espaços sem nova seleção mantêm o arquivo atual.</p>
   </form>
+  <div class="report-inbox">
+    {% for slot in report_slots %}
+    <details class="report-slot disclosure" id="relatorio-{{ slot.key }}" data-disclosure>
+      <summary class="report-slot-heading">
+        <span class="disclosure-title">{{ slot.title }} #{{ loop.index }}</span>
+        <span class="badge {{ 'badge-info' if slot.supported else 'badge-muted' }}">{{ 'Leitura disponível' if slot.supported else 'Somente arquivo' }}</span>
+        <span class="report-summary-file" data-file-state>{{ slot.file.filename if slot.file else 'Nenhum arquivo enviado' }}</span>
+      </summary>
+      <div class="disclosure-body">
+      {% if slot.file %}
+      <p class="report-filename"><strong>{{ slot.file.filename }}</strong></p>
+      <p class="muted">{{ (slot.file.size / 1024) | round(1) }} KB · Enviado em {{ slot.file.uploaded_at | fmt_dt }}</p>
+      <div class="inline-form mb-2">
+        <a class="btn btn-sm" href="/importar/arquivos/{{ slot.key }}/baixar">Baixar arquivo</a>
+        <form method="post" action="/importar/arquivos/{{ slot.key }}/remover">
+          <button type="submit" class="btn btn-sm">Remover arquivo <span class="sr-only">{{ slot.title }}</span></button>
+        </form>
+      </div>
+      {% else %}
+      <p class="muted">Nenhum arquivo enviado.</p>
+      {% endif %}
+      <form method="post" action="/importar/arquivos/{{ slot.key }}/salvar" enctype="multipart/form-data">
+        <div class="form-group">
+          <label for="arquivo-{{ slot.key }}">{{ 'Escolher nova versão' if slot.file else 'Escolher planilha' }} ({{ slot.extension }}, até 20 MB)</label>
+          <input type="file" id="arquivo-{{ slot.key }}" name="{{ slot.key }}" form="salvar-relatorios" accept="{{ slot.extension }}">
+        </div>
+        <button class="btn" type="submit" form="salvar-relatorios" formaction="/importar/arquivos/{{ slot.key }}/salvar">{{ 'Substituir arquivo' if slot.file else 'Salvar arquivo' }}</button>
+      </form>
+      {% if slot.supported and slot.file %}
+      <form class="mt-3" method="post" action="/importar/arquivos/{{ slot.key }}/previa">
+        {% if slot.key == 'estoque_full' %}
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="abrangencia-full">Abrangência do relatório</label>
+            <select id="abrangencia-full" name="abrangencia">
+              <option value="completo">Completo (todos os produtos)</option>
+              <option value="parcial">Parcial (mantém produtos ausentes)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="referencia-full">Data de referência, se ausente no arquivo</label>
+            <input type="datetime-local" id="referencia-full" name="referencia_em">
+          </div>
+        </div>
+        {% endif %}
+        <button class="btn btn-primary" type="submit">Analisar e ver prévia</button>
+      </form>
+      {% elif not slot.supported %}
+      <p class="muted mt-2">Arquivo guardado para consulta.</p>
+      {% endif %}
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+  <button class="btn btn-primary mt-3" type="submit" form="salvar-relatorios">Salvar todos os relatórios</button>
 </section>
 
-<section class="card">
-  <h2>Histórico de importações</h2>
+<details class="card disclosure" id="options-importar-1" data-disclosure><summary>Histórico de importações</summary><div class="disclosure-body">
   {% if imports_history %}
   <div class="table-wrap">
     <table class="responsive-table">
@@ -141,5 +181,5 @@
   {% else %}
   <p class="muted mb-0">Nenhuma planilha importada ainda.</p>
   {% endif %}
-</section>
+</div></details>
 {% endblock %}

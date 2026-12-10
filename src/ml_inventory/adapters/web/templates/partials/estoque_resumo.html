@@ -1,0 +1,7 @@
+  {% set full = overview | rejectattr('full_aptas_venda', 'none') | list %}
+  <div id="estoque-resumo" {% if include_table_oob %}hx-swap-oob="outerHTML"{% endif %} class="status-inline" aria-label="Resumo de estoque">
+    {% set counted = overview | rejectattr('count_state.quantity', 'none') | list %}
+    <div>Disponível em Casa <strong>{{ counted | sum(attribute='balance.disponivel') if counted else 'N/A' }}</strong>{% if overview|length > counted|length %} · {{ overview|length - counted|length }} peça(s) sem contagem{% endif %}</div>
+    <div>Aptas no Full <strong>{{ full | sum(attribute='full_aptas_venda') if full else 'Sem dados' }}</strong></div>
+    <div>Devoluções a caminho de Casa <strong>{{ overview | sum(attribute='balance.devolucoes_em_transito') }}</strong></div>
+  </div>

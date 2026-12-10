@@ -86,8 +86,7 @@
   {% endfor %}
 </section>
 
-<section class="card">
-  <h2>Histórico de recebimentos, retornos e perdas</h2>
+<details class="card disclosure" id="options-remessa_detalhe-1" data-disclosure><summary>Histórico de recebimentos, retornos e perdas</summary><div class="disclosure-body">
   {% if detail.recebimentos %}
   <div class="table-wrap">
     <table>
@@ -126,11 +125,10 @@
   {% else %}
   <p class="muted mb-0">Nenhum recebimento, retorno ou perda registrado ainda.</p>
   {% endif %}
-</section>
+</div></details>
 
 {% if detail.can_reverse %}
-<section class="card card-danger">
-  <h3>Estornar remessa completa</h3>
+<details class="card card-danger disclosure" id="options-remessa_detalhe-2" data-disclosure><summary>Estornar remessa completa</summary><div class="disclosure-body">
   <p class="muted">Como ainda não houve recebimento, retorno ou perda, é possível cancelar e devolver todas as peças ao estoque físico em casa.</p>
   <form method="post" action="/remessas/{{ detail.summary.id }}/estornar" class="grid-3 align-end">
     <div class="form-group mb-0">
@@ -145,6 +143,6 @@
       <button type="submit" class="btn btn-danger">Estornar remessa</button>
     </div>
   </form>
-</section>
+</div></details>
 {% endif %}
 {% endblock %}

@@ -26,13 +26,15 @@
         </td>
 
         <td class="num" data-label="Em Casa (Disponível)">
-          {% if bal.disponivel < 0 %}
+          {% if item.count_state.quantity is none %}
+          <span class="stock-main-num" title="Aguardando contagem física">N/A</span>
+          {% elif bal.disponivel < 0 %}
           <span class="badge badge-danger stock-main-num">{{ bal.disponivel }}</span>
           {% else %}
           <span class="stock-main-num">{{ bal.disponivel }}</span>
           {% endif %}
           <div class="stock-submeta">
-            <span>Físico: {{ bal.fisico }}</span>
+            <span>Físico: {{ bal.fisico if item.count_state.quantity is not none else "N/A" }}</span>
             {% if bal.reservado > 0 %}
             <button
               type="button"
@@ -81,7 +83,7 @@
             hx-target="#devolucoes-painel"
             hx-swap="innerHTML"
             title="Clique para confirmar devoluções que já chegaram"
-          >{{ bal.devolucoes_em_transito }}</button>
+          >{{ bal.devolucoes_em_transito }} · Confirmar chegada</button>
           {% else %}
           <span class="muted">—</span>
           {% endif %}

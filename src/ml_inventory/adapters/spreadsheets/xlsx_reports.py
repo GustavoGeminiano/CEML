@@ -250,6 +250,12 @@ def _open_calamine(xlsx_path: str | Path) -> tuple[Path, CalamineWorkbook, str]:
     return path, wb, digest
 
 
+def inspect_xlsx_bytes(content: bytes) -> XlsxHeaderInspection:
+    """Inspect an uploaded workbook without requiring a stock reference date."""
+    wb, _ = _open_calamine_bytes(content)
+    return _inspect_workbook(wb)
+
+
 def inspect_xlsx_headers(xlsx_path: str | Path) -> XlsxHeaderInspection:
     """Auto-detect and validate XLSX header structure via `python-calamine` without reading data."""
     _, wb, _ = _open_calamine(xlsx_path)
@@ -368,6 +374,22 @@ def parse_brl_cents(value: Any, *, quantity: int = 1) -> int | None:
     return None
 
 
+def _charge_cents(value):
+    # Explicitly signed debit on the sales statement. Credits need reconciliation.
+    raw = str(value).strip()
+    if raw.startswith("-"):
+        return parse_brl_cents(raw[1:])
+    return 0 if parse_brl_cents(value) == 0 else None
+
+
+def _billing_month(value):
+    months = "janeiro fevereiro marco abril maio junho julho agosto setembro outubro novembro dezembro".split()
+    parts = strip_accents(str(value)).lower().split()
+    if len(parts) == 2 and parts[0] in months and len(parts[1]) == 4 and parts[1].isdigit():
+        return f"{parts[1]}-{months.index(parts[0]) + 1:02d}"
+    return None
+
+
 def _map_vendas_br_columns(rows: list[list[Any]], header_idx: int) -> dict[str, int]:
     header_row = rows[header_idx]
     group_row = rows[header_idx - 1] if header_idx > 0 else []
@@ -411,6 +433,8 @@ def _map_vendas_br_columns(rows: list[list[Any]], header_idx: int) -> dict[str, 
             col_map["descricao_status"] = col_idx
         elif tok_fold == "receita por produtos (brl)":
             col_map["receita_produtos"] = col_idx
+        elif tok_fold in ("tarifa de venda e impostos (brl)", "tarifas de envio (brl)", "mes de faturamento das suas tarifas"):
+            col_map[tok_fold] = col_idx
         elif tok_fold == "pacote de diversos produtos":
             col_map["pacote_diversos"] = col_idx
         elif tok_fold == "pertence a um kit":
@@ -804,6 +828,9 @@ def _parse_vendas_br_sheet(
                 despachado_em=shipped_iso,
                 observado_em=data_referencia,
                 receita_produtos_centavos=parse_brl_cents(_cell_at(row, col_map.get("receita_produtos"))),
+                tarifa_venda_centavos=_charge_cents(_cell_at(row, col_map.get("tarifa de venda e impostos (brl)"))),
+                tarifa_envio_centavos=_charge_cents(_cell_at(row, col_map.get("tarifas de envio (brl)"))),
+                mes_tarifas=_billing_month(_cell_at(row, col_map.get("mes de faturamento das suas tarifas"))),
                 receita_fonte="VENDAS_BR",
                 requer_revisao_troca=review_exchange,
             )
@@ -850,6 +877,10 @@ def _find_full_header_layout(
                 col_map.setdefault("codigo_ml", col_idx)
             elif tok_fold == "sku":
                 col_map.setdefault("sku", col_idx)
+            elif tok_fold == "produto":
+                col_map.setdefault("produto", col_idx)
+            elif tok_fold == "anuncios com este produto":
+                col_map.setdefault("anuncios", col_idx)
             elif tok_fold == "entrada pendente":
                 # First "Entrada pendente" is under "Unidades a caminho do Full"
                 col_map.setdefault("entrada_pendente", col_idx)
@@ -1033,6 +1064,8 @@ def _parse_estoque_full_sheet(
             devolvidas_comprador=devolvidas_comprador,
             produto_id=None,
             sku_bruto=sku_bruto,
+            titulo_produto=_clean_text(_cell_at(row, col_map.get("produto"))) or None,
+            anuncios=tuple(re.findall(r"(?:MLB-?)?\d+", _clean_text(_cell_at(row, col_map.get("anuncios"))))),
         )
         if code_ml in by_code:
             existing = by_code[code_ml]
@@ -1047,6 +1080,14 @@ def _parse_estoque_full_sheet(
             if not same_counts:
                 raise DuplicateError(
                     f"Linha {idx}: Código ML {code_ml!r} duplicado com saldos conflitantes."
+                )
+            if (existing.sku_bruto, existing.titulo_produto, existing.anuncios) != (
+                entry.sku_bruto, entry.titulo_produto, entry.anuncios
+            ):
+                by_code[code_ml] = FullPositionEntry(
+                    codigo_ml=code_ml, aptas_venda=aptas_venda, nao_aptas_venda=nao_aptas_venda,
+                    temporariamente_nao_aptas=temporariamente_nao_aptas, entrada_pendente=entrada_pendente,
+                    em_transferencia=em_transferencia, devolvidas_comprador=devolvidas_comprador,
                 )
             continue
         by_code[code_ml] = entry

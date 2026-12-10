@@ -181,8 +181,8 @@ def test_morning_bulk_home_count_updates_only_changed_items(tmp_path: Path) -> N
 
     page = client.get("/contagem")
     assert page.status_code == 200
-    assert "Conferência rápida da manhã" in page.text
-    assert "/contagem/lote" in page.text
+    assert f"/contagem/linha/{p1.id}" in page.text
+    assert "N/A indica uma peça ainda sem contagem" in page.text
 
     resp = client.post(
         "/contagem/lote",

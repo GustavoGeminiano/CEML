@@ -110,3 +110,74 @@ Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável n
 - **Phase 6B implemented:** `Planejar Reposição` web screen (`/reposicao` + HTMX `/reposicao/painel` with standard GET fallback), `1–4 semanas` and `Normal | Mais seguro` selectors, conditional operational alerts, responsive `Enviar ao Full` & `Comprar para Casa` lists, `/remessas#nova-remessa` prefill shortcut, two-sheet `.xlsx` export (`/reposicao/exportar.xlsx`), `Compras a caminho` management, and collapsible parameter configuration (`/reposicao/config`).
 - **Phase 6C implemented:** Walk-forward forecast validation (`forecast_validation.py`), sales charts (`/graficos` + offline SVG trends & product ranking), and Mercado Livre API catalog grouping (`/cadastros/api`).
 - **Visual Identity (CEML):** Clean Mercado Livre yellow (`#FFE600`) header bar & yellow-to-gray hero gradient with crisp floating white cards, accessible senior-friendly contrast, consistent `☰` slide-over drawer navigation, and zero external CDN dependencies.
+
+### Report inbox (Importação)
+
+The **Importação** page keeps one current file per report: sales, general Full stock, consolidated movements, warehouse returns, shipping planning, storage costs, and CPG reimbursements. Each slot supports upload, download, replacement, and removal. Files persist locally in `<database-stem>-planilhas/` next to the database, with separate inboxes for different databases. The originals may contain buyer information; they are not part of SQLite backups and must not be committed to Git.
+
+Saving or removing a file does not change confirmed inventory records. Sales and general Full stock can be sent from their slots to the existing preview/confirmation workflow. Other reports are stored for consultation only; their automatic processing remains pending. The ODS registration flow remains in **Cadastros**. Files must be valid XLSX documents up to 20 MiB.
+
+Na prévia de **Vendas BR** ou **Relatório geral de estoque Full**, o CEML propõe o cadastro de calças e leggings com SKU, cor e tamanho coerentes. Vínculos já confirmados, exclusões e composições de kits são preservados. Identidades incompletas ou conflitantes ficam para conferência ao importar. Os demais relatórios ficam disponíveis para consulta.
+
+Antes da abertura, confirme **Cadastrar peças** na prévia de Vendas BR. Use **Conferir estoque** para gravar a contagem física inicial e, em seguida, confirme a importação das vendas. O Full atualiza as quantidades do centro de distribuição. Na contagem em casa, **N/A** identifica uma peça ainda sem contagem física, enquanto **0** registra uma conferência sem unidades.
+
+### Importação em lote pelo EchoFlow
+
+Depois de baixar os relatórios no Mercado Livre, o agente do EchoFlow pode executar o importador pelo terminal. Use os caminhos dos arquivos baixados e indique o banco da operação no argumento `--db`. O banco deve ter sido inicializado pelo aplicativo e, para Vendas BR, deve ter a abertura de estoque configurada. O lote encerra sem iniciar o servidor web.
+
+No **Windows**, use PowerShell. `Start-Process -Wait -PassThru` aguarda o executável gráfico e permite capturar seu código de saída. Substitua os caminhos do exemplo pelos da instalação e dos downloads.
+
+```powershell
+$exe = 'C:\Controle Estoque\ControleEstoqueML.exe'
+$db = Join-Path $env:LOCALAPPDATA 'ControleEstoqueML\inventory.db'
+$vendas = Join-Path $HOME 'Downloads\Vendas BR.xlsx'
+$full = Join-Path $HOME 'Downloads\Estoque Geral Full.xlsx'
+$argumentos = '--db "{0}" --importar-lote "{1}" "{2}"' -f $db, $vendas, $full
+$processo = Start-Process -FilePath $exe -ArgumentList $argumentos -Wait -PassThru
+$processo.ExitCode
+```
+
+No **Linux**, use o comando instalado no ambiente Python do projeto.
+
+```bash
+db="${XDG_DATA_HOME:-$HOME/.local/share}/ControleEstoqueML/inventory.db"
+controle-estoque-web --db "$db" --importar-lote \
+  "$HOME/Downloads/Vendas BR.xlsx" "$HOME/Downloads/Estoque Geral Full.xlsx"
+codigo=$?
+printf 'Código de saída: %s\n' "$codigo"
+```
+
+O lote aceita um ou mais arquivos Vendas BR e Estoque Geral Full. Acrescente `--triagem-full "caminho/Triagem Full.xlsx"` para conciliar a triagem do armazém após importar os relatórios, na mesma transação. Use `--abrangencia-full parcial` para snapshots parciais. Se precisar informar a data de referência de um único relatório Full, use, por exemplo, `--referencia-full "2026-12-09T14:30:00-03:00"`.
+
+| Código | Resultado |
+| --- | --- |
+| `0` | Lote concluído sem pendências nos relatórios ou na triagem. |
+| `1` | Falha de validação, importação ou registro da execução. Consulte o log. |
+| `2` | Lote gravado com pendências para revisão. |
+
+O backup anterior ao lote fica em `backups/` ao lado do banco. Consulte `logs/<nome-do-arquivo-do-banco>.importacao-lote.jsonl` no mesmo diretório do banco. Por exemplo, o log de `inventory.db` é `logs/inventory.db.importacao-lote.jsonl`. Cada execução registra um identificador e os resultados por relatório, incluindo hash, quantidade de registros aplicados e pendências. A repetição de arquivos idênticos reaproveita o registro confirmado por hash, sem duplicar vendas ou snapshots.
+
+Os eventos `iniciada` e `preparada` sem um evento final indicam uma execução interrompida. Se a gravação do log final falhar após a confirmação do SQLite, o código será `1` e os dados já poderão estar gravados. Verifique o estado do banco e o identificador da execução antes de prosseguir.
+
+**Rotina das 6h.** Na implantação, exporte até um ano de Vendas BR. Nos dias seguintes, baixe novamente um intervalo que inclua pedidos recentes e pedidos antigos ainda sujeitos a alteração. O aplicativo só descobre atualizações presentes nos arquivos fornecidos. No EchoFlow, configure o acionamento diário para 06:00 no fuso local, aguarde o download terminar, execute o comando acima e registre seu código de saída. A interface **Salvar todos** arquiva as planilhas selecionadas. O processamento ocorre pela confirmação de importação ou pelo comando de lote.
+
+**Leitura da manhã.** A tela Estoque mostra o disponível contado em Casa, as unidades aptas no snapshot Full, as devoluções a caminho de Casa e o último evento do lote. Confira o destino das devoluções Full em aberto. Para retorno a Casa, use **Já chegou** ao receber as peças e informe quantas chegaram boas ou avariadas. Para retorno ao Full, a posição disponível continua vindo do snapshot. A conciliação automática da triagem exige um item Full unitário compatível por pedido e SKU/código ML, com resultado explícito de disponibilidade para venda. Linhas repetidas, destinos mistos ou vínculos incertos exigem conferência da planilha e da venda. O consolidado agregado, custos, planejamento e reembolsos ficam para consulta. Relatórios com aviso de exportação incompleta também geram saída 2, inclusive na repetição.
+
+**Reposição.** Selecione uma, duas ou quatro semanas na tela Reposição. A opção anterior de três semanas também está disponível. O histórico anterior à abertura preserva as vendas para consulta sem reduzir o saldo contado. A avaliação de sazonalidade depende da cobertura de dias com disponibilidade conhecida. Valores de receita ausentes no relatório permanecem desconhecidos.
+
+### Responsive interface
+
+Secondary forms, report uploads, history, and maintenance options use native expandable sections. Click the arrow or focus the heading and press Enter/Space. Each report keeps its current filename visible while collapsed; selecting a replacement also updates that summary. Closing a section preserves the selected file for **Salvar todos os relatórios**. Disclosure state is remembered for the current browser session. Direct links and invalid form fields open their containing sections automatically.
+
+Daily stock totals, counting controls, and action-required alerts remain available. The interface adapts from narrow phone screens to desktop, with larger touch targets and keyboard navigation in the menu.
+
+### Financeiro
+
+Em **Financeiro**, escolha a competência e confira o resultado gerencial e as pendências. Os totais parciais somam apenas valores conhecidos. A margem usa a receita após os reembolsos registrados. A comparação usa o mês anterior.
+
+- **Custo das peças** usa o cadastro físico. Selecione uma ou mais peças e a data de vigência. Um campo vazio registra custo desconhecido e zero registra custo conhecido de R$ 0,00. Kits usam a composição registrada na venda. O custo de uma devolução revendável usa a vigência da venda e retorna ao resultado na competência da confirmação física. Uma peça avariada mantém o custo já reconhecido.
+- **Gastos e lançamentos** aceita despesas, compras de estoque, taxas, reembolsos, recebimentos e preenchimento de receita ausente por referência de item. A referência identifica o comprovante. Reutilizar o tipo e a referência corrige o registro. Uma despesa mensal gera uma ocorrência por competência, com a data ajustada ao último dia nos meses curtos. Cada ocorrência pode ser paga ou corrigida pela própria referência.
+- **Tarifas do Vendas BR** usa o arquivo de vendas guardado na caixa de planilhas. Importe as vendas pelo fluxo habitual, selecione a competência de faturamento das tarifas e use **Importar tarifas desta competência**. O importador reconhece débitos explícitos nas colunas *Tarifa de venda e impostos (BRL)* e *Tarifas de envio (BRL)* com mês identificável e correspondência única entre venda, anúncio e quantidade. Repetir a importação atualiza a mesma referência. Confira pacotes, créditos, armazenamento, descontos, diferenças de frete e demais ajustes no extrato. Registre manualmente apenas diferenças ou use a mesma referência de origem para corrigir uma cobrança.
+- **Caixa** usa exclusivamente datas efetivas informadas. Registre repasses líquidos como recebimentos e deixe sem data de pagamento as taxas já retidas nesses repasses. Uma compra de 100 unidades entra no caixa pelo valor efetivamente pago. Se vender 20, somente o custo dessas 20 entra no resultado.
+- **Cancelamentos e devoluções** exigem conciliação com o extrato. Registre o valor efetivo e a competência do reembolso, usando a referência do item quando indicada. A devolução física pode ocorrer em outra data. O encaminhamento ao Full por si só não confirma a condição da peça.
+- **Fechamento e histórico** guarda versões do balanço, lançamentos e pendências, inclusive de meses parciais. Uma alteração que modifique o balanço ou os lançamentos sinaliza revisão. Reabra com uma justificativa e feche novamente para registrar a nova versão.

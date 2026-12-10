@@ -7,6 +7,7 @@
   <title>{{ page_title ~ " — CEML" if page_title else "CEML — Controle de Estoque Mercado Livre" }}</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/disclosures.js" defer></script>
 </head>
 <body>
   <a href="#conteudo-principal" class="skip-link">Pular para o conteúdo</a>
@@ -52,14 +53,14 @@
           </button>
         </form>
         {% else %}
-        <a href="/integracoes/mercadolivre" class="topbar-action-btn">Conectar ML</a>
+        <a href="/importacao" class="topbar-action-btn">Importação</a>
         {% endif %}
       </div>
     </div>
   </header>
 
   <div id="nav-backdrop" class="nav-backdrop" aria-hidden="true"></div>
-  <aside id="nav-drawer" class="nav-drawer" aria-label="Menu principal" aria-hidden="true">
+  <aside id="nav-drawer" class="nav-drawer" aria-label="Menu principal" aria-hidden="true" inert>
     <div class="drawer-header">
       <div class="drawer-brand-wrap">
         <span class="drawer-brand" translate="no">CEML</span>
@@ -75,6 +76,12 @@
           <span class="drawer-link-main">
             <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
             <span>Estoque</span>
+          </span>
+        </a>
+        <a href="/financeiro" class="drawer-link {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 1.5 2.5 2 2.5 2s2.5.5 2.5 2a2.5 2.5 0 0 1-5 0"></path><path d="M12 6v12"></path></svg>
+            <span>Financeiro</span>
           </span>
         </a>
         <a href="/graficos" class="drawer-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>
@@ -112,7 +119,14 @@
         </a>
       </div>
 
-      <div class="nav-section-title">Conta e opções</div>
+        <a href="/importacao" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}" {% if active_nav == 'importar' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M12 18v-6"></path><path d="m9 15 3-3 3 3"></path></svg>
+            <span>Importação</span>
+          </span>
+        </a>
+      <details class="nav-options" id="navigation-options" data-disclosure {% if active_nav in ['mercadolivre', 'cadastros_api', 'movimentacoes', 'cadastros', 'estorno', 'backup'] %}open{% endif %}>
+      <summary>Mais opções</summary>
       <div class="drawer-links">
         <a href="/integracoes/mercadolivre" class="drawer-link {% if active_nav == 'mercadolivre' %}active{% endif %}" {% if active_nav == 'mercadolivre' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
@@ -129,12 +143,7 @@
             <span>Cadastros API</span>
           </span>
         </a>
-        <a href="/importar" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}" {% if active_nav == 'importar' %}aria-current="page"{% endif %}>
-          <span class="drawer-link-main">
-            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M12 18v-6"></path><path d="m9 15 3-3 3 3"></path></svg>
-            <span>Importar planilhas</span>
-          </span>
-        </a>
+
         <a href="/movimentacoes" class="drawer-link {% if active_nav == 'movimentacoes' %}active{% endif %}" {% if active_nav == 'movimentacoes' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
             <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>
@@ -160,6 +169,7 @@
           </span>
         </a>
       </div>
+      </details>
     </nav>
   </aside>
 
@@ -197,6 +207,7 @@
         backdrop.classList.toggle("open", open);
         toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
         drawer.setAttribute("aria-hidden", open ? "false" : "true");
+        drawer.inert = !open;
         backdrop.setAttribute("aria-hidden", open ? "false" : "true");
         document.body.style.overflow = open ? "hidden" : "";
         if (open) {
@@ -213,6 +224,13 @@
       closeBtn.addEventListener("click", function () { setOpen(false, true); });
       backdrop.addEventListener("click", function () { setOpen(false, true); });
       document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Tab" && drawer.classList.contains("open")) {
+          const focusable = Array.from(drawer.querySelectorAll('a[href], button, summary')).filter(el => el.getClientRects().length);
+          const first = focusable[0], last = focusable[focusable.length - 1];
+          if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+          else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+        }
+
         if (ev.key === "Escape" && drawer.classList.contains("open")) {
           setOpen(false, true);
         }

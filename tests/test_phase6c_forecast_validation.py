@@ -11,12 +11,12 @@ def test_walk_forward_and_serialization():
     points = tuple(DailyDemandPoint(start + timedelta(days=i), 2, 0, S.DISPONIVEL, S.DISPONIVEL) for i in range(100))
     sku = SkuForecastInput(1, 'A', 'A', daily_points=points)
     result = run_backtest([sku], max_folds=2)
-    assert len(result['results']) == 6
+    assert len(result['results']) == 8
     assert all(r['windows'] == 2 for r in result['results'])
     assert json.loads(json.dumps(result)) == result
     changed = tuple(p if p.data <= start + timedelta(days=78) else DailyDemandPoint(p.data, 20, 0, S.DISPONIVEL, S.DISPONIVEL) for p in points)
     other = run_backtest([SkuForecastInput(1, 'A', 'A', daily_points=changed)], horizons=(21,), max_folds=1)
-    before = [r for r in result['results'] if r['horizon'] == 21]
+    before = run_backtest([sku], horizons=(21,), max_folds=1)['results']
     after = other['results']
     assert all(abs((a['bias'] * a['actual'] + a['actual']) / a['windows'] - (b['bias'] * b['actual'] + b['actual']) / b['windows']) < 1e-6 for a, b in zip(before, after))
 
@@ -40,7 +40,7 @@ def test_two_years_seasonal_series_compares_both_channels():
     result = run_backtest([SkuForecastInput(1, "A", "A", has_full_channel=True, daily_points=tuple(points))])
     assert len(result["fold_cutoffs"]) == 8
     assert {row["channel"] for row in result["results"]} == {"CASA", "FULL"}
-    assert {row["horizon"] for row in result["results"]} == {7, 14, 21}
+    assert {row["horizon"] for row in result["results"]} == {7, 14, 21, 28}
     assert result["annual_seasonality"]["status"] == "evaluated"
     assert result["annual_seasonality"]["evaluated_windows"] > 0
     assert all(0 <= row["coverage_p80"] <= row["coverage_p90"] <= 1 for row in result["results"])
@@ -93,7 +93,7 @@ def test_pre_opening_sales_do_not_create_available_training_days(tmp_path):
     assert inv.get_stock_balance(product.id).fisico == 20
     report = run_backtest(series, max_folds=1)
     assert report["results"] == []
-    assert report["skipped"] == {"insufficient_history": 3}
+    assert report["skipped"] == {"insufficient_history": 4}
     assert report["availability_coverage"]["CASA"][S.DESCONHECIDO.value] == 365
     assert report["availability_coverage"]["CASA"]["recorded_units_on_censored_days"] == 2
 

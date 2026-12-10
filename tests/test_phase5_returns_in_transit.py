@@ -780,3 +780,39 @@ def test_v3_to_v4_migration_backfills_open_and_closed_returns(tmp_path: Path) ->
 
     bal = inv.get_stock_balance(preto_m.id)
     assert (bal.fisico, bal.indisponivel, bal.disponivel, bal.devolucoes_em_transito) == (8, 1, 7, 2)
+
+
+def test_full_destinations_and_ambiguous_triage(tmp_path):
+    from ml_inventory.application.full_triage import Triagem, apply_triage
+
+    database = tmp_path / "rotas.db"
+    inv, ids = _setup_catalog(database)
+    product = ids["preto_m"]
+    def returned(order, units):
+        return inv.sync_order_item(OrderItemInput(
+            numero_venda=order, chave_item_externa=order, data_venda="2026-12-09T10:00:00-03:00",
+            canal=CanalLogistico.FULL, quantidade_pedida=units, produto_id=product,
+            sku_bruto="PM", estado_alvo=EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+        ))
+
+    home = returned("CASA1", 2)
+    returned("FULL1", 1)
+    returned("AMBIGUA", 2)
+    inv.route_full_return(home.id, "CASA")
+    assert inv.get_stock_balance(product).devolucoes_em_transito == 2
+    line = ("AMBIGUA", "PM", "Product is once again available for sale")
+    triage = Triagem("arquivo.xlsx", "hash", (("FULL1", *line[1:]), line, line))
+    conn = connect_sqlite(database)
+    try:
+        assert apply_triage(conn, triage) == (1, 2)
+        assert apply_triage(conn, triage) == (0, 2)
+        conn.commit()
+    finally:
+        conn.close()
+    assert inv.get_stock_balance(product).fisico == 10
+    for condition in (TipoRetorno.VENDA_OK, TipoRetorno.AVARIADA):
+        inv.record_return_receipt(item_pedido_id=home.id, produto_id=product, quantidade=1,
+                                  tipo_retorno=condition, ocorrido_em="2026-12-09T12:00:00-03:00")
+    balance = inv.get_stock_balance(product)
+    assert (balance.fisico, balance.disponivel, balance.devolucoes_em_transito) == (12, 11, 0)
+    assert [r["numero_venda"] for r in inv.list_unrouted_full_returns()] == ["AMBIGUA"]

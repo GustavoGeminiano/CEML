@@ -128,7 +128,7 @@ class _Metrics:
 def run_backtest(
     series: Iterable[SkuForecastInput],
     *,
-    horizons: tuple[int, ...] = (7, 14, 21),
+    horizons: tuple[int, ...] = (7, 14, 21, 28),
     max_folds: int = 8,
 ) -> dict:
     """Compare both models on the same complete, available test windows."""
@@ -181,7 +181,8 @@ def run_backtest(
     report["availability_coverage"] = _availability_coverage(skus, (last - first).days + 1)
     stride = max(horizons)
     for fold in range(max_folds):
-        offset = (fold + 1) * stride
+        first_window = max(1, min(stride, (last - first).days + 1 - _MIN_TRAINING_DAYS))
+        offset = first_window + fold * stride
         if offset > (last - first).days:
             break
         cutoff = last - timedelta(days=offset)

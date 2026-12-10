@@ -24,7 +24,8 @@ import uvicorn
 
 from ml_inventory.adapters.web.app import create_app
 from ml_inventory.adapters.web.paths import normalize_modo_base, resolve_data_dir, resolve_db_path
-from ml_inventory.domain.enums import ModoBase
+from ml_inventory.application.report_batch import run_report_batch
+from ml_inventory.domain.enums import AbrangenciaLoteFull, ModoBase
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -398,9 +399,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Atalho para --modo piloto (pasta e banco isolados da operação real).",
     )
     parser.add_argument("--no-browser", action="store_true", help="Não abrir navegador automaticamente.")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--importar-lote", nargs="+", metavar="XLSX",
+        help="Importar relatórios Vendas BR e Estoque Geral Full e encerrar.",
+    )
+    parser.add_argument(
+        "--abrangencia-full", choices=["completo", "parcial"],
+        help="Abrangência dos snapshots Full do lote (padrão: completo).",
+    )
+    parser.add_argument(
+        "--referencia-full",
+        help="Data/hora ISO de referência quando o lote contém um único relatório Full.",
+    )
+    parser.add_argument(
+        "--triagem-full", metavar="ARQUIVO",
+        help="Aplicar a triagem Full na mesma transação do lote.",
+    )
+    raw_args = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser.parse_args(raw_args)
+    except SystemExit as exc:
+        if exc.code and "--importar-lote" in raw_args:
+            return 1
+        raise
 
     chosen_mode = "piloto" if args.piloto else args.modo
+
+    if args.importar_lote is not None:
+        try:
+            mode = normalize_modo_base(chosen_mode or os.environ.get("CONTROLE_ESTOQUE_MODO"))
+            data_dir = resolve_data_dir(args.data_dir, modo=mode)
+            result = run_report_batch(
+                resolve_db_path(args.db, explicit_data_dir=data_dir, modo=mode),
+                args.importar_lote,
+                abrangencia=AbrangenciaLoteFull(args.abrangencia_full or "completo"),
+                referencia_em=args.referencia_full,
+                triagem_path=args.triagem_full,
+            )
+        except Exception as exc:
+            if sys.stderr is not None:
+                print(f"Falha na execução do lote: {exc}", file=sys.stderr)
+            return 1
+        if sys.stdout is not None:
+            print(f"{result.status} ({result.execucao}) — {result.log_path}")
+        return result.exit_code
+
+    if any((args.abrangencia_full, args.referencia_full, args.triagem_full)):
+        if sys.stderr is not None:
+            print("As opções Full exigem --importar-lote.", file=sys.stderr)
+        return 1
 
     try:
         launch_app(

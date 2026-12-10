@@ -28,6 +28,7 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
 
         routes = [
             "/estoque",
+            "/financeiro",
             "/graficos",
             "/reposicao",
             "/contagem",
@@ -49,6 +50,6 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
             assert 'href="#conteudo-principal"' in resp.text
             assert 'class="page-stage"' in resp.text
 
-        for offline_route in ("/estoque", "/reposicao"):
+        for offline_route in ("/estoque", "/reposicao", "/financeiro"):
             resp = client.get(offline_route)
             assert "http://" not in resp.text and "https://" not in resp.text

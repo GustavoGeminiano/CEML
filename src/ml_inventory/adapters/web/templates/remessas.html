@@ -54,8 +54,7 @@
 </section>
 {% endif %}
 
-<section class="card" id="nova-remessa">
-  <h2>Registrar envio ao Full</h2>
+<details class="card disclosure" id="nova-remessa" data-disclosure><summary>Registrar envio ao Full</summary><div class="disclosure-body">
   <p class="muted">Ao registrar o envio, a quantidade sai do físico em casa e entra em <strong>Em Trânsito (Full)</strong> na mesma operação.</p>
   {% if prefill_notice %}
   <div class="alert alert-info" role="status">{{ prefill_notice }}</div>
@@ -107,7 +106,7 @@
       <button type="submit" class="btn btn-primary">Confirmar envio ao Full</button>
     </div>
   </form>
-</section>
+</div></details>
 
 <section class="card">
   <div class="section-head">

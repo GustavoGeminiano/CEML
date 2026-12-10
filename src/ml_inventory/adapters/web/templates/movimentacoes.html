@@ -13,8 +13,7 @@
 </section>
 
 <div class="grid-3">
-  <section class="card">
-    <h2>Entrada de compra</h2>
+  <details class="card disclosure" id="options-movimentacoes-1" data-disclosure><summary>Entrada de compra</summary><div class="disclosure-body">
     <p class="muted">Soma peças novas compradas de fornecedor ao estoque físico em casa.</p>
     <form method="post" action="/movimentacoes/compra">
       <div class="form-group">
@@ -40,10 +39,9 @@
       </div>
       <button type="submit" class="btn btn-primary">Registrar compra</button>
     </form>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Retirada do Full para casa</h2>
+  <details class="card disclosure" id="options-movimentacoes-2" data-disclosure><summary>Retirada do Full para casa</summary><div class="disclosure-body">
     <p class="muted">Peça que estava no estoque do Full e voltou fisicamente para a sua casa.</p>
     <form method="post" action="/movimentacoes/retirada-full">
       <div class="form-group">
@@ -76,10 +74,9 @@
       </div>
       <button type="submit" class="btn btn-primary">Registrar retirada do Full</button>
     </form>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Confirmar devolução física</h2>
+  <details class="card disclosure" id="options-movimentacoes-3" data-disclosure><summary>Confirmar devolução física</summary><div class="disclosure-body">
     <p class="muted">A devolução só volta ao físico após você conferir se chegou vendável ou avariada.</p>
     <form method="post" action="/movimentacoes/devolucao">
       <div class="form-group">
@@ -115,11 +112,10 @@
       </div>
       <button type="submit" class="btn btn-primary">Confirmar devolução</button>
     </form>
-  </section>
+  </div></details>
 </div>
 
-<section class="card">
-  <h2>Últimas movimentações registradas</h2>
+<details class="card disclosure" id="options-movimentacoes-4" data-disclosure><summary>Últimas movimentações registradas</summary><div class="disclosure-body">
   {% if recent_movements %}
   <div class="table-wrap">
     <table>
@@ -157,5 +153,5 @@
   {% else %}
   <p class="muted mb-0">Nenhuma movimentação registrada ainda.</p>
   {% endif %}
-</section>
+</div></details>
 {% endblock %}

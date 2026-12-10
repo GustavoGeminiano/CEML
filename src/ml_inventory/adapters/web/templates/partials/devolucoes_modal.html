@@ -142,6 +142,7 @@
   {% endif %}
 </div>
 {% if include_table_oob %}
+{% include "partials/estoque_resumo.html" %}
 <div id="estoque-tabela-container" hx-swap-oob="innerHTML">
   {% include "partials/estoque_table.html" %}
 </div>

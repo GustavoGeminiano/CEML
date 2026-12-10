@@ -1,0 +1,450 @@
+{% extends "base.html" %}
+{% macro money(n) -%}
+{% if n is none %}Pendente{% else %}R$ {{ "{:,}".format((n|abs)//100).replace(",",".") if n >= 0 else "-" ~ "{:,}".format((n|abs)//100).replace(",",".") }},{{ "%02d"|format((n|abs)%100) }}{% endif %}
+{%- endmacro %}
+{% macro competence() %}<input type="hidden" name="month" value="{{ month }}">{% endmacro %}
+
+{% block content %}
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Financeiro</h1>
+      <p class="subtitle">Custo das peças, gastos do mês e resultado gerencial estimado separado do caixa.</p>
+    </div>
+    <form method="get" action="/financeiro" class="inline-form">
+      <label for="fin-competencia" class="filter-group-label mb-0">Competência</label>
+      <input id="fin-competencia" type="month" name="month" required value="{{ month }}" class="compact-input-md">
+      <button type="submit" class="btn btn-primary">Consultar</button>
+    </form>
+  </div>
+
+  <hr class="sheet-divider">
+
+  <div class="finance-status-row" aria-label="Situação do balanço">
+    <span class="badge {% if closed %}badge-ok{% else %}badge-info{% endif %}">
+      {{ 'Mês fechado' if closed else 'Mês aberto' }}
+    </span>
+    <span class="badge {% if b.pending %}badge-warn{% else %}badge-ok{% endif %}">
+      {{ 'Resultado parcial' if b.pending else 'Resultado gerencial estimado' }}
+    </span>
+    {% if stale %}
+    <span class="badge badge-danger">Revisão necessária</span>
+    {% endif %}
+    <span class="muted">
+      Margem estimada:
+      <strong>{{ ('%.1f'|format(b.margin)).replace('.',',') ~ '%' if b.margin is not none and not b.incomplete else 'Pendente' }}</strong>
+    </span>
+  </div>
+
+  <div class="equation-box">
+    Vendas − reembolsos + créditos − custo das peças vendidas − taxas e demais despesas = resultado estimado
+  </div>
+
+  <div class="finance-grid">
+    {% for key, label in [
+      ('revenue', 'Faturamento conhecido'),
+      ('refunds', 'Reembolsos confirmados'),
+      ('cogs', 'Custo das peças vendidas'),
+      ('fees', 'Taxas e fretes'),
+      ('expenses', 'Outras despesas'),
+      ('credits', 'Créditos e bonificações'),
+      ('result', 'Resultado estimado'),
+    ] %}
+    {% set is_partial_item = (key == 'result' and b.incomplete) or (key in b.incomplete and b[key]) %}
+    {% set is_pending_zero = (key in b.incomplete and not b[key]) %}
+    {% set is_prev_pending_zero = (key in previous.incomplete and not previous[key]) %}
+    <div class="finance-metric{% if key == 'result' %} finance-metric-highlight{% endif %}">
+      <span class="finance-metric-label">{{ label }}</span>
+      <strong>{{ 'Pendente' if is_pending_zero else money(b[key]) }}</strong>
+      {% if is_partial_item %}
+      <small class="finance-partial-tag">Valor parcial</small>
+      {% endif %}
+      <span class="finance-prev">
+        {{ previous_month }}: {{ 'Pendente' if is_prev_pending_zero else money(previous[key]) }}
+      </span>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="card">
+  <div class="section-head">
+    <div>
+      <h2>Conferir mês e detalhes do balanço</h2>
+      <p class="subtitle">Confirme pendências antes de fechar a competência. Valores faltantes aparecem como parciais.</p>
+    </div>
+  </div>
+
+  {% if b.pending %}
+  <div class="alert alert-warning" role="status">
+    <strong>Itens pendentes na conferência ({{ b.pending|length }}):</strong>
+    <ul class="finance-pending-list">
+      {% for item in b.pending %}
+      <li>{{ item }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% else %}
+  <div class="alert alert-success" role="status">
+    Sem pendências identificadas nesta competência.
+  </div>
+  {% endif %}
+
+  <details class="inline-disclosure" id="fin-conferencia" data-disclosure>
+    <summary>Confirmar conferência do extrato</summary>
+    <div class="disclosure-body">
+      <p class="muted mt-1">Depois de registrar os valores e as diferenças do mês, confirme cada grupo conferido.</p>
+      <div class="inline-form">
+        {% for kind, label in [('fee', 'tarifas e fretes'), ('refund', 'reembolsos')] %}
+        <form method="post" action="/financeiro/lancamento" class="inline-form">
+          {{ competence() }}
+          <input type="hidden" name="origin" value="conferencia:{{ month }}">
+          <input type="hidden" name="kind" value="{{ kind }}">
+          <input type="hidden" name="description" value="Conferência mensal de {{ label }}">
+          <input type="hidden" name="amount" value="0">
+          <input type="hidden" name="day" value="{{ month }}-01">
+          <button type="submit" class="btn">Conferi {{ label }}</button>
+        </form>
+        {% endfor %}
+      </div>
+    </div>
+  </details>
+
+  <details class="inline-disclosure" id="fin-caixa" data-disclosure>
+    <summary>Fluxo de caixa confirmado</summary>
+    <div class="disclosure-body">
+      <div class="stat-row">
+        <div class="stat-box">
+          <span class="stat-label">Recebido</span>
+          <span class="stat-val">{{ money(b.receipts) }}</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Pago</span>
+          <span class="stat-val">{{ money(b.payments) }}</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Saldo de caixa</span>
+          <span class="stat-val">{{ money(b.cash_result) }}</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Compras de estoque (competência)</span>
+          <span class="stat-val">{{ money(b.purchases) }}</span>
+        </div>
+      </div>
+      <p class="muted mb-0">Somente lançamentos com data efetiva de pagamento ou recebimento entram no caixa. Compras de estoque não são abatidas duas vezes no CMV.</p>
+    </div>
+  </details>
+
+  <details class="inline-disclosure" id="fin-produtos" data-disclosure>
+    <summary>Contribuição por produto ({{ b.products|length }})</summary>
+    <div class="disclosure-body">
+      {% if b.products %}
+      <div class="table-wrap">
+        <table class="responsive-table">
+          <thead>
+            <tr>
+              <th>Peça</th>
+              <th class="num">Receita</th>
+              <th class="num">CMV</th>
+              <th class="num">Contribuição antes de gastos</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for p in b.products %}
+            <tr>
+              <td class="cell-primary" data-label="Peça">
+                <strong>{{ p.name }}</strong>
+                {% if p.partial %}<span class="badge badge-warn ml-2">Dados parciais</span>{% endif %}
+              </td>
+              <td class="num" data-label="Receita">{{ money(p.revenue) }}</td>
+              <td class="num" data-label="CMV">{{ money(p.cogs) }}</td>
+              <td class="num" data-label="Contribuição antes de gastos">
+                <strong>{{ money(p.revenue - p.cogs if not p.partial else none) }}</strong>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="muted mb-0">Sem produtos com movimento nesta competência.</p>
+      {% endif %}
+    </div>
+  </details>
+
+  <details class="inline-disclosure" id="fin-fechamento" data-disclosure>
+    <summary>Fechamento e histórico ({{ versions|length }})</summary>
+    <div class="disclosure-body">
+      <form method="post" action="/financeiro/{{ 'reopen' if closed else 'close' }}" class="inline-form mb-3">
+        {{ competence() }}
+        <div class="form-group mb-0">
+          <label for="fin-close-reason">Observação{{ ' (obrigatória para reabrir)' if closed else ' (opcional)' }}</label>
+          <input id="fin-close-reason" type="text" name="reason" {{ 'required' if closed }} placeholder="Ex.: Conferido com o extrato do mês" class="compact-input-lg">
+        </div>
+        <button type="submit" class="btn {% if closed %}btn-danger{% else %}btn-primary{% endif %}">
+          {{ 'Reabrir mês' if closed else 'Salvar fechamento parcial' if b.pending else 'Fechar mês' }}
+        </button>
+      </form>
+
+      {% for v in versions %}
+      <details class="subpanel">
+        <summary>
+          <strong>{{ v.event }}</strong> · {{ v.recorded | fmt_dt }}
+          {% if v.reason %} · <span class="muted">{{ v.reason }}</span>{% endif %}
+          — Resultado registrado: <strong>{{ money(v.data.balance.result) }}</strong>
+        </summary>
+        <div class="disclosure-body">
+          <p class="muted">
+            Faturamento {{ money(v.data.balance.revenue) }} ·
+            Reembolsos {{ money(v.data.balance.refunds) }} ·
+            CMV {{ money(v.data.balance.cogs) }} ·
+            Taxas {{ money(v.data.balance.fees) }} ·
+            Despesas {{ money(v.data.balance.expenses) }}
+          </p>
+          {% if v.data.entries %}
+          <ul class="list-compact">
+            {% for e in v.data.entries %}
+            <li>{{ e.day }} · {{ e.description }} · <strong>{{ money(e.cents) }}</strong> · <code>{{ e.origin }}</code></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {% if v.data.balance.pending %}
+          <p class="muted mt-2 mb-0">Pendências no fechamento:</p>
+          <ul class="list-compact">
+            {% for item in v.data.balance.pending %}
+            <li>{{ item }}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+  </details>
+</section>
+
+<section class="card" id="custos-pecas">
+  <div class="section-head">
+    <div>
+      <h2>Custo das peças</h2>
+      <p class="subtitle">Selecione uma ou mais peças físicas e informe o custo unitário e desde quando ele vale. Kits somam os custos dos componentes.</p>
+    </div>
+  </div>
+
+  {% if pieces %}
+  <form method="post" action="/financeiro/custos">
+    {{ competence() }}
+    <div class="table-wrap mb-3">
+      <table class="responsive-table">
+        <thead>
+          <tr>
+            <th class="finance-check-col">
+              <input type="checkbox" id="fin-select-all" aria-label="Selecionar todas as peças">
+            </th>
+            <th>Peça</th>
+            <th class="num">Custo vigente</th>
+            <th>Válido desde</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in pieces %}
+          <tr>
+            <td class="finance-check-col" data-label="Selecionar">
+              <input type="checkbox" class="finance-piece-check" name="product" value="{{ p.id }}" aria-label="Selecionar {{ p.nome }}">
+            </td>
+            <td class="cell-primary" data-label="Peça">
+              <strong>{{ p.nome }}</strong>
+              <div class="muted">
+                {% if p.cor %}{{ p.cor }}{% endif %}
+                {% if p.tamanho %}{% if p.cor %} · {% endif %}{{ p.tamanho }}{% endif %}
+                {% if p.cor or p.tamanho %} · {% endif %}<code>{{ p.codigo_interno }}</code>
+              </div>
+            </td>
+            <td class="num" data-label="Custo vigente">
+              {% if p.cents is none %}
+              <span class="badge badge-warn">Desconhecido</span>
+              {% else %}
+              <strong>{{ money(p.cents) }}</strong>
+              {% endif %}
+            </td>
+            <td data-label="Válido desde">{{ p.valid_from or "—" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-3 align-end">
+      <div class="form-group mb-0">
+        <label for="fin-cost-start">Válido desde</label>
+        <input id="fin-cost-start" type="date" required name="start" value="{{ today }}">
+      </div>
+      <div class="form-group mb-0">
+        <label for="fin-cost-amount">Custo unitário (R$)</label>
+        <input id="fin-cost-amount" type="text" inputmode="decimal" name="amount" placeholder="Vazio = desconhecido">
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary">Aplicar custo</button>
+      </div>
+    </div>
+    <p class="muted mt-2 mb-0">Alterar o custo a partir de hoje preserva o custo histórico dos meses anteriores. Deixe em branco para marcar como desconhecido (digite 0 para R$ 0,00).</p>
+  </form>
+  {% else %}
+  <p class="muted mb-0">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre as peças</a> primeiro.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="gastos-lancamentos">
+  <div class="section-head">
+    <div>
+      <h2>Gastos e lançamentos</h2>
+      <p class="subtitle">Importe tarifas do Vendas BR ou registre despesas, compras de estoque, reembolsos e recebimentos.</p>
+    </div>
+  </div>
+
+  <details class="inline-disclosure" id="fin-tarifas" data-disclosure>
+    <summary>Importar tarifas do Vendas BR</summary>
+    <div class="disclosure-body">
+      <p class="muted">Usa a planilha <strong>Vendas BR</strong> salva em <a href="/importacao">Importação</a> e o mês de faturamento das tarifas. Confira o extrato antes de lançar diferenças; para corrigir uma tarifa manualmente, reutilize a referência <code>ML:…</code> exibida abaixo.</p>
+      <form method="post" action="/financeiro/tarifas">
+        {{ competence() }}
+        <button type="submit" class="btn">Importar tarifas desta competência</button>
+      </form>
+    </div>
+  </details>
+
+  <details class="inline-disclosure" id="fin-novo-lancamento" data-disclosure>
+    <summary>Registrar ou corrigir lançamento</summary>
+    <div class="disclosure-body">
+      <form method="post" action="/financeiro/lancamento">
+        {{ competence() }}
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="fin-kind">Tipo</label>
+            <select id="fin-kind" name="kind">
+              {% for k, label in kinds.items() %}
+              <option value="{{ k }}">{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="fin-day">Data de competência</label>
+            <input id="fin-day" type="date" name="day" value="{{ month }}-01" required>
+          </div>
+          <div class="form-group">
+            <label for="fin-amount">Valor (R$)</label>
+            <input id="fin-amount" type="text" inputmode="decimal" name="amount" placeholder="Ex.: 80,00" required>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="fin-desc">Descrição</label>
+            <input id="fin-desc" type="text" name="description" placeholder="Ex.: Embalagens / Aluguel" required>
+          </div>
+          <div class="form-group">
+            <label for="fin-cat">Categoria</label>
+            <input id="fin-cat" type="text" name="category" placeholder="Ex.: Embalagem, Publicidade">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="fin-paid">Pago ou recebido em (opcional — entra no caixa)</label>
+            <input id="fin-paid" type="date" name="paid_on">
+          </div>
+          <div class="form-group">
+            <label for="fin-origin">Referência de origem (evita duplicar)</label>
+            <input id="fin-origin" type="text" name="origin" required value="{{ token }}">
+          </div>
+        </div>
+        <div class="grid-2 align-end mb-2">
+          <label class="checkbox-row">
+            <input type="checkbox" name="recurring">
+            <span>Repetir despesa mensalmente</span>
+          </label>
+          <div class="form-group mb-0">
+            <label for="fin-end-month">Último mês da recorrência (opcional)</label>
+            <input id="fin-end-month" type="month" name="end_month">
+          </div>
+        </div>
+        <p class="muted">Use o código do comprovante ou a referência exibida na conferência. Repetir o tipo e a referência atualiza o mesmo lançamento.</p>
+        <button type="submit" class="btn btn-primary">Salvar lançamento</button>
+      </form>
+    </div>
+  </details>
+
+  {% if series %}
+  <details class="inline-disclosure" id="fin-recorrentes" data-disclosure>
+    <summary>Despesas recorrentes ({{ series|length }})</summary>
+    <div class="disclosure-body">
+      {% for r in series %}
+      <form method="post" action="/financeiro/encerrar-serie" class="inline-form mb-2">
+        {{ competence() }}
+        <input type="hidden" name="origin" value="{{ r.origin }}">
+        <strong>{{ r.description }} · {{ money(r.cents) }}</strong>
+        <label class="mb-0">Última competência
+          <input type="month" name="end_month" min="{{ r.start[:7] }}" value="{{ r.end_month or '' }}" required class="compact-input-md">
+        </label>
+        <button type="submit" class="btn btn-sm">Definir término</button>
+      </form>
+      {% endfor %}
+      <p class="muted mb-0">O término limita a criação de novas parcelas. Parcelas já registradas podem ser corrigidas pela referência.</p>
+    </div>
+  </details>
+  {% endif %}
+
+  <h3 class="mt-3">Lançamentos na competência ({{ entries|length }})</h3>
+  {% if entries %}
+  <div class="table-wrap">
+    <table class="responsive-table">
+      <thead>
+        <tr>
+          <th>Data</th>
+          <th>Descrição</th>
+          <th>Tipo / Categoria</th>
+          <th class="num">Valor</th>
+          <th>Pagamento / Recebimento</th>
+          <th>Referência</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td data-label="Data">{{ e.day }}</td>
+          <td class="cell-primary" data-label="Descrição"><strong>{{ e.description }}</strong></td>
+          <td data-label="Tipo / Categoria">
+            <span class="badge badge-muted">{{ kinds[e.kind] }}</span>
+            {% if e.category and e.category != kinds[e.kind] %}
+            <span class="muted">· {{ e.category }}</span>
+            {% endif %}
+          </td>
+          <td class="num" data-label="Valor"><strong>{{ money(e.cents) }}</strong></td>
+          <td data-label="Pagamento / Recebimento">
+            {% if e.paid_on %}
+            <span class="badge badge-ok">Liquidado em {{ e.paid_on }}</span>
+            {% else %}
+            <span class="muted">Sem data efetiva</span>
+            {% endif %}
+          </td>
+          <td data-label="Referência"><code>{{ e.origin }}</code></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted mb-0">Nenhum lançamento nesta competência.</p>
+  {% endif %}
+</section>
+
+<script>
+  (function () {
+    const selectAll = document.getElementById("fin-select-all");
+    if (!selectAll) return;
+    selectAll.addEventListener("change", function () {
+      document.querySelectorAll(".finance-piece-check").forEach(function (box) {
+        box.checked = selectAll.checked;
+      });
+    });
+  })();
+</script>
+{% endblock %}

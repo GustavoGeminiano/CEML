@@ -208,6 +208,8 @@ class FullPositionEntry:
     devolvidas_comprador: int = 0
     produto_id: int | None = None
     sku_bruto: str | None = None
+    titulo_produto: str | None = None
+    anuncios: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,6 +259,9 @@ class ParsedVendasBrRow:
     observado_em: str | None = None
     receita_produtos_centavos: int | None = None
     receita_fonte: str | None = None
+    tarifa_venda_centavos: int | None = None
+    tarifa_envio_centavos: int | None = None
+    mes_tarifas: str | None = None
     requer_revisao_troca: bool = False
 
 
@@ -307,6 +312,7 @@ class ImportPreviewResult:
     pacotes_pai_ignorados: int = 0
     detalhes_pendentes: tuple[dict[str, object], ...] = ()
     avisos: tuple[str, ...] = ()
+    produtos_cadastrados: int = 0
 
 
 @dataclass(frozen=True)
@@ -330,6 +336,7 @@ class ImportExecutionResult:
     pacotes_pai_ignorados: int = 0
     sugestoes_recebimento_full: tuple[dict[str, object], ...] = ()
     avisos: tuple[str, ...] = ()
+    produtos_cadastrados: int = 0
 
 
 @dataclass(frozen=True)

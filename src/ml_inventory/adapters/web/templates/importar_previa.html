@@ -43,6 +43,15 @@
   <div class="alert alert-warning" role="status">{{ aviso }}</div>
   {% endfor %}
 
+  {% if catalog_only %}
+  <p>Esta etapa cadastra peças com identidade confirmável. Após salvar a contagem de abertura, volte para importar as vendas.</p>
+  {% elif preview.tipo.value == "ESTOQUE_FULL" %}
+  <p>As quantidades deste relatório atualizam o estoque do Full.</p>
+  {% endif %}
+  {% if preview.produtos_cadastrados %}
+  <p>Peças a cadastrar: {{ preview.produtos_cadastrados }}</p>
+  {% endif %}
+  {% if not catalog_only %}
   <div class="stat-row">
     <div class="stat-box"><span class="stat-label">Total analisado</span><span class="stat-val">{{ preview.total_itens }}</span></div>
     <div class="stat-box"><span class="stat-label">Novos</span><span class="stat-val">{{ preview.novos }}</span></div>
@@ -88,11 +97,15 @@
   </div>
   {% endif %}
 
+  {% endif %}
   <form method="post" action="/importar/confirmar" class="inline-form">
     <input type="hidden" name="token" value="{{ preview_token }}">
     <button type="submit" class="btn btn-primary" {% if preview.ja_importado_identico %}disabled{% endif %}>
-      Confirmar importação
+      {{ "Cadastrar peças" if catalog_only else "Confirmar importação" }}
     </button>
+    {% if not catalog_only and preview.produtos_cadastrados and not preview.ja_importado_identico %}
+    <button type="submit" name="mode" value="catalog" class="btn">Somente cadastrar peças</button>
+    {% endif %}
     <a href="/importar" class="btn">Cancelar</a>
   </form>
 </section>

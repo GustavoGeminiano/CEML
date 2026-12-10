@@ -665,6 +665,7 @@ class InventoryService:
         abertura_em: datetime | str,
         physical_counts: Sequence[tuple[int, int] | tuple[int, int, int]],
         pasta_backup: str | None = None,
+        expected_product_ids: set[int] | None = None,
         motivo: str = "Contagem física inicial de abertura",
     ) -> list[MovementRecord]:
         """Initialize `abertura_em` and record opening physical counts (never ODS balances).
@@ -677,7 +678,7 @@ class InventoryService:
             with transaction(conn):
                 return self._record_opening_in_conn(
                     conn, abertura_em=abertura_em, physical_counts=physical_counts,
-                    pasta_backup=pasta_backup, motivo=motivo,
+                    pasta_backup=pasta_backup, motivo=motivo, expected_product_ids=expected_product_ids,
                 )
         finally:
             conn.close()
@@ -689,6 +690,7 @@ class InventoryService:
         abertura_em: datetime | str,
         physical_counts: Sequence[tuple[int, int] | tuple[int, int, int]],
         pasta_backup: str | None = None,
+        expected_product_ids: set[int] | None = None,
         motivo: str = "Contagem física inicial de abertura",
     ) -> list[MovementRecord]:
         cutoff_iso = format_iso_sao_paulo(abertura_em, field_name="abertura_em")
@@ -701,6 +703,16 @@ class InventoryService:
             raise DuplicateError(
                 f"Opening cutoff already initialized at {existing_cfg['abertura_em']}."
             )
+
+        if expected_product_ids is not None:
+            current_ids = {
+                row["id"] for row in conn.execute(
+                    """SELECT id FROM produtos
+                       WHERE ativo = 1 AND eh_kit = 0 AND fora_de_escopo = 0 AND controla_estoque = 1"""
+                )
+            }
+            if current_ids != expected_product_ids:
+                raise ValidationError("O catálogo mudou. Confira a lista de peças e envie novamente.")
 
         backup_val = (
             str(pasta_backup).strip()
@@ -822,34 +834,84 @@ class InventoryService:
         conn = self._connect()
         try:
             with transaction(conn):
-                product = self._fetch_product(conn, produto_id)
-                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
-                    raise ValidationError(
-                        f"Physical count applies only to tracked physical products ({product.codigo_interno})."
-                    )
-                current_fisico, _ = self._get_physical_totals(conn, produto_id)
-                delta = compute_count_delta(quantidade_contada, current_fisico, motivo)
-                mov = self._insert_movement(
-                    conn,
-                    produto_id=produto_id,
-                    tipo=TipoMovimentacao.AJUSTE_CONTAGEM,
-                    delta_fisico=delta,
-                    delta_indisponivel=0,
-                    quantidade_contada=quantidade_contada,
-                    motivo=normalize_whitespace(motivo),
-                    referencia_tipo="contagem",
-                    referencia_id=None,
-                    ocorrido_em=occurred_iso,
+                return self._record_physical_count_in_conn(
+                    conn, produto_id=produto_id, quantidade_contada=quantidade_contada,
+                    motivo=motivo, occurred_iso=occurred_iso,
                 )
-                self._record_daily_snapshots_in_conn(
-                    conn,
-                    snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
-                    produto_ids=[produto_id],
-                    fonte="CONTAGEM",
-                )
-                return mov
         finally:
             conn.close()
+
+    def _record_physical_count_in_conn(
+        self, conn: sqlite3.Connection, *, produto_id: int, quantidade_contada: int,
+        motivo: str, occurred_iso: str, request_id: int | None = None,
+    ) -> MovementRecord:
+        product = self._fetch_product(conn, produto_id)
+        if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+            raise ValidationError(
+                f"Physical count applies only to tracked physical products ({product.codigo_interno})."
+            )
+        current_fisico, _ = self._get_physical_totals(conn, produto_id)
+        delta = compute_count_delta(quantidade_contada, current_fisico, motivo)
+        mov = self._insert_movement(
+            conn,
+            produto_id=produto_id,
+            tipo=TipoMovimentacao.AJUSTE_CONTAGEM,
+            delta_fisico=delta,
+            delta_indisponivel=0,
+            quantidade_contada=quantidade_contada,
+            motivo=normalize_whitespace(motivo),
+            referencia_tipo="contagem",
+            referencia_id=request_id,
+            ocorrido_em=occurred_iso,
+        )
+        self._record_daily_snapshots_in_conn(
+            conn,
+            snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
+            produto_ids=[produto_id],
+            fonte="CONTAGEM",
+        )
+        return mov
+
+    def save_count_row(
+        self, *, produto_id: int, quantidade: int, version: int, request_id: int,
+    ) -> tuple[dict[str, int | None], bool]:
+        """Apply a count once, provided no stock movement followed the displayed state."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if not product.ativo:
+                    raise ValidationError("A peça está inativa.")
+                if not conn.execute("SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL").fetchone():
+                    raise ValidationError("Salve a abertura antes de editar a contagem.")
+                replay = conn.execute(
+                    """SELECT quantidade_contada FROM movimentacoes
+                    WHERE produto_id = ? AND referencia_tipo = 'contagem' AND referencia_id = ?""",
+                    (produto_id, request_id),
+                ).fetchone()
+                state = self._count_row_state(conn, produto_id)
+                if replay:
+                    if replay["quantidade_contada"] != quantidade:
+                        raise ValidationError("Este envio já foi usado com outra quantidade.")
+                    return state, False
+                if state["version"] != version:
+                    return state, True
+                self._record_physical_count_in_conn(
+                    conn, produto_id=produto_id, quantidade_contada=quantidade,
+                    motivo="Conferência física em casa", occurred_iso=_now_iso(), request_id=request_id,
+                )
+                return self._count_row_state(conn, produto_id), False
+        finally:
+            conn.close()
+
+    def _count_row_state(self, conn: sqlite3.Connection, produto_id: int) -> dict[str, int | None]:
+        row = conn.execute(
+            """SELECT COALESCE(MAX(id), 0) AS version, COALESCE(SUM(delta_fisico), 0) AS physical,
+                      MAX(CASE WHEN tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM') THEN 1 ELSE 0 END) AS counted
+               FROM movimentacoes WHERE produto_id = ?""",
+            (produto_id,),
+        ).fetchone()
+        return {"version": row["version"], "quantity": row["physical"] if row["counted"] else None}
 
     def record_full_withdrawal(
         self,
@@ -1715,7 +1777,7 @@ class InventoryService:
                 ).fetchone()
                 if row is None:
                     raise NotFoundError(f"Item de pedido {item_pedido_id} não encontrado.")
-                if row["canal"] != CanalLogistico.CASA.value or bool(row["fora_de_escopo"]):
+                if (row["canal"] != "CASA" and row["destino_devolucao"] != "CASA") or row["fora_de_escopo"]:
                     raise StateTransitionError(
                         "Recebimento de devolução em casa aplica-se apenas a pedidos do canal CASA dentro do escopo."
                     )
@@ -1814,7 +1876,7 @@ class InventoryService:
                 f"Cannot confirm physical return for item in state {current.value}."
             )
 
-        if row["canal"] == CanalLogistico.CASA.value and not bool(row["fora_de_escopo"]):
+        if (row["canal"] == "CASA" or row["destino_devolucao"] == "CASA") and not row["fora_de_escopo"]:
             self._ensure_order_item_components_in_conn(conn, item_id)
             comp_rows = conn.execute(
                 """
@@ -2740,7 +2802,7 @@ class InventoryService:
             conn.close()
 
     def list_stock_overview(
-        self, query: str | None = None, *, include_inactive: bool = False
+        self, query: str | None = None, *, include_inactive: bool = False, include_count_state: bool = False
     ) -> list[dict[str, object]]:
         """Return tracked physical products with home balances, transit, and dated Full positions."""
         conn = self._connect()
@@ -2809,6 +2871,9 @@ class InventoryService:
                         "full_reference_dates": full_dates,
                     }
                 )
+            if include_count_state:
+                for entry in overview:
+                    entry["count_state"] = self._count_row_state(conn, entry["product"].id)
             return overview
         finally:
             conn.close()
@@ -2995,6 +3060,44 @@ class InventoryService:
         finally:
             conn.close()
 
+    def list_unrouted_full_returns(self) -> list[dict]:
+        conn = self._connect()
+        try:
+            return [dict(row) for row in conn.execute("""
+                SELECT ip.id, ped.numero_venda, p.nome, ip.quantidade_pedida
+                FROM itens_pedido ip JOIN pedidos ped ON ped.id = ip.pedido_id
+                JOIN produtos p ON p.id = ip.produto_id
+                WHERE ip.canal = 'FULL' AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
+                  AND ip.destino_devolucao IS NULL AND ip.fora_de_escopo = 0
+                ORDER BY ped.data_venda DESC, ip.id
+            """)]
+        finally:
+            conn.close()
+
+    def route_full_return(self, item_id: int, destination: str) -> None:
+        if destination not in ("CASA", "FULL"):
+            raise ValidationError("Selecione o destino conferido.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                row = conn.execute("SELECT * FROM itens_pedido WHERE id=?", (item_id,)).fetchone()
+                if row is None or row["canal"] != "FULL" or row["fora_de_escopo"]:
+                    raise ValidationError("Selecione uma devolução Full válida.")
+                if row["destino_devolucao"] == destination:
+                    return
+                if row["estado_estoque"] != "DEVOLUCAO_ABERTA" or row["destino_devolucao"]:
+                    raise ValidationError("Esta devolução já foi concluída ou encaminhada.")
+                if not self._ensure_order_item_components_in_conn(conn, item_id):
+                    raise ValidationError("Confira o vínculo da peça antes de definir o destino.")
+                now = _now_iso()
+                conn.execute("UPDATE itens_pedido SET destino_devolucao=?, updated_at=? WHERE id=?",
+                             (destination, now, item_id))
+                if destination == "FULL":
+                    conn.execute("UPDATE itens_pedido SET estado_estoque='DEVOLVIDO_FINAL', "
+                                 "retorno_confirmado_em=?, data_evento_efetivo=? WHERE id=?", (now, now, item_id))
+        finally:
+            conn.close()
+
     def list_open_return_orders(self, produto_id: int) -> list[dict[str, object]]:
         """Return CASA `DEVOLUCAO_ABERTA` order items with remaining pending physical units of `produto_id`."""
         conn = self._connect()
@@ -3027,7 +3130,7 @@ class InventoryService:
                 JOIN pedidos ped ON ped.id = ip.pedido_id
                 LEFT JOIN produtos p_orig ON p_orig.id = ip.produto_id
                 WHERE ipc.produto_id = ?
-                  AND ip.canal = 'CASA'
+                  AND (ip.canal = 'CASA' OR ip.destino_devolucao = 'CASA')
                   AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
                   AND ip.fora_de_escopo = 0
                   AND (ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada) > 0
@@ -3595,8 +3698,11 @@ class InventoryService:
                     if comp_pid == produto_id:
                         total += qty
             return total
+        scope = "ip.canal = 'CASA'"
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= 7:
+            scope = "(ip.canal = 'CASA' OR ip.destino_devolucao = 'CASA')"
         row = conn.execute(
-            """
+            f"""
             SELECT COALESCE(
                 SUM(ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada),
                 0
@@ -3604,7 +3710,7 @@ class InventoryService:
             FROM itens_pedido_componentes ipc
             JOIN itens_pedido ip ON ip.id = ipc.item_pedido_id
             WHERE ipc.produto_id = ?
-              AND ip.canal = 'CASA'
+              AND {scope}
               AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
               AND ip.fora_de_escopo = 0;
             """,

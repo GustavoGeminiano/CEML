@@ -60,8 +60,7 @@
   {% include "partials/reposicao_painel.html" %}
 </div>
 
-<section class="card" id="compras-caminho">
-  <h2>Compras a caminho (Fornecedor → Casa)</h2>
+<details class="card disclosure" id="compras-caminho" data-disclosure><summary>Compras a caminho (Fornecedor → Casa)</summary><div class="disclosure-body">
   <p class="subtitle mb-2">
     Pedidos já feitos ao fornecedor reduzem a sugestão de compra imediatamente. Quando chegarem, clique em <strong>Já chegou</strong> para dar entrada em Casa.
   </p>
@@ -195,7 +194,7 @@
     </div>
   </details>
   {% endif %}
-</section>
+</div></details>
 
 <details class="card details-card">
   <summary>Parâmetros e prazos da reposição</summary>

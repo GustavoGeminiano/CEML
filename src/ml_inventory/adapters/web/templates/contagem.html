@@ -1,209 +1,84 @@
 {% extends "base.html" %}
+{% macro quantity(name, product, value=none) %}
+<div class="count-stepper">
+  <button class="btn" type="button" data-count-step="-1" aria-label="Diminuir quantidade de {{ product.nome }}">−</button>
+  <input name="{{ name }}" type="text" inputmode="numeric" pattern="[0-9]*"
+         maxlength="10" placeholder="N/A" value="{{ value if value is not none else '' }}"
+         aria-label="Quantidade de {{ product.nome }} (em branco se não contada)">
+  <button class="btn" type="button" data-count-step="1" aria-label="Aumentar quantidade de {{ product.nome }}">+</button>
+</div>
+{% endmacro %}
+{% macro piece(p) %}
+<div class="count-piece">
+  <strong>{{ p.nome }}</strong>
+  <span class="muted">{{ p.modelo or "Modelo —" }} · {{ p.cor or "Cor —" }} · {{ p.tamanho or "Tamanho —" }}</span>
+</div>
+{% endmacro %}
 {% block content %}
 <section class="card page-sheet">
   <div class="page-header">
     <div>
       <h1 class="page-title">Conferir estoque (Em casa)</h1>
-      <p class="subtitle">Informe <strong>quantas peças você contou na prateleira</strong>. O que não mudou pode ficar em branco.</p>
+      <p class="subtitle">N/A indica uma peça ainda sem contagem. Digite 0 se conferiu e não encontrou nenhuma unidade.</p>
     </div>
-    <div class="toolbar-actions">
-      <a href="/estoque" class="btn">Voltar ao Estoque</a>
-    </div>
+    <div class="toolbar-actions"><a href="/estoque" class="btn">Voltar ao Estoque</a></div>
   </div>
   {% if abertura_em %}
   <hr class="sheet-divider">
-  <div class="status-inline" aria-label="Configuração de abertura">
+  <div class="status-inline">
     <div><strong>Abertura da base:</strong> {{ abertura_em | fmt_dt }}</div>
     <div><strong>Modo:</strong> {{ "Piloto / Teste" if modo_base == "PILOTO_TESTE" else "Base Real" }}</div>
   </div>
   {% endif %}
 </section>
 
-{% if not abertura_em %}
-<section class="card card-highlight" id="abertura">
-  <h2>Configurar abertura inicial (data de corte)</h2>
-  <p class="muted">
-    Defina a data/hora exata da contagem inicial de abertura e as quantidades contadas hoje em casa.
-    Pedidos anteriores a essa data que já foram despachados entrarão só no histórico.
-  </p>
-  <form method="post" action="/configuracoes/abertura">
+<section class="card">
+  {% if not stock_items %}
+  <p class="mb-0"><a href="/importacao">Importe Vendas BR ou Full</a> para cadastrar peças a partir dos relatórios.</p>
+  {% elif not abertura_em %}
+  <h2>Contagem inicial</h2>
+  <p class="muted">Informe a data e as quantidades conferidas. Peças em N/A podem ser contadas depois.</p>
+  <form method="post" action="/configuracoes/abertura" id="abertura">
     <div class="grid-2">
       <div class="form-group">
-        <label for="abertura_em">Data/hora da contagem de abertura</label>
-        <input type="datetime-local" id="abertura_em" name="abertura_em" value="{{ now_local }}" required>
+        <label for="abertura_em">Data e hora da contagem inicial</label>
+        <input type="datetime-local" id="abertura_em" name="abertura_em" value="{{ opening_draft.get('date', now_local) }}" required>
       </div>
       <div class="form-group">
         <label for="abertura_motivo">Motivo</label>
-        <input type="text" id="abertura_motivo" name="motivo" value="Contagem física inicial de abertura" required>
+        <input type="text" id="abertura_motivo" name="motivo" value="{{ opening_draft.get('reason', 'Contagem física inicial de abertura') }}" required>
       </div>
     </div>
-
-    {% if products %}
-    <div class="table-wrap mb-2">
-      <table class="responsive-table">
-        <thead>
-          <tr>
-            <th>Peça</th>
-            <th class="num compact-col">Físico contado</th>
-            <th class="num compact-col">Avariadas</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for p in products %}
-          <tr>
-            <td class="cell-primary" data-label="Peça"><strong>{{ p.nome }}</strong> <span class="muted">({{ p.codigo_interno }})</span></td>
-            <td class="num" data-label="Físico contado">
-              <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
-              <input type="number" name="abertura_fisico" min="0" required>
-            </td>
-            <td class="num" data-label="Avariadas">
-              <input type="number" name="abertura_indisponivel" min="0" value="0" required>
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+    {% for entry in stock_items %}
+    {% set p = entry.product %}
+    {% set draft = opening_draft.get("rows", {}).get(p.id|string, ("", "0")) %}
+    <div class="count-row">
+      <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
+      {{ quantity("abertura_fisico", p, draft[0]) }}
+      {{ piece(p) }}
+      <label class="count-damaged">Avariadas
+        <input type="number" name="abertura_indisponivel" min="0" max="2147483647" value="{{ draft[1] }}" required>
+      </label>
     </div>
-    <button type="submit" class="btn btn-primary">Salvar abertura inicial</button>
-    {% else %}
-    <p class="mb-0"><a href="/cadastros">Cadastre as peças</a> para salvar a primeira contagem.</p>
-    {% endif %}
-  </form>
-</section>
-{% else %}
-
-{% if stock_items %}
-<section class="card card-highlight" id="conferencia-manha">
-  <h2>Conferência rápida da manhã (o que tem em casa)</h2>
-  <p class="muted">Digite o total físico contado apenas nas peças que mudaram. O sistema calcula a diferença sozinho.</p>
-  <form method="post" action="/contagem/lote">
-    <div class="grid-2">
-      <div class="form-group">
-        <label for="lote_dt">Data/hora da conferência</label>
-        <input type="datetime-local" id="lote_dt" name="ocorrido_em" value="{{ now_local }}" required>
-      </div>
-      <div class="form-group">
-        <label for="lote_motivo">Motivo</label>
-        <input type="text" id="lote_motivo" name="motivo" value="Conferência da manhã" required>
-      </div>
-    </div>
-
-    <div class="table-wrap mb-3">
-      <table class="responsive-table">
-        <thead>
-          <tr>
-            <th>Peça</th>
-            <th class="num">Sistema espera (Físico)</th>
-            <th class="num compact-col">Contado hoje em casa</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for entry in stock_items %}
-          {% set p = entry.product %}
-          {% set b = entry.balance %}
-          <tr>
-            <td class="cell-primary" data-label="Peça">
-              <strong>{{ p.nome }}</strong>
-              <span class="muted">({{ p.codigo_interno }})</span>
-            </td>
-            <td class="num" data-label="Sistema espera">{{ b.fisico }}</td>
-            <td class="num" data-label="Contado hoje em casa">
-              <input type="hidden" name="lote_produto_id" value="{{ p.id }}">
-              <input
-                type="number"
-                name="lote_qtd_{{ p.id }}"
-                min="0"
-                placeholder="Igual ({{ b.fisico }})"
-                aria-label="Quantidade contada de {{ p.nome }}"
-              >
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    <button type="submit" class="btn btn-primary">Salvar contagem da manhã</button>
-  </form>
-</section>
-{% endif %}
-{% endif %}
-
-<section class="card">
-  <h2>Ajustar uma peça específica</h2>
-  {% if stock_items %}
-  <form method="post" action="/contagem">
-    <div class="grid-2">
-      <div class="form-group">
-        <label for="cnt_prod">Peça conferida</label>
-        <select id="cnt_prod" name="produto_id" required onchange="atualizarResumoContagem()">
-          {% for entry in stock_items %}
-          {% set p = entry.product %}
-          {% set b = entry.balance %}
-          <option
-            value="{{ p.id }}"
-            data-fisico="{{ b.fisico }}"
-            data-reservado="{{ b.reservado }}"
-            data-avariado="{{ b.indisponivel }}"
-            data-disponivel="{{ b.disponivel }}"
-            {% if selected_produto_id == p.id %}selected{% endif %}
-          >
-            {{ p.nome }} ({{ p.codigo_interno }}) — Físico atual: {{ b.fisico }}
-          </option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="form-group">
-        <label for="cnt_dt">Data/hora da contagem</label>
-        <input type="datetime-local" id="cnt_dt" name="ocorrido_em" value="{{ now_local }}" required>
-      </div>
-    </div>
-
-    <div class="stat-row" id="resumo-contagem">
-      <div class="stat-box"><span class="stat-label">Físico atual no sistema</span><span class="stat-val" id="val-fisico">—</span></div>
-      <div class="stat-box"><span class="stat-label">Reservado</span><span class="stat-val" id="val-reservado">—</span></div>
-      <div class="stat-box"><span class="stat-label">Avariado</span><span class="stat-val" id="val-avariado">—</span></div>
-      <div class="stat-box"><span class="stat-label">Diferença calculada</span><span class="stat-val" id="val-delta">—</span></div>
-    </div>
-
-    <div class="grid-2">
-      <div class="form-group">
-        <label for="quantidade_contada">Quantas peças você contou na prateleira (total físico)?</label>
-        <input type="number" id="quantidade_contada" name="quantidade_contada" min="0" required oninput="atualizarResumoContagem()">
-      </div>
-      <div class="form-group">
-        <label for="cnt_motivo">Motivo da conferência / ajuste (obrigatório)</label>
-        <input type="text" id="cnt_motivo" name="motivo" placeholder="Ex.: Conferência semanal da prateleira" required>
-      </div>
-    </div>
-
-    <button type="submit" class="btn btn-primary">Salvar contagem</button>
+    {% endfor %}
+    <button type="submit" class="btn btn-primary mt-3">Salvar abertura inicial</button>
   </form>
   {% else %}
-  <p class="muted mb-0">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre uma peça</a> primeiro.</p>
+  {% for entry in stock_items %}
+  {% set p = entry.product %}
+  <form class="count-row" data-count-row action="/contagem/linha/{{ p.id }}" method="post"
+        {% if selected_produto_id == p.id %}id="peca-selecionada"{% endif %}>
+    <input type="hidden" name="version" value="{{ entry.count_state.version }}">
+    <input type="hidden" name="request_id" value="{{ entry.request_id }}">
+    {{ quantity("quantidade", p, entry.count_state.quantity) }}
+    {{ piece(p) }}
+    <div class="count-actions">
+      <button type="submit" class="btn btn-primary" aria-label="Salvar contagem de {{ p.nome }}">Salvar</button>
+      <span class="count-feedback" role="status"></span>
+    </div>
+  </form>
+  {% endfor %}
   {% endif %}
 </section>
-
-<script>
-function atualizarResumoContagem() {
-  const sel = document.getElementById("cnt_prod");
-  if (!sel || sel.selectedIndex < 0) return;
-  const opt = sel.options[sel.selectedIndex];
-  const fisico = parseInt(opt.dataset.fisico || "0", 10);
-  const reservado = parseInt(opt.dataset.reservado || "0", 10);
-  const avariado = parseInt(opt.dataset.avariado || "0", 10);
-  document.getElementById("val-fisico").textContent = fisico;
-  document.getElementById("val-reservado").textContent = reservado;
-  document.getElementById("val-avariado").textContent = avariado;
-  const inp = document.getElementById("quantidade_contada");
-  const deltaEl = document.getElementById("val-delta");
-  if (inp && inp.value !== "") {
-    const contado = parseInt(inp.value, 10);
-    const delta = contado - fisico;
-    deltaEl.textContent = (delta > 0 ? "+" : "") + delta;
-  } else {
-    deltaEl.textContent = "—";
-  }
-}
-document.addEventListener("DOMContentLoaded", atualizarResumoContagem);
-</script>
+<script src="{{ url_for('static', path='count.js') }}" defer></script>
 {% endblock %}

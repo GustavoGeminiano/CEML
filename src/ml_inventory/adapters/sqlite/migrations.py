@@ -165,6 +165,28 @@ def _apply_v6(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE itens_pedido ADD COLUMN receita_fonte TEXT;")
 
 
+def _apply_v8(conn: sqlite3.Connection) -> None:
+    statements = (
+        """CREATE TABLE finance_cost (
+            product_id INTEGER NOT NULL REFERENCES produtos(id), valid_from TEXT NOT NULL,
+            cents INTEGER CHECK(cents >= 0), PRIMARY KEY(product_id, valid_from))""",
+        """CREATE TABLE finance_entry (
+            id INTEGER PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL,
+            description TEXT NOT NULL, category TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents >= 0),
+            paid_on TEXT, origin TEXT NOT NULL, UNIQUE(kind, origin))""",
+        "CREATE INDEX finance_entry_day ON finance_entry(day)",
+        "CREATE INDEX finance_entry_paid ON finance_entry(paid_on)",
+        """CREATE TABLE finance_recurring (
+            origin TEXT PRIMARY KEY, start TEXT NOT NULL, description TEXT NOT NULL,
+            category TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents >= 0), end_month TEXT)""",
+        """CREATE TABLE finance_history (
+            id INTEGER PRIMARY KEY, month TEXT NOT NULL, event TEXT NOT NULL,
+            recorded TEXT NOT NULL, reason TEXT NOT NULL, snapshot TEXT NOT NULL)""",
+    )
+    for statement in statements:
+        conn.execute(statement)
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -192,6 +214,11 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         apply=_apply_v5,
     ),
     MigrationStep(6, "Receita de produtos por item para os gráficos de vendas", _apply_v6),
+    MigrationStep(7, "Destino conferido das devoluções Full", lambda conn: conn.execute(
+        "ALTER TABLE itens_pedido ADD COLUMN destino_devolucao TEXT "
+        "CHECK (destino_devolucao IN ('CASA', 'FULL'))"
+    )),
+    MigrationStep(8, "Custos, lançamentos e fechamentos financeiros", _apply_v8),
 )
 
 LATEST_SCHEMA_VERSION = DEFAULT_MIGRATIONS[-1].version
