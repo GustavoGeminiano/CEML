@@ -1858,8 +1858,9 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
 }
 
 .group-picker-item {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: center;
   gap: 12px;
   padding: 10px 12px;
   background: var(--white);
@@ -1877,8 +1878,7 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
   width: 22px;
   height: 22px;
   min-height: 22px;
-  margin-top: 2px;
-  flex-shrink: 0;
+  margin: 0;
   accent-color: var(--primary);
 }
 
