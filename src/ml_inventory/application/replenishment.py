@@ -824,16 +824,14 @@ class ReplenishmentService:
                 effective_cfg.lead_time_fornecedor_dias + effective_cfg.ciclo_compra_dias,
             )
 
-            tracked_products = [
-                self.inventory._row_to_product(row)
-                for row in conn.execute(
-                    """
-                    SELECT * FROM produtos
-                    WHERE ativo = 1 AND eh_kit = 0 AND controla_estoque = 1 AND fora_de_escopo = 0
-                    ORDER BY modelo, nome, cor, tamanho, id;
-                    """
-                )
-            ]
+            _, _, member_to_principal = self.inventory._load_groups_map(conn)
+
+            def _canon(pid: int) -> int:
+                return member_to_principal.get(pid, pid)
+
+            tracked_products = self.inventory._list_stock_unit_products_in_conn(
+                conn, include_inactive=False, include_kits=False
+            )
             if not tracked_products:
                 return ReplenishmentPlanResult(
                     data_referencia=ref_date,
@@ -862,20 +860,39 @@ class ReplenishmentService:
             skus_with_full_sales: set[int] = set()
             for dr in demand_rows:
                 earliest = min(earliest, dr.data)
+                cpid = _canon(dr.produto_id)
                 idx = 0 if dr.canal == CanalLogistico.CASA else 1
-                demand = demand_map[(dr.produto_id, dr.data)]
+                demand = demand_map[(cpid, dr.data)]
                 demand[idx] += dr.demanda_liquida
                 demand[2] += dr.demanda_pre_corte
                 if dr.canal == CanalLogistico.FULL and dr.demanda_liquida > 0:
-                    skus_with_full_sales.add(dr.produto_id)
+                    skus_with_full_sales.add(cpid)
 
-            avail_by_pid = self._build_daily_availability_in_conn(
+            raw_avail_by_pid = self._build_daily_availability_in_conn(
                 conn, start_date=earliest, end_date=ref_date
             )
+            avail_prio = {
+                StatusDisponibilidade.DISPONIVEL: 3,
+                StatusDisponibilidade.RUPTURA_CONFIRMADA: 2,
+                StatusDisponibilidade.DESCONHECIDO: 1,
+            }
+            avail_merged: dict[int, dict[date, tuple[StatusDisponibilidade, StatusDisponibilidade]]] = defaultdict(dict)
+            for raw_pid, day_list in raw_avail_by_pid.items():
+                cpid = _canon(raw_pid)
+                by_day = avail_merged[cpid]
+                for av in day_list:
+                    prev = by_day.get(av.data)
+                    if prev is None:
+                        by_day[av.data] = (av.status_casa, av.status_full)
+                    else:
+                        by_day[av.data] = (
+                            av.status_casa if avail_prio[av.status_casa] > avail_prio[prev[0]] else prev[0],
+                            av.status_full if avail_prio[av.status_full] > avail_prio[prev[1]] else prev[1],
+                        )
 
             # Confirmed codigo_ml links + latest official Full positions
             full_link_pids = {
-                int(r["produto_id"])
+                _canon(int(r["produto_id"]))
                 for r in conn.execute(
                     """
                     SELECT DISTINCT produto_id FROM vinculos_externos
@@ -887,17 +904,20 @@ class ReplenishmentService:
                 ).fetchall()
             }
             official_full = self.inventory._get_official_positions_for_stock(conn)
-            official_full_pids = {snap.produto_id for snap in official_full}
+            official_full_pids = {
+                _canon(snap.produto_id) for snap in official_full if snap.produto_id is not None
+            }
             full_aptas_map: dict[int, int] = defaultdict(int)
             full_ent_pend_map: dict[int, int] = defaultdict(int)
             full_trans_map: dict[int, int] = defaultdict(int)
             for snap in official_full:
                 if snap.produto_id is None:
                     continue
-                full_aptas_map[snap.produto_id] += snap.aptas_venda
-                full_ent_pend_map[snap.produto_id] += snap.entrada_pendente
-                full_trans_map[snap.produto_id] += snap.em_transferencia
-                full_link_pids.add(snap.produto_id)
+                cpid = _canon(snap.produto_id)
+                full_aptas_map[cpid] += snap.aptas_venda
+                full_ent_pend_map[cpid] += snap.entrada_pendente
+                full_trans_map[cpid] += snap.em_transferencia
+                full_link_pids.add(cpid)
 
             # Open shipments in transit (`remessas` != CANCELADA) with ages for arrival schedule
             open_shipments_by_pid: dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -912,11 +932,11 @@ class ReplenishmentService:
                   AND (ir.quantidade_enviada - ir.quantidade_recebida - ir.quantidade_retornada - ir.quantidade_perdida) > 0;
                 """
             ).fetchall():
-                pid = int(sr["produto_id"])
+                cpid = _canon(int(sr["produto_id"]))
                 pend = int(sr["pend"])
                 sent_d = ensure_aware_sao_paulo(sr["enviada_em"]).date()
                 age_days = max(0, (ref_date - sent_d).days)
-                open_shipments_by_pid[pid].append((pend, age_days))
+                open_shipments_by_pid[cpid].append((pend, age_days))
 
             # Supplier purchases EM_CAMINHO
             compras_map: dict[int, int] = defaultdict(int)
@@ -930,26 +950,26 @@ class ReplenishmentService:
                     """,
                     (StatusCompraFornecedor.EM_CAMINHO.value,),
                 ).fetchall():
-                    compras_map[int(cr["produto_id"])] = int(cr["qty"])
+                    compras_map[_canon(int(cr["produto_id"]))] += int(cr["qty"])
 
             # Assemble Forecast Inputs
             sku_inputs: list[SkuForecastInput] = []
             balances: dict[int, StockBalance] = {}
             for prod in tracked_products:
                 balances[prod.id] = self.inventory._compute_stock_balance(conn, prod)
-                avail_rows = avail_by_pid.get(prod.id, [])
+                day_statuses = sorted(avail_merged.get(prod.id, {}).items())
                 daily_points = []
-                for availability in avail_rows:
+                for day_val, (st_casa, st_full) in day_statuses:
                     casa_sales, full_sales, pre_cutoff_sales = demand_map.get(
-                        (prod.id, availability.data), (0, 0, 0)
+                        (prod.id, day_val), (0, 0, 0)
                     )
                     daily_points.append(
                         DailyDemandPoint(
-                            data=availability.data,
+                            data=day_val,
                             demanda_casa=casa_sales,
                             demanda_full=full_sales,
-                            status_casa=availability.status_casa,
-                            status_full=availability.status_full,
+                            status_casa=st_casa,
+                            status_full=st_full,
                             demanda_pre_corte=pre_cutoff_sales,
                         )
                     )

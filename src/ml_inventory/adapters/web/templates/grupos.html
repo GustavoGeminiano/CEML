@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Grupos de produtos</h1>
+      <p class="subtitle">
+        Agrupe anúncios diferentes que são a mesma peça física em casa (ex.: Calça Academia Roxa G e Calça Zero Transparência Roxa G → Calça Roxa G) ou renomeie qualquer peça avulsa.
+      </p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/estoque" class="btn">Voltar ao Estoque</a>
+    </div>
+  </div>
+  <hr class="sheet-divider">
+  <div class="status-inline">
+    <div><strong>Grupos criados:</strong> {{ groups|length }}</div>
+    <div><strong>Peças sem grupo:</strong> {{ ungrouped_products|length }}</div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Criar novo grupo</h2>
+  <p class="muted">Escolha as peças que representam o mesmo produto em casa e dê um nome fácil para ver no estoque.</p>
+  {% if not ungrouped_products %}
+  <p class="muted mb-0">Não há peças físicas sem grupo disponíveis no momento.</p>
+  {% else %}
+  <form method="post" action="/grupos/criar" id="criar-grupo-form">
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="grupo-nome">Nome do grupo</label>
+        <input id="grupo-nome" type="text" name="nome" value="{{ draft_name }}"
+               placeholder="Ex.: Calça Roxa G" required>
+      </div>
+      {% if abertura_em %}
+      <div class="form-group">
+        <label for="grupo-estoque-inicial">Estoque em casa agora (opcional)</label>
+        <input id="grupo-estoque-inicial" type="number" name="estoque_inicial" min="0" max="2147483647"
+               value="{{ draft_stock }}" placeholder="Deixe em branco para somar">
+        <p class="muted mt-1 mb-0">Se preencher, grava a contagem atual do grupo em casa.</p>
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="group-picker-header">
+      <div class="form-group mb-0" style="flex: 1 1 240px;">
+        <label for="filtro-sem-grupo">Filtrar peças sem grupo</label>
+        <input id="filtro-sem-grupo" type="search" placeholder="Digite nome, cor, tamanho ou código...">
+      </div>
+      <span class="badge badge-info" id="grupos-selecionados-qtd">0 selecionada(s)</span>
+    </div>
+
+    <div class="group-picker-list" id="lista-pecas-sem-grupo">
+      {% for item in ungrouped_products %}
+      {% set p = item.product %}
+      <label class="group-picker-item" data-group-filter="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}">
+        <input type="checkbox" name="produto_ids" value="{{ p.id }}"
+               {% if p.id in draft_selected_ids %}checked{% endif %}>
+        <div class="group-picker-info">
+          <div class="count-piece-heading">
+            <strong>{{ p.nome }}</strong>
+            {% if not p.ativo %}
+            <span class="badge badge-muted">Inativa na contagem</span>
+            {% endif %}
+          </div>
+          <span class="muted">
+            {{ p.modelo or "Modelo —" }} · {{ p.cor or "Cor —" }} · {{ p.tamanho or "Tamanho —" }} · <code>{{ p.codigo_interno }}</code>
+            · Em casa: {{ item.count_qty if item.count_qty is not none else "N/A" }}
+          </span>
+        </div>
+      </label>
+      {% endfor %}
+    </div>
+
+    <button type="submit" class="btn btn-primary mt-3">Criar grupo</button>
+  </form>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Grupos criados ({{ groups|length }})</h2>
+  {% if not groups %}
+  <p class="muted mb-0">Nenhum grupo criado ainda. As peças sem grupo continuam aparecendo normalmente no estoque.</p>
+  {% else %}
+  <div class="group-cards">
+    {% for item in groups %}
+    {% set g = item.group %}
+    {% set ov = item.overview %}
+    <article class="group-card" id="grupo-{{ g.id }}">
+      <div class="group-card-head">
+        <div>
+          <div class="count-piece-heading">
+            <h3 class="mb-0">{{ g.nome }}</h3>
+            <span class="badge badge-info">{{ g.members|length }} peça(s)</span>
+            {% if not g.ativo %}
+            <span class="badge badge-muted">Inativo na contagem</span>
+            {% endif %}
+          </div>
+          {% if ov %}
+          <p class="muted mt-1 mb-0">
+            Disponível em casa: <strong>{{ ov.balance.disponivel if ov.count_state.quantity is not none else "N/A" }}</strong>
+            (Físico: {{ ov.balance.fisico if ov.count_state.quantity is not none else "N/A" }}{% if ov.balance.reservado %}, Reservado: {{ ov.balance.reservado }}{% endif %})
+            {% if ov.full_aptas_venda is not none %} · No Full: <strong>{{ ov.full_aptas_venda }}</strong>{% endif %}
+            · {{ item.links_count }} vínculo(s) ML
+          </p>
+          {% endif %}
+        </div>
+        <a href="/produtos/{{ g.produto_principal_id }}" class="btn btn-sm">Abrir estoque</a>
+      </div>
+
+      <form method="post" action="/grupos/{{ g.id }}/renomear" class="group-inline-form mt-3">
+        <div class="form-group mb-0" style="flex: 1 1 240px;">
+          <label for="renomear-grupo-{{ g.id }}">Nome do grupo no estoque</label>
+          <input id="renomear-grupo-{{ g.id }}" type="text" name="nome" value="{{ g.nome }}" required>
+        </div>
+        <button type="submit" class="btn">Salvar nome</button>
+      </form>
+
+      <div class="mt-3">
+        <strong>Peças dentro deste grupo</strong>
+        <ul class="group-member-list mt-2">
+          {% for m in g.members %}
+          <li class="group-member-row">
+            <div>
+              <strong>{{ m.nome }}</strong>
+              <span class="muted">
+                · {{ m.cor or "Cor —" }} · {{ m.tamanho or "Tamanho —" }} · <code>{{ m.codigo_interno }}</code>
+              </span>
+            </div>
+            <form method="post" action="/grupos/{{ g.id }}/remover/{{ m.id }}">
+              <button type="submit" class="btn btn-sm" aria-label="Remover {{ m.nome }} do grupo {{ g.nome }}">Remover do grupo</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+
+      {% if ungrouped_products %}
+      <form method="post" action="/grupos/{{ g.id }}/adicionar" class="group-inline-form mt-3">
+        <div class="form-group mb-0" style="flex: 1 1 240px;">
+          <label for="add-membro-{{ g.id }}">Adicionar peça ao grupo</label>
+          <select id="add-membro-{{ g.id }}" name="produto_id" required>
+            <option value="">— Escolha uma peça sem grupo —</option>
+            {% for u in ungrouped_products %}
+            {% set up = u.product %}
+            <option value="{{ up.id }}">{{ up.nome }} ({{ up.codigo_interno }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button type="submit" class="btn btn-sm">Adicionar ao grupo</button>
+      </form>
+      {% endif %}
+
+      <details class="inline-disclosure mt-3">
+        <summary>Desfazer este grupo</summary>
+        <div class="disclosure-body">
+          <p class="muted">As peças voltam a aparecer separadas no estoque. Nenhuma venda, remessa ou contagem antiga é apagada.</p>
+          <form method="post" action="/grupos/{{ g.id }}/excluir">
+            <button type="submit" class="btn btn-danger btn-sm">Confirmar e desfazer grupo</button>
+          </form>
+        </div>
+      </details>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<details class="card disclosure" id="renomear-pecas-avulsas">
+  <summary>Renomear peças sem grupo ({{ ungrouped_products|length }})</summary>
+  <div class="disclosure-body">
+    {% if not ungrouped_products %}
+    <p class="muted mb-0">Não há peças sem grupo para renomear.</p>
+    {% else %}
+    <div class="form-group">
+      <label for="filtro-renomear-avulsas">Buscar peça para renomear</label>
+      <input id="filtro-renomear-avulsas" type="search" placeholder="Filtrar por nome ou código...">
+    </div>
+    <div class="group-rename-list" id="lista-renomear-avulsas">
+      {% for item in ungrouped_products %}
+      {% set p = item.product %}
+      <form method="post" action="/grupos/produtos/{{ p.id }}/renomear" class="group-rename-row"
+            data-rename-filter="{{ (p.nome ~ ' ' ~ p.codigo_interno ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or ''))|lower }}">
+        <div class="group-rename-meta">
+          <strong>{{ p.nome }}</strong>
+          <span class="muted"><code>{{ p.codigo_interno }}</code></span>
+        </div>
+        <div class="group-rename-inputs">
+          <input type="text" name="nome" value="{{ p.nome }}" aria-label="Novo nome para {{ p.nome }}" required>
+          <button type="submit" class="btn btn-sm">Renomear</button>
+        </div>
+      </form>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</details>
+
+<script src="/static/groups.js" defer></script>
+{% endblock %}

@@ -34,11 +34,33 @@ def cents(value):
 def save_cost(conn, ids, start, value):
     if not ids:
         raise ValueError("Selecione pelo menos uma peça.")
+    has_groups = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grupos_produtos'").fetchone()
+    )
+    target_ids = set()
     for product in set(ids):
-        if not conn.execute("SELECT 1 FROM produtos WHERE id=? AND eh_kit=0 AND controla_estoque=1 AND fora_de_escopo=0", (product,)).fetchone():
+        row = conn.execute(
+            "SELECT id, grupo_id FROM produtos WHERE id=? AND eh_kit=0 AND controla_estoque=1 AND fora_de_escopo=0",
+            (product,),
+        ).fetchone()
+        if not row:
             raise ValueError("Peça inválida.")
-        conn.execute("""INSERT INTO finance_cost VALUES (?,?,?) ON CONFLICT(product_id,valid_from)
-                     DO UPDATE SET cents=excluded.cents""", (product, day(start), cents(value) if value.strip() else None))
+        if has_groups and row["grupo_id"] is not None:
+            for member in conn.execute(
+                "SELECT id FROM produtos WHERE grupo_id=? AND eh_kit=0 AND controla_estoque=1 AND fora_de_escopo=0",
+                (row["grupo_id"],),
+            ):
+                target_ids.add(int(member["id"]))
+        else:
+            target_ids.add(int(row["id"]))
+    valid_from = day(start)
+    cost_cents = cents(value) if value.strip() else None
+    for product in sorted(target_ids):
+        conn.execute(
+            """INSERT INTO finance_cost VALUES (?,?,?) ON CONFLICT(product_id,valid_from)
+               DO UPDATE SET cents=excluded.cents""",
+            (product, valid_from, cost_cents),
+        )
 
 
 def save_entry(conn, form):
@@ -134,10 +156,51 @@ def page(conn, month):
     rows = history(conn, month)
     versions = [dict(r) | {"data": json.loads(r["snapshot"])} for r in rows]
     closed = bool(rows and rows[0]["event"] == "Fechado")
-    pieces = conn.execute("""SELECT p.id,p.nome,p.codigo_interno,p.cor,p.tamanho,c.valid_from,c.cents FROM produtos p
-        LEFT JOIN finance_cost c ON c.product_id=p.id AND c.valid_from=(SELECT MAX(valid_from)
-        FROM finance_cost WHERE product_id=p.id AND substr(valid_from,1,7)<=?)
-        WHERE p.eh_kit=0 AND p.controla_estoque=1 AND p.fora_de_escopo=0 ORDER BY p.nome,p.codigo_interno""", (month,)).fetchall()
+    has_groups = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grupos_produtos'").fetchone()
+    )
+    if has_groups:
+        ungrouped = conn.execute(
+            """SELECT p.id,p.nome,p.codigo_interno,p.cor,p.tamanho,c.valid_from,c.cents FROM produtos p
+            LEFT JOIN finance_cost c ON c.product_id=p.id AND c.valid_from=(SELECT MAX(valid_from)
+            FROM finance_cost WHERE product_id=p.id AND substr(valid_from,1,7)<=?)
+            WHERE p.grupo_id IS NULL AND p.eh_kit=0 AND p.controla_estoque=1 AND p.fora_de_escopo=0
+            ORDER BY p.nome,p.codigo_interno""",
+            (month,),
+        ).fetchall()
+        pieces = [dict(r) for r in ungrouped]
+        for gr in conn.execute(
+            """SELECT g.id AS grupo_id, g.nome AS grupo_nome, p.id, p.codigo_interno, p.cor, p.tamanho
+               FROM grupos_produtos g
+               JOIN produtos p ON p.id = g.produto_principal_id
+               WHERE p.eh_kit=0 AND p.controla_estoque=1 AND p.fora_de_escopo=0"""
+        ).fetchall():
+            latest = conn.execute(
+                """SELECT c.valid_from, c.cents
+                   FROM finance_cost c
+                   JOIN produtos m ON m.id = c.product_id
+                   WHERE m.grupo_id = ? AND substr(c.valid_from, 1, 7) <= ?
+                   ORDER BY c.valid_from DESC, CASE WHEN c.product_id = ? THEN 0 ELSE 1 END, c.product_id
+                   LIMIT 1""",
+                (gr["grupo_id"], month, gr["id"]),
+            ).fetchone()
+            pieces.append(
+                {
+                    "id": gr["id"],
+                    "nome": gr["grupo_nome"],
+                    "codigo_interno": gr["codigo_interno"],
+                    "cor": gr["cor"],
+                    "tamanho": gr["tamanho"],
+                    "valid_from": latest["valid_from"] if latest else None,
+                    "cents": latest["cents"] if latest else None,
+                }
+            )
+        pieces.sort(key=lambda item: (str(item["nome"]).casefold(), str(item["codigo_interno"])))
+    else:
+        pieces = conn.execute("""SELECT p.id,p.nome,p.codigo_interno,p.cor,p.tamanho,c.valid_from,c.cents FROM produtos p
+            LEFT JOIN finance_cost c ON c.product_id=p.id AND c.valid_from=(SELECT MAX(valid_from)
+            FROM finance_cost WHERE product_id=p.id AND substr(valid_from,1,7)<=?)
+            WHERE p.eh_kit=0 AND p.controla_estoque=1 AND p.fora_de_escopo=0 ORDER BY p.nome,p.codigo_interno""", (month,)).fetchall()
     return dict(month=month, b=current["balance"], entries=current["entries"], versions=versions,
                 previous=balance(conn,previous_month),previous_month=previous_month,pieces=pieces,
                 series=conn.execute("SELECT * FROM finance_recurring ORDER BY description").fetchall(),

@@ -37,6 +37,20 @@ class Product:
     origem_ods_aba: str | None = None
     origem_ods_bloco: str | None = None
     origem_ods_rotulo: str | None = None
+    grupo_id: int | None = None
+    grupo_nome: str | None = None
+
+
+@dataclass(frozen=True)
+class ProductGroup:
+    """Logical home-stock group unifying equivalent physical products/listings."""
+
+    id: int
+    nome: str
+    produto_principal_id: int
+    ativo: bool = True
+    observacoes: str | None = None
+    members: tuple[Product, ...] = ()
 
 
 @dataclass(frozen=True)

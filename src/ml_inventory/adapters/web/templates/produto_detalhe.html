@@ -18,6 +18,30 @@
   </div>
 </section>
 
+{% if group_members %}
+<section class="card">
+  <div class="page-header">
+    <div>
+      <h2>Peças agrupadas neste estoque ({{ group_members|length }})</h2>
+      <p class="subtitle mb-0">Todas as vendas, devoluções, envios ao Full e contagens dessas peças somam no mesmo saldo de casa.</p>
+    </div>
+    <div class="toolbar-actions">
+      <a href="/grupos#grupo-{{ product.grupo_id }}" class="btn">Gerenciar em Grupos</a>
+    </div>
+  </div>
+  <ul class="group-member-list mt-3 mb-0">
+    {% for member in group_members %}
+    <li class="group-member-row">
+      <div>
+        <strong>{{ member.nome }}</strong>
+        <span class="muted">· <code>{{ member.codigo_interno }}</code></span>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
 <section class="card">
   <h2>Explicação desde a última contagem</h2>
   {% if explanation.desde_em %}

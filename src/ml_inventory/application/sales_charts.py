@@ -24,16 +24,62 @@ class SalesChartService:
 
         conn = connect_sqlite(self.db_path)
         try:
-            products = [
-                dict(row)
-                for row in conn.execute(
+            has_groups = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='grupos_produtos';"
+                ).fetchone()
+            )
+            canonical_map: dict[int, int] = {}
+            if has_groups:
+                raw_prods = conn.execute(
                     """
-                    SELECT id, nome AS name, codigo_interno AS code FROM produtos
-                    WHERE controla_estoque = 1 AND fora_de_escopo = 0 AND eh_kit = 0
-                    ORDER BY nome COLLATE NOCASE, codigo_interno;
+                    SELECT p.id, p.nome, p.codigo_interno, p.grupo_id,
+                           g.nome AS grupo_nome, g.produto_principal_id
+                    FROM produtos p
+                    LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+                    WHERE p.controla_estoque = 1 AND p.fora_de_escopo = 0 AND p.eh_kit = 0
+                    ORDER BY p.nome COLLATE NOCASE, p.codigo_interno;
                     """
-                )
-            ]
+                ).fetchall()
+                products = []
+                seen_groups: set[int] = set()
+                by_id = {int(r["id"]): r for r in raw_prods}
+                for r in raw_prods:
+                    pid = int(r["id"])
+                    gid = r["grupo_id"]
+                    if gid is not None and r["produto_principal_id"] is not None:
+                        principal_id = int(r["produto_principal_id"])
+                        canonical_map[pid] = principal_id
+                        if gid not in seen_groups:
+                            seen_groups.add(int(gid))
+                            anchor = by_id.get(principal_id, r)
+                            products.append(
+                                {
+                                    "id": principal_id,
+                                    "name": str(r["grupo_nome"]),
+                                    "code": str(anchor["codigo_interno"]),
+                                }
+                            )
+                    else:
+                        products.append(
+                            {
+                                "id": pid,
+                                "name": str(r["nome"]),
+                                "code": str(r["codigo_interno"]),
+                            }
+                        )
+                products.sort(key=lambda item: (item["name"].casefold(), item["code"]))
+            else:
+                products = [
+                    dict(row)
+                    for row in conn.execute(
+                        """
+                        SELECT id, nome AS name, codigo_interno AS code FROM produtos
+                        WHERE controla_estoque = 1 AND fora_de_escopo = 0 AND eh_kit = 0
+                        ORDER BY nome COLLATE NOCASE, codigo_interno;
+                        """
+                    )
+                ]
             rows = conn.execute(
                 """
                 SELECT ip.id, p.data_venda, ip.receita_produtos_centavos,
@@ -71,7 +117,7 @@ class SalesChartService:
                     cents * (counter + units) // total_units - cents * counter // total_units
                 )
                 counter += units
-                pid = row["product_id"]
+                pid = canonical_map.get(row["product_id"], row["product_id"])
                 if selected and pid not in selected:
                     continue
                 day = date.fromisoformat(row["data_venda"][:10])

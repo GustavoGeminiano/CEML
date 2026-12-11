@@ -18,6 +18,9 @@
       <tr class="{% if bal.alerta_estoque_negativo %}row-alert{% endif %}">
         <td class="cell-primary" data-label="Peça">
           <a href="/produtos/{{ prod.id }}"><strong>{{ prod.nome }}</strong></a>
+          {% if item.group_members %}
+          <span class="badge badge-info">Grupo · {{ item.group_members|length }} anúncios</span>
+          {% endif %}
           <div class="muted">
             {% if prod.cor %}{{ prod.cor }}{% endif %}
             {% if prod.tamanho %}{% if prod.cor %} · {% endif %}{{ prod.tamanho }}{% endif %}

@@ -45,6 +45,7 @@ from ml_inventory.domain.models import (
     OrderItemInput,
     OrderItemRecord,
     Product,
+    ProductGroup,
     ReplenishmentConfig,
     ShipmentItemInput,
     ShipmentSummary,
@@ -645,12 +646,14 @@ class InventoryService:
             conn.close()
 
     def list_external_links_for_product(self, produto_id: int) -> list[ExternalLink]:
-        """List all external links mapped to a given product."""
+        """List all external links mapped to a given product or any member of its group."""
         conn = self._connect()
         try:
+            _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+            placeholders = ",".join("?" for _ in member_ids)
             rows = conn.execute(
-                "SELECT * FROM vinculos_externos WHERE produto_id = ? ORDER BY id;",
-                (produto_id,),
+                f"SELECT * FROM vinculos_externos WHERE produto_id IN ({placeholders}) ORDER BY id;",
+                tuple(member_ids),
             ).fetchall()
             return [self._row_to_external_link(r) for r in rows]
         finally:
@@ -707,9 +710,9 @@ class InventoryService:
 
         if expected_product_ids is not None:
             current_ids = {
-                row["id"] for row in conn.execute(
-                    """SELECT id FROM produtos
-                       WHERE ativo = 1 AND eh_kit = 0 AND fora_de_escopo = 0 AND controla_estoque = 1"""
+                p.id
+                for p in self._list_stock_unit_products_in_conn(
+                    conn, include_inactive=False, include_kits=False
                 )
             }
             if current_ids != expected_product_ids:
@@ -741,24 +744,24 @@ class InventoryService:
             else:
                 produto_id, fisico, indisponivel = entry
 
-            if produto_id in seen_products:
-                raise ValidationError(f"Duplicate product {produto_id} in opening counts.")
-            seen_products.add(produto_id)
+            product = self._fetch_product(conn, produto_id)
+            if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                raise ValidationError(
+                    f"Opening physical count applies only to tracked physical products ({product.codigo_interno})."
+                )
+            principal_id, _, _, _ = self._stock_unit_info(conn, produto_id)
+            if principal_id in seen_products:
+                raise ValidationError(f"Duplicate product {principal_id} in opening counts.")
+            seen_products.add(principal_id)
 
             if fisico < 0 or indisponivel < 0:
                 raise ValidationError("Opening physical and damaged counts must be >= 0.")
             if indisponivel > fisico:
                 raise ValidationError("Opening damaged count cannot exceed physical count.")
 
-            product = self._fetch_product(conn, produto_id)
-            if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
-                raise ValidationError(
-                    f"Opening physical count applies only to tracked physical products ({product.codigo_interno})."
-                )
-
             mov = self._insert_movement(
                 conn,
-                produto_id=produto_id,
+                produto_id=principal_id,
                 tipo=TipoMovimentacao.ABERTURA,
                 delta_fisico=fisico,
                 delta_indisponivel=indisponivel,
@@ -800,9 +803,10 @@ class InventoryService:
                     raise ValidationError(
                         f"Purchase can only be recorded for tracked physical products ({product.codigo_interno})."
                     )
+                principal_id, _, _, _ = self._stock_unit_info(conn, produto_id)
                 mov = self._insert_movement(
                     conn,
-                    produto_id=produto_id,
+                    produto_id=principal_id,
                     tipo=TipoMovimentacao.ENTRADA_COMPRA,
                     delta_fisico=quantidade,
                     delta_indisponivel=0,
@@ -815,7 +819,7 @@ class InventoryService:
                 self._record_daily_snapshots_in_conn(
                     conn,
                     snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
-                    produto_ids=[produto_id],
+                    produto_ids=[principal_id],
                     fonte="ENTRADA_COMPRA",
                 )
                 return mov
@@ -851,11 +855,12 @@ class InventoryService:
             raise ValidationError(
                 f"Physical count applies only to tracked physical products ({product.codigo_interno})."
             )
-        current_fisico, _ = self._get_physical_totals(conn, produto_id)
+        principal_id, _, _, _ = self._stock_unit_info(conn, produto_id)
+        current_fisico, _ = self._get_physical_totals(conn, principal_id)
         delta = compute_count_delta(quantidade_contada, current_fisico, motivo)
         mov = self._insert_movement(
             conn,
-            produto_id=produto_id,
+            produto_id=principal_id,
             tipo=TipoMovimentacao.AJUSTE_CONTAGEM,
             delta_fisico=delta,
             delta_indisponivel=0,
@@ -868,7 +873,7 @@ class InventoryService:
         self._record_daily_snapshots_in_conn(
             conn,
             snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
-            produto_ids=[produto_id],
+            produto_ids=[principal_id],
             fonte="CONTAGEM",
         )
         return mov
@@ -900,16 +905,26 @@ class InventoryService:
         request_id: int,
     ) -> tuple[dict[str, int | None], bool]:
         product = self._fetch_product(conn, produto_id)
-        if not product.ativo:
+        principal_id, member_ids, _, group_id = self._stock_unit_info(conn, produto_id)
+        if group_id is not None:
+            group_row = conn.execute(
+                "SELECT ativo FROM grupos_produtos WHERE id = ?;", (group_id,)
+            ).fetchone()
+            is_active = bool(group_row["ativo"]) if group_row is not None else product.ativo
+        else:
+            is_active = product.ativo
+        if not is_active:
             raise ValidationError("A peça está inativa.")
         if not conn.execute("SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL").fetchone():
             raise ValidationError("Salve a abertura antes de editar a contagem.")
+        placeholders = ",".join("?" for _ in member_ids)
         replay = conn.execute(
-            """SELECT quantidade_contada FROM movimentacoes
-            WHERE produto_id = ? AND referencia_tipo = 'contagem' AND referencia_id = ?""",
-            (produto_id, request_id),
+            f"""SELECT quantidade_contada FROM movimentacoes
+            WHERE produto_id IN ({placeholders})
+              AND referencia_tipo = 'contagem' AND referencia_id = ?""",
+            (*member_ids, request_id),
         ).fetchone()
-        state = self._count_row_state(conn, produto_id)
+        state = self._count_row_state(conn, principal_id)
         if replay:
             if replay["quantidade_contada"] != quantidade:
                 raise ValidationError("Este envio já foi usado com outra quantidade.")
@@ -918,13 +933,13 @@ class InventoryService:
             return state, True
         self._record_physical_count_in_conn(
             conn,
-            produto_id=produto_id,
+            produto_id=principal_id,
             quantidade_contada=quantidade,
             motivo="Conferência física em casa",
             occurred_iso=_now_iso(),
             request_id=request_id,
         )
-        return self._count_row_state(conn, produto_id), False
+        return self._count_row_state(conn, principal_id), False
 
     def save_count_rows(self, items: Sequence[dict[str, int]]) -> list[dict[str, Any]]:
         """Apply multiple count updates, committing each product independently."""
@@ -989,11 +1004,13 @@ class InventoryService:
             conn.close()
 
     def _count_row_state(self, conn: sqlite3.Connection, produto_id: int) -> dict[str, int | None]:
+        _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+        placeholders = ",".join("?" for _ in member_ids)
         row = conn.execute(
-            """SELECT COALESCE(MAX(id), 0) AS version, COALESCE(SUM(delta_fisico), 0) AS physical,
+            f"""SELECT COALESCE(MAX(id), 0) AS version, COALESCE(SUM(delta_fisico), 0) AS physical,
                       MAX(CASE WHEN tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM') THEN 1 ELSE 0 END) AS counted
-               FROM movimentacoes WHERE produto_id = ?""",
-            (produto_id,),
+               FROM movimentacoes WHERE produto_id IN ({placeholders})""",
+            tuple(member_ids),
         ).fetchone()
         return {"version": row["version"], "quantity": row["physical"] if row["counted"] else None}
 
@@ -1007,7 +1024,7 @@ class InventoryService:
             conn.close()
 
     def set_product_active(self, *, produto_id: int, ativo: bool) -> Product:
-        """Activate or deactivate a tracked physical product in stock counting."""
+        """Activate or deactivate a tracked physical product (or its whole group) in stock counting."""
         conn = self._connect()
         try:
             with transaction(conn):
@@ -1017,10 +1034,27 @@ class InventoryService:
                         "Apenas peças físicas controladas podem ser retiradas ou reativadas na contagem."
                     )
                 new_flag = 1 if ativo else 0
+                now = _now_iso()
+                principal_id, _, _, group_id = self._stock_unit_info(conn, produto_id)
+                if group_id is not None:
+                    conn.execute(
+                        "UPDATE grupos_produtos SET ativo = ?, updated_at = ? WHERE id = ?",
+                        (new_flag, now, group_id),
+                    )
+                    conn.execute(
+                        "UPDATE produtos SET ativo = ?, updated_at = ? WHERE grupo_id = ?",
+                        (new_flag, now, group_id),
+                    )
+                    group_row = conn.execute(
+                        "SELECT * FROM grupos_produtos WHERE id = ?",
+                        (group_id,),
+                    ).fetchone()
+                    anchor = self._fetch_product(conn, principal_id)
+                    return self._make_group_product_view(anchor, group_row)
                 if int(product.ativo) != new_flag:
                     conn.execute(
                         "UPDATE produtos SET ativo = ?, updated_at = ? WHERE id = ?",
-                        (new_flag, _now_iso(), produto_id),
+                        (new_flag, now, produto_id),
                     )
                 return self._fetch_product(conn, produto_id)
         finally:
@@ -1047,6 +1081,7 @@ class InventoryService:
                     raise ValidationError(
                         f"Retirada do Full se aplica apenas a peças físicas rastreadas ({product.codigo_interno})."
                     )
+                principal_id, _, _, _ = self._stock_unit_info(conn, produto_id)
                 default_reason = (
                     "Retirada do Full para casa (avariada)"
                     if avariada
@@ -1054,7 +1089,7 @@ class InventoryService:
                 )
                 mov = self._insert_movement(
                     conn,
-                    produto_id=produto_id,
+                    produto_id=principal_id,
                     tipo=TipoMovimentacao.RETIRADA_FULL_CASA,
                     delta_fisico=quantidade,
                     delta_indisponivel=quantidade if avariada else 0,
@@ -1067,7 +1102,7 @@ class InventoryService:
                 self._record_daily_snapshots_in_conn(
                     conn,
                     snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
-                    produto_ids=[produto_id],
+                    produto_ids=[principal_id],
                     fonte="RETIRADA_FULL_CASA",
                 )
                 return mov
@@ -1191,6 +1226,7 @@ class InventoryService:
                     raise ValidationError(
                         f"Compra de fornecedor aplica-se apenas a peças físicas rastreadas ({product.codigo_interno})."
                     )
+                principal_id, _, _, _ = self._stock_unit_info(conn, produto_id)
                 cur = conn.execute(
                     """
                     INSERT INTO compras_fornecedor (
@@ -1200,7 +1236,7 @@ class InventoryService:
                     ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?);
                     """,
                     (
-                        produto_id,
+                        principal_id,
                         quantidade,
                         StatusCompraFornecedor.EM_CAMINHO.value,
                         ordered_iso,
@@ -1914,7 +1950,23 @@ class InventoryService:
                     (item_pedido_id, produto_id),
                 ).fetchone()
                 if comp_row is None:
+                    _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+                    if len(member_ids) > 1:
+                        placeholders = ",".join("?" for _ in member_ids)
+                        comp_row = conn.execute(
+                            f"""
+                            SELECT * FROM itens_pedido_componentes
+                            WHERE item_pedido_id = ?
+                              AND produto_id IN ({placeholders})
+                              AND (quantidade_total - quantidade_recebida_ok - quantidade_recebida_avariada) > 0
+                            ORDER BY id
+                            LIMIT 1;
+                            """,
+                            (item_pedido_id, *member_ids),
+                        ).fetchone()
+                if comp_row is None:
                     raise NotFoundError("A peça selecionada não faz parte deste pedido.")
+                actual_pid = int(comp_row["produto_id"])
 
                 pending = (
                     int(comp_row["quantidade_total"])
@@ -1930,7 +1982,7 @@ class InventoryService:
                     conn,
                     item_pedido_id=item_pedido_id,
                     numero_venda=str(row["numero_venda"]),
-                    produto_id=produto_id,
+                    produto_id=actual_pid,
                     tipo_retorno=tipo_retorno,
                     quantidade=quantidade,
                     occurred_iso=occurred_iso,
@@ -1941,7 +1993,7 @@ class InventoryService:
                 self._record_daily_snapshots_in_conn(
                     conn,
                     snapshot_date=ensure_aware_sao_paulo(occurred_iso).date(),
-                    produto_ids=[produto_id],
+                    produto_ids=[actual_pid],
                     fonte="DEVOLUCAO",
                 )
                 return self._fetch_order_item(conn, item_pedido_id)
@@ -2220,6 +2272,8 @@ class InventoryService:
                     raise DuplicateError(f"Já existe uma remessa com o código {clean_code}.") from exc
                 remessa_id = int(cur.lastrowid)
 
+                canonical_pids: list[int] = []
+                seen_units: set[int] = set()
                 for item in itens:
                     if item.quantidade_enviada <= 0:
                         raise ValidationError("Informe uma quantidade maior que zero para cada peça.")
@@ -2228,6 +2282,12 @@ class InventoryService:
                         raise ValidationError(
                             f"A remessa só pode incluir peças com controle de estoque ({product.codigo_interno})."
                         )
+                    principal_id, _, group_name, _ = self._stock_unit_info(conn, product.id)
+                    if principal_id in seen_units:
+                        label = group_name or product.codigo_interno
+                        raise ValidationError(f"Peça ou grupo duplicado na mesma remessa ({label}).")
+                    seen_units.add(principal_id)
+                    canonical_pids.append(principal_id)
                     try:
                         item_cur = conn.execute(
                             """
@@ -2236,7 +2296,7 @@ class InventoryService:
                             """,
                             (
                                 remessa_id,
-                                product.id,
+                                principal_id,
                                 normalize_code(item.codigo_ml) or None,
                                 item.quantidade_enviada,
                             ),
@@ -2247,7 +2307,7 @@ class InventoryService:
                         ) from exc
                     self._insert_movement(
                         conn,
-                        produto_id=product.id,
+                        produto_id=principal_id,
                         tipo=TipoMovimentacao.REMESSA_FULL_SAIDA,
                         delta_fisico=-item.quantidade_enviada,
                         delta_indisponivel=0,
@@ -2261,7 +2321,7 @@ class InventoryService:
                 self._record_daily_snapshots_in_conn(
                     conn,
                     snapshot_date=ensure_aware_sao_paulo(sent_iso).date(),
-                    produto_ids=[i.produto_id for i in itens],
+                    produto_ids=canonical_pids,
                     fonte="REMESSA_FULL_SAIDA",
                 )
                 return self._fetch_shipment_summary(conn, remessa_id)
@@ -2567,9 +2627,11 @@ class InventoryService:
     def get_product_full_positions(self, produto_id: int) -> list[FullPositionSnapshot]:
         conn = self._connect()
         try:
+            _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+            member_set = set(member_ids)
             return [
                 snap for snap in self._get_official_positions_for_stock(conn)
-                if snap.produto_id == produto_id
+                if snap.produto_id in member_set
             ]
         finally:
             conn.close()
@@ -2715,10 +2777,12 @@ class InventoryService:
             conn.close()
 
     def list_reserving_orders(self, produto_id: int) -> list[dict[str, object]]:
-        """Return active CASA `RESERVADO` order items reserving units of `produto_id`."""
+        """Return active CASA `RESERVADO` order items reserving units of `produto_id` (or its group)."""
         conn = self._connect()
         try:
             self._fetch_product(conn, produto_id)
+            _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+            member_set = set(member_ids)
             rows = conn.execute(
                 """
                 SELECT ip.*, ped.numero_venda, ped.data_venda
@@ -2733,7 +2797,7 @@ class InventoryService:
             matches: list[dict[str, object]] = []
             for r in rows:
                 expanded = dict(self._expand_order_item_row(conn, r))
-                qty = expanded.get(produto_id, 0)
+                qty = sum(q for comp_pid, q in expanded.items() if comp_pid in member_set)
                 if qty > 0:
                     matches.append(
                         {
@@ -2785,14 +2849,17 @@ class InventoryService:
         conn = self._connect()
         try:
             product = self._fetch_product(conn, produto_id)
-            balance = self._compute_stock_balance(conn, product)
+            principal_id, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+            anchor_prod = product if principal_id == product.id else self._fetch_product(conn, principal_id)
+            balance = self._compute_stock_balance(conn, anchor_prod)
+            placeholders = ",".join("?" for _ in member_ids)
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM movimentacoes
-                WHERE produto_id = ?
+                WHERE produto_id IN ({placeholders})
                 ORDER BY ocorrido_em, id;
                 """,
-                (produto_id,),
+                tuple(member_ids),
             ).fetchall()
 
             anchor_idx = 0
@@ -2802,8 +2869,8 @@ class InventoryService:
 
             if not rows:
                 return StockExplanation(
-                    produto_id=product.id,
-                    codigo_interno=product.codigo_interno,
+                    produto_id=anchor_prod.id,
+                    codigo_interno=anchor_prod.codigo_interno,
                     desde_em=None,
                     saldo_inicial=0,
                     deltas_por_tipo={},
@@ -2821,8 +2888,8 @@ class InventoryService:
                 deltas[str(r["tipo"])] += int(r["delta_fisico"])
 
             return StockExplanation(
-                produto_id=product.id,
-                codigo_interno=product.codigo_interno,
+                produto_id=anchor_prod.id,
+                codigo_interno=anchor_prod.codigo_interno,
                 desde_em=str(anchor["ocorrido_em"]),
                 saldo_inicial=saldo_inicial,
                 deltas_por_tipo=dict(deltas),
@@ -2880,9 +2947,19 @@ class InventoryService:
         """List catalog products filtered by visibility flags and optional search query."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM produtos ORDER BY modelo, nome, cor, tamanho, id;"
-            ).fetchall()
+            if self._has_table(conn, "grupos_produtos"):
+                rows = conn.execute(
+                    """
+                    SELECT p.*, g.nome AS grupo_nome
+                    FROM produtos p
+                    LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+                    ORDER BY p.modelo, p.nome, p.cor, p.tamanho, p.id;
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM produtos ORDER BY modelo, nome, cor, tamanho, id;"
+                ).fetchall()
             q_fold = strip_accents(normalize_whitespace(query)).casefold()
             result: list[Product] = []
             for row in rows:
@@ -2900,6 +2977,7 @@ class InventoryService:
                             for part in (
                                 prod.codigo_interno,
                                 prod.nome,
+                                prod.grupo_nome,
                                 prod.modelo,
                                 prod.cor,
                                 prod.tamanho,
@@ -2914,16 +2992,398 @@ class InventoryService:
         finally:
             conn.close()
 
+    def _list_stock_unit_products_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        include_inactive: bool = False,
+        include_kits: bool = False,
+    ) -> list[Product]:
+        groups_by_id, members_by_group, _ = self._load_groups_map(conn)
+        if self._has_table(conn, "grupos_produtos"):
+            rows = conn.execute(
+                """
+                SELECT p.*, g.nome AS grupo_nome
+                FROM produtos p
+                LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+                ORDER BY p.modelo, p.nome, p.cor, p.tamanho, p.id;
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM produtos ORDER BY modelo, nome, cor, tamanho, id;"
+            ).fetchall()
+
+        all_prods = [self._row_to_product(r) for r in rows]
+        by_id = {p.id: p for p in all_prods}
+        units: list[Product] = []
+
+        for gid, grow in groups_by_id.items():
+            if not include_inactive and not bool(grow["ativo"]):
+                continue
+            principal_id = int(grow["produto_principal_id"])
+            principal = by_id.get(principal_id) or (
+                members_by_group[gid][0] if members_by_group.get(gid) else None
+            )
+            if principal is not None:
+                units.append(self._make_group_product_view(principal, grow))
+
+        for prod in all_prods:
+            if prod.fora_de_escopo or not prod.controla_estoque:
+                continue
+            if prod.eh_kit and not include_kits:
+                continue
+            if prod.grupo_id is not None:
+                continue
+            if not include_inactive and not prod.ativo:
+                continue
+            units.append(prod)
+
+        units.sort(key=lambda p: (strip_accents(p.nome).casefold(), p.id))
+        return units
+
+    def list_stock_units(
+        self, *, include_inactive: bool = False, include_kits: bool = False
+    ) -> list[Product]:
+        """Return tracked stock units: grouped products once by group name, plus ungrouped products."""
+        conn = self._connect()
+        try:
+            return self._list_stock_unit_products_in_conn(
+                conn, include_inactive=include_inactive, include_kits=include_kits
+            )
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Product Groups & Renaming
+    # ------------------------------------------------------------------
+
+    def _fetch_product_group(self, conn: sqlite3.Connection, grupo_id: int) -> ProductGroup:
+        if not self._has_table(conn, "grupos_produtos"):
+            raise NotFoundError(f"Grupo {grupo_id} não encontrado.")
+        row = conn.execute("SELECT * FROM grupos_produtos WHERE id = ?;", (grupo_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"Grupo {grupo_id} não encontrado.")
+        member_rows = conn.execute(
+            """
+            SELECT p.*, g.nome AS grupo_nome
+            FROM produtos p
+            JOIN grupos_produtos g ON g.id = p.grupo_id
+            WHERE p.grupo_id = ?
+            ORDER BY p.nome COLLATE NOCASE, p.id;
+            """,
+            (grupo_id,),
+        ).fetchall()
+        return ProductGroup(
+            id=int(row["id"]),
+            nome=str(row["nome"]),
+            produto_principal_id=int(row["produto_principal_id"]),
+            ativo=bool(row["ativo"]),
+            observacoes=row["observacoes"],
+            members=tuple(self._row_to_product(r) for r in member_rows),
+        )
+
+    def list_product_groups(self) -> list[ProductGroup]:
+        """List all home-stock product groups with their member products."""
+        conn = self._connect()
+        try:
+            if not self._has_table(conn, "grupos_produtos"):
+                return []
+            groups_by_id, members_by_group, _ = self._load_groups_map(conn)
+            return [
+                ProductGroup(
+                    id=gid,
+                    nome=str(grow["nome"]),
+                    produto_principal_id=int(grow["produto_principal_id"]),
+                    ativo=bool(grow["ativo"]),
+                    observacoes=grow["observacoes"],
+                    members=tuple(members_by_group.get(gid, [])),
+                )
+                for gid, grow in groups_by_id.items()
+            ]
+        finally:
+            conn.close()
+
+    def list_ungrouped_products(self, *, include_inactive: bool = True) -> list[Product]:
+        """List tracked physical products not currently belonging to any group."""
+        conn = self._connect()
+        try:
+            if not self._has_table(conn, "grupos_produtos"):
+                return self.list_products(
+                    include_inactive=include_inactive, include_kits=False, include_oos=False
+                )
+            active_clause = "" if include_inactive else "AND p.ativo = 1"
+            rows = conn.execute(
+                f"""
+                SELECT p.*, NULL AS grupo_nome
+                FROM produtos p
+                WHERE p.eh_kit = 0
+                  AND p.controla_estoque = 1
+                  AND p.fora_de_escopo = 0
+                  AND p.grupo_id IS NULL
+                  {active_clause}
+                ORDER BY p.ativo DESC, p.nome COLLATE NOCASE, p.id;
+                """
+            ).fetchall()
+            return [self._row_to_product(r) for r in rows]
+        finally:
+            conn.close()
+
+    def create_product_group(
+        self,
+        *,
+        nome: str,
+        produto_ids: Sequence[int],
+        estoque_inicial: int | None = None,
+    ) -> tuple[ProductGroup, bool]:
+        """Create a product group unifying home stock for selected tracked physical products."""
+        clean_name = normalize_whitespace(nome)
+        if not clean_name:
+            raise ValidationError("Informe o nome do grupo.")
+        unique_ids = sorted({int(pid) for pid in produto_ids})
+        if not unique_ids:
+            raise ValidationError("Selecione pelo menos um produto para o grupo.")
+        if any(pid <= 0 for pid in unique_ids):
+            raise ValidationError("Identificador de produto inválido.")
+        if estoque_inicial is not None and (isinstance(estoque_inicial, bool) or estoque_inicial < 0):
+            raise ValidationError("O estoque em casa deve ser um número inteiro a partir de zero.")
+
+        now = _now_iso()
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                dup = conn.execute(
+                    "SELECT id FROM grupos_produtos WHERE nome = ? COLLATE NOCASE;",
+                    (clean_name,),
+                ).fetchone()
+                if dup is not None:
+                    raise ValidationError(f"Já existe um grupo chamado “{clean_name}”.")
+
+                for pid in unique_ids:
+                    prod = self._fetch_product(conn, pid)
+                    if prod.eh_kit or prod.fora_de_escopo or not prod.controla_estoque:
+                        raise ValidationError(
+                            f"Apenas peças físicas controladas podem entrar em grupos ({prod.nome})."
+                        )
+                    if prod.grupo_id is not None:
+                        raise ValidationError(
+                            f"A peça “{prod.nome}” já pertence a outro grupo."
+                        )
+
+                placeholders = ",".join("?" for _ in unique_ids)
+                counted_count = int(
+                    conn.execute(
+                        f"""
+                        SELECT COUNT(DISTINCT produto_id) FROM movimentacoes
+                        WHERE produto_id IN ({placeholders})
+                          AND tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM');
+                        """,
+                        tuple(unique_ids),
+                    ).fetchone()[0]
+                )
+                had_multiple_counts = counted_count > 1
+
+                principal_id = min(unique_ids)
+                cur = conn.execute(
+                    """
+                    INSERT INTO grupos_produtos (
+                        nome, produto_principal_id, ativo, observacoes, created_at, updated_at
+                    ) VALUES (?, ?, 1, NULL, ?, ?);
+                    """,
+                    (clean_name, principal_id, now, now),
+                )
+                group_id = int(cur.lastrowid)
+                conn.execute(
+                    f"""
+                    UPDATE produtos SET grupo_id = ?, ativo = 1, updated_at = ?
+                    WHERE id IN ({placeholders});
+                    """,
+                    (group_id, now, *unique_ids),
+                )
+
+                if estoque_inicial is not None:
+                    if not conn.execute(
+                        "SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL;"
+                    ).fetchone():
+                        raise ValidationError(
+                            "Salve a abertura inicial antes de definir o estoque ao criar o grupo."
+                        )
+                    self._record_physical_count_in_conn(
+                        conn,
+                        produto_id=principal_id,
+                        quantidade_contada=estoque_inicial,
+                        motivo=f"Contagem ao criar grupo {clean_name}",
+                        occurred_iso=now,
+                    )
+                    had_multiple_counts = False
+
+                return self._fetch_product_group(conn, group_id), had_multiple_counts
+        finally:
+            conn.close()
+
+    def rename_product_group(self, *, grupo_id: int, nome: str) -> ProductGroup:
+        """Rename an existing product group."""
+        clean_name = normalize_whitespace(nome)
+        if not clean_name:
+            raise ValidationError("Informe o novo nome do grupo.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                self._fetch_product_group(conn, grupo_id)
+                dup = conn.execute(
+                    "SELECT id FROM grupos_produtos WHERE nome = ? COLLATE NOCASE AND id != ?;",
+                    (clean_name, grupo_id),
+                ).fetchone()
+                if dup is not None:
+                    raise ValidationError(f"Já existe outro grupo chamado “{clean_name}”.")
+                conn.execute(
+                    "UPDATE grupos_produtos SET nome = ?, updated_at = ? WHERE id = ?;",
+                    (clean_name, _now_iso(), grupo_id),
+                )
+                return self._fetch_product_group(conn, grupo_id)
+        finally:
+            conn.close()
+
+    def add_product_to_group(self, *, grupo_id: int, produto_id: int) -> tuple[ProductGroup, bool]:
+        """Add an ungrouped tracked physical product to an existing group."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                group = self._fetch_product_group(conn, grupo_id)
+                prod = self._fetch_product(conn, produto_id)
+                if prod.eh_kit or prod.fora_de_escopo or not prod.controla_estoque:
+                    raise ValidationError(
+                        f"Apenas peças físicas controladas podem entrar em grupos ({prod.nome})."
+                    )
+                if prod.grupo_id is not None:
+                    raise ValidationError(f"A peça “{prod.nome}” já pertence a um grupo.")
+
+                existing_ids = [m.id for m in group.members]
+                group_counted = False
+                if existing_ids:
+                    placeholders = ",".join("?" for _ in existing_ids)
+                    group_counted = bool(
+                        conn.execute(
+                            f"""
+                            SELECT 1 FROM movimentacoes
+                            WHERE produto_id IN ({placeholders})
+                              AND tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM')
+                            LIMIT 1;
+                            """,
+                            tuple(existing_ids),
+                        ).fetchone()
+                    )
+                new_counted = bool(
+                    conn.execute(
+                        """
+                        SELECT 1 FROM movimentacoes
+                        WHERE produto_id = ?
+                          AND tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM')
+                        LIMIT 1;
+                        """,
+                        (produto_id,),
+                    ).fetchone()
+                )
+                now = _now_iso()
+                conn.execute(
+                    "UPDATE produtos SET grupo_id = ?, ativo = ?, updated_at = ? WHERE id = ?;",
+                    (grupo_id, int(group.ativo), now, produto_id),
+                )
+                return self._fetch_product_group(conn, grupo_id), (group_counted and new_counted)
+        finally:
+            conn.close()
+
+    def remove_product_from_group(
+        self, *, grupo_id: int, produto_id: int
+    ) -> tuple[ProductGroup | None, bool]:
+        """Detach a member from a group, deleting the group if empty or reassigning its principal anchor."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                group = self._fetch_product_group(conn, grupo_id)
+                prod = self._fetch_product(conn, produto_id)
+                if prod.grupo_id != grupo_id:
+                    raise ValidationError(f"A peça “{prod.nome}” não pertence ao grupo “{group.nome}”.")
+
+                member_ids = [m.id for m in group.members]
+                placeholders = ",".join("?" for _ in member_ids)
+                had_movements = bool(
+                    member_ids
+                    and conn.execute(
+                        f"SELECT 1 FROM movimentacoes WHERE produto_id IN ({placeholders}) LIMIT 1;",
+                        tuple(member_ids),
+                    ).fetchone()
+                )
+                now = _now_iso()
+                remaining = [mid for mid in member_ids if mid != produto_id]
+                if not remaining:
+                    conn.execute(
+                        "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE id = ?;",
+                        (now, produto_id),
+                    )
+                    conn.execute("DELETE FROM grupos_produtos WHERE id = ?;", (grupo_id,))
+                    return None, had_movements
+
+                if group.produto_principal_id == produto_id:
+                    conn.execute(
+                        "UPDATE grupos_produtos SET produto_principal_id = ?, updated_at = ? WHERE id = ?;",
+                        (min(remaining), now, grupo_id),
+                    )
+                conn.execute(
+                    "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE id = ?;",
+                    (now, produto_id),
+                )
+                return self._fetch_product_group(conn, grupo_id), had_movements
+        finally:
+            conn.close()
+
+    def delete_product_group(self, *, grupo_id: int) -> str:
+        """Dissolve a product group cleanly without deleting any member products or history."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                group = self._fetch_product_group(conn, grupo_id)
+                now = _now_iso()
+                conn.execute(
+                    "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE grupo_id = ?;",
+                    (now, grupo_id),
+                )
+                conn.execute("DELETE FROM grupos_produtos WHERE id = ?;", (grupo_id,))
+                return group.nome
+        finally:
+            conn.close()
+
+    def rename_product(self, *, produto_id: int, nome: str) -> Product:
+        """Rename a tracked physical product."""
+        clean_name = normalize_whitespace(nome)
+        if not clean_name:
+            raise ValidationError("Informe o novo nome da peça.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                prod = self._fetch_product(conn, produto_id)
+                if prod.eh_kit or prod.fora_de_escopo or not prod.controla_estoque:
+                    raise ValidationError("Apenas peças físicas controladas podem ser renomeadas aqui.")
+                conn.execute(
+                    "UPDATE produtos SET nome = ?, updated_at = ? WHERE id = ?;",
+                    (clean_name, _now_iso(), produto_id),
+                )
+                return self._fetch_product(conn, produto_id)
+        finally:
+            conn.close()
+
     def list_stock_overview(
         self, query: str | None = None, *, include_inactive: bool = False, include_count_state: bool = False
     ) -> list[dict[str, object]]:
-        """Return tracked physical products with home balances, transit, and dated Full positions."""
+        """Return tracked stock units (groups collapsed cleanly + ungrouped products) with balances and Full positions."""
         conn = self._connect()
         try:
-            products = self.list_products(
-                include_inactive=include_inactive, include_kits=False, include_oos=False
-            )
             conn.execute("BEGIN;")
+            groups_by_id, members_by_group, _ = self._load_groups_map(conn)
+            all_products = self.list_products(
+                include_inactive=True, include_kits=False, include_oos=False
+            )
+            by_id = {p.id: p for p in all_products}
             full_snaps = self._get_official_positions_for_stock(conn)
             links_rows = conn.execute(
                 "SELECT * FROM vinculos_externos WHERE produto_id IS NOT NULL ORDER BY id;"
@@ -2939,12 +3399,38 @@ class InventoryService:
                 if snap.produto_id is not None:
                     full_by_prod[snap.produto_id].append(snap)
 
+            units: list[tuple[Product, list[Product], list[ExternalLink], list[FullPositionSnapshot]]] = []
+            for gid, grow in groups_by_id.items():
+                if not include_inactive and not bool(grow["ativo"]):
+                    continue
+                members = [
+                    p
+                    for p in members_by_group.get(gid, [])
+                    if p.controla_estoque and not p.fora_de_escopo and not p.eh_kit
+                ]
+                if not members:
+                    continue
+                principal = by_id.get(int(grow["produto_principal_id"])) or members[0]
+                canon_prod = self._make_group_product_view(principal, grow)
+                combined_links = sorted(
+                    [lnk for m in members for lnk in links_by_prod.get(m.id, [])],
+                    key=lambda lnk: lnk.id,
+                )
+                combined_full = [snap for m in members for snap in full_by_prod.get(m.id, [])]
+                units.append((canon_prod, members, combined_links, combined_full))
+
+            for prod in all_products:
+                if not prod.controla_estoque or prod.grupo_id is not None:
+                    continue
+                if not include_inactive and not prod.ativo:
+                    continue
+                units.append((prod, [], links_by_prod.get(prod.id, []), full_by_prod.get(prod.id, [])))
+
+            units.sort(key=lambda item: (strip_accents(item[0].nome).casefold(), item[0].id))
+
             q_fold = strip_accents(normalize_whitespace(query)).casefold()
             overview: list[dict[str, object]] = []
-            for prod in products:
-                if not prod.controla_estoque:
-                    continue
-                prod_links = links_by_prod.get(prod.id, [])
+            for prod, group_members, prod_links, prod_full in units:
                 if q_fold:
                     hay_parts = [
                         prod.codigo_interno,
@@ -2954,12 +3440,15 @@ class InventoryService:
                         prod.tamanho or "",
                         *[lnk.valor_identificador for lnk in prod_links],
                     ]
+                    for m in group_members:
+                        hay_parts.extend(
+                            [m.codigo_interno, m.nome, m.modelo or "", m.cor or "", m.tamanho or ""]
+                        )
                     haystack = strip_accents(" ".join(hay_parts)).casefold()
                     if q_fold not in haystack:
                         continue
 
                 bal = self._compute_stock_balance(conn, prod)
-                prod_full = full_by_prod.get(prod.id, [])
                 full_aptas = sum(s.aptas_venda for s in prod_full) if prod_full else None
                 full_nao_aptas = (
                     sum(s.nao_aptas_venda + s.temporariamente_nao_aptas for s in prod_full)
@@ -2975,6 +3464,7 @@ class InventoryService:
                 overview.append(
                     {
                         "product": prod,
+                        "group_members": group_members,
                         "balance": bal,
                         "links": prod_links,
                         "full_positions": prod_full,
@@ -3047,11 +3537,15 @@ class InventoryService:
         try:
             summary = self._fetch_shipment_summary(conn, remessa_id)
             rem_row = conn.execute("SELECT * FROM remessas WHERE id = ?;", (remessa_id,)).fetchone()
+            has_groups = self._has_table(conn, "grupos_produtos")
+            name_expr = "COALESCE(g.nome, p.nome)" if has_groups else "p.nome"
+            group_join = "LEFT JOIN grupos_produtos g ON g.id = p.grupo_id" if has_groups else ""
             items_rows = conn.execute(
-                """
-                SELECT ir.*, p.codigo_interno, p.nome AS produto_nome, p.modelo, p.cor, p.tamanho
+                f"""
+                SELECT ir.*, p.codigo_interno, {name_expr} AS produto_nome, p.modelo, p.cor, p.tamanho
                 FROM itens_remessa ir
                 JOIN produtos p ON p.id = ir.produto_id
+                {group_join}
                 WHERE ir.remessa_id = ?
                 ORDER BY ir.id;
                 """,
@@ -3069,12 +3563,13 @@ class InventoryService:
                 items.append(d)
 
             rec_rows = conn.execute(
-                """
-                SELECT rec.*, ir.produto_id, p.codigo_interno, p.nome AS produto_nome,
+                f"""
+                SELECT rec.*, ir.produto_id, p.codigo_interno, {name_expr} AS produto_nome,
                        m.id AS movimento_id, rev.id AS estorno_id
                 FROM recebimentos rec
                 JOIN itens_remessa ir ON ir.id = rec.item_remessa_id
                 JOIN produtos p ON p.id = ir.produto_id
+                {group_join}
                 LEFT JOIN movimentacoes m
                   ON m.referencia_tipo = 'recebimento' AND m.referencia_id = rec.id
                 LEFT JOIN movimentacoes rev
@@ -3212,12 +3707,14 @@ class InventoryService:
             conn.close()
 
     def list_open_return_orders(self, produto_id: int) -> list[dict[str, object]]:
-        """Return CASA `DEVOLUCAO_ABERTA` order items with remaining pending physical units of `produto_id`."""
+        """Return CASA `DEVOLUCAO_ABERTA` order items with remaining pending physical units of `produto_id` (or its group)."""
         conn = self._connect()
         try:
             self._fetch_product(conn, produto_id)
+            _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+            placeholders = ",".join("?" for _ in member_ids)
             rows = conn.execute(
-                """
+                f"""
                 SELECT ipc.item_pedido_id,
                        ipc.produto_id,
                        ipc.quantidade_total,
@@ -3242,14 +3739,14 @@ class InventoryService:
                 JOIN itens_pedido ip ON ip.id = ipc.item_pedido_id
                 JOIN pedidos ped ON ped.id = ip.pedido_id
                 LEFT JOIN produtos p_orig ON p_orig.id = ip.produto_id
-                WHERE ipc.produto_id = ?
+                WHERE ipc.produto_id IN ({placeholders})
                   AND (ip.canal = 'CASA' OR ip.destino_devolucao = 'CASA')
                   AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
                   AND ip.fora_de_escopo = 0
                   AND (ipc.quantidade_total - ipc.quantidade_recebida_ok - ipc.quantidade_recebida_avariada) > 0
                 ORDER BY ped.data_venda DESC, ip.id DESC;
                 """,
-                (produto_id,),
+                tuple(member_ids),
             ).fetchall()
             matches: list[dict[str, object]] = []
             for r in rows:
@@ -3273,11 +3770,16 @@ class InventoryService:
         """List individual return receipts (`recebimentos_devolucao`) with order and reversal state."""
         conn = self._connect()
         try:
+            has_groups = self._has_table(conn, "grupos_produtos")
+            name_expr = "COALESCE(g.nome, p.nome)" if has_groups else "p.nome"
+            group_join = "LEFT JOIN grupos_produtos g ON g.id = p.grupo_id" if has_groups else ""
             clauses: list[str] = []
             params: list[object] = []
             if produto_id is not None:
-                clauses.append("rd.produto_id = ?")
-                params.append(produto_id)
+                _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+                placeholders = ",".join("?" for _ in member_ids)
+                clauses.append(f"rd.produto_id IN ({placeholders})")
+                params.extend(member_ids)
             if item_pedido_id is not None:
                 clauses.append("rd.item_pedido_id = ?")
                 params.append(item_pedido_id)
@@ -3290,13 +3792,14 @@ class InventoryService:
                        ip.chave_item_externa,
                        ip.estado_estoque,
                        p.codigo_interno,
-                       p.nome AS produto_nome,
+                       {name_expr} AS produto_nome,
                        m.id AS movimento_id,
                        rev.id AS estorno_id
                 FROM recebimentos_devolucao rd
                 JOIN itens_pedido ip ON ip.id = rd.item_pedido_id
                 JOIN pedidos ped ON ped.id = ip.pedido_id
                 JOIN produtos p ON p.id = rd.produto_id
+                {group_join}
                 LEFT JOIN movimentacoes m
                   ON m.referencia_tipo = 'recebimento_devolucao' AND m.referencia_id = rd.id
                 LEFT JOIN movimentacoes rev
@@ -3321,16 +3824,23 @@ class InventoryService:
         conn = self._connect()
         try:
             has_rd_table = self._has_table(conn, "recebimentos_devolucao")
+            has_groups = self._has_table(conn, "grupos_produtos")
+            name_expr = "COALESCE(g.nome, p.nome)" if has_groups else "p.nome"
+            canon_expr = "COALESCE(g.produto_principal_id, p.id)" if has_groups else "p.id"
+            group_join = "LEFT JOIN grupos_produtos g ON g.id = p.grupo_id" if has_groups else ""
             if has_rd_table:
-                base_sql = """
+                base_sql = f"""
                     SELECT m.*,
-                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           p.codigo_interno, {name_expr} AS produto_nome, p.nome AS membro_original_nome,
+                           {canon_expr} AS canonical_produto_id,
+                           p.cor, p.tamanho,
                            rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo,
                            COALESCE(ped_ip.numero_venda, ped_rd.numero_venda) AS numero_venda,
                            COALESCE(ip_direct.id, ip_rd.id) AS item_pedido_id_ref,
                            rd.id AS recebimento_devolucao_id
                     FROM movimentacoes m
                     JOIN produtos p ON p.id = m.produto_id
+                    {group_join}
                     LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
                     LEFT JOIN itens_pedido ip_direct
                       ON m.referencia_tipo = 'item_pedido' AND ip_direct.id = m.referencia_id
@@ -3341,24 +3851,29 @@ class InventoryService:
                     LEFT JOIN pedidos ped_rd ON ped_rd.id = ip_rd.pedido_id
                 """
             else:
-                base_sql = """
+                base_sql = f"""
                     SELECT m.*,
-                           p.codigo_interno, p.nome AS produto_nome, p.cor, p.tamanho,
+                           p.codigo_interno, {name_expr} AS produto_nome, p.nome AS membro_original_nome,
+                           {canon_expr} AS canonical_produto_id,
+                           p.cor, p.tamanho,
                            rev.id AS estorno_id, rev.ocorrido_em AS estornado_em, rev.motivo AS estorno_motivo,
                            ped_ip.numero_venda AS numero_venda,
                            ip_direct.id AS item_pedido_id_ref,
                            NULL AS recebimento_devolucao_id
                     FROM movimentacoes m
                     JOIN produtos p ON p.id = m.produto_id
+                    {group_join}
                     LEFT JOIN movimentacoes rev ON rev.estorna_movimentacao_id = m.id
                     LEFT JOIN itens_pedido ip_direct
                       ON m.referencia_tipo = 'item_pedido' AND ip_direct.id = m.referencia_id
                     LEFT JOIN pedidos ped_ip ON ped_ip.id = ip_direct.pedido_id
                 """
             if produto_id is not None:
+                _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+                placeholders = ",".join("?" for _ in member_ids)
                 rows = conn.execute(
-                    base_sql + " WHERE m.produto_id = ? ORDER BY m.ocorrido_em DESC, m.id DESC LIMIT ?;",
-                    (produto_id, limit),
+                    base_sql + f" WHERE m.produto_id IN ({placeholders}) ORDER BY m.ocorrido_em DESC, m.id DESC LIMIT ?;",
+                    (*member_ids, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -3446,13 +3961,25 @@ class InventoryService:
     # ------------------------------------------------------------------
 
     def _fetch_product(self, conn: sqlite3.Connection, produto_id: int) -> Product:
-        row = conn.execute("SELECT * FROM produtos WHERE id = ?;", (produto_id,)).fetchone()
+        if self._has_table(conn, "grupos_produtos"):
+            row = conn.execute(
+                """
+                SELECT p.*, g.nome AS grupo_nome
+                FROM produtos p
+                LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+                WHERE p.id = ?;
+                """,
+                (produto_id,),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM produtos WHERE id = ?;", (produto_id,)).fetchone()
         if row is None:
             raise NotFoundError(f"Product {produto_id} not found.")
         return self._row_to_product(row)
 
     @staticmethod
     def _row_to_product(row: sqlite3.Row) -> Product:
+        keys = set(row.keys())
         return Product(
             id=int(row["id"]),
             codigo_interno=row["codigo_interno"],
@@ -3468,6 +3995,88 @@ class InventoryService:
             origem_ods_aba=row["origem_ods_aba"],
             origem_ods_bloco=row["origem_ods_bloco"],
             origem_ods_rotulo=row["origem_ods_rotulo"],
+            grupo_id=(
+                int(row["grupo_id"]) if "grupo_id" in keys and row["grupo_id"] is not None else None
+            ),
+            grupo_nome=(
+                str(row["grupo_nome"])
+                if "grupo_nome" in keys and row["grupo_nome"] is not None
+                else None
+            ),
+        )
+
+    def _stock_unit_info(
+        self, conn: sqlite3.Connection, produto_id: int
+    ) -> tuple[int, list[int], str | None, int | None]:
+        """Return `(principal_id, member_ids, group_name, group_id)` for a product or its group."""
+        if not self._has_table(conn, "grupos_produtos"):
+            return produto_id, [produto_id], None, None
+        row = conn.execute(
+            """
+            SELECT p.id, p.grupo_id, g.nome AS grupo_nome, g.produto_principal_id
+            FROM produtos p
+            LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+            WHERE p.id = ?;
+            """,
+            (produto_id,),
+        ).fetchone()
+        if row is None or row["grupo_id"] is None:
+            return produto_id, [produto_id], None, None
+        gid = int(row["grupo_id"])
+        members = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM produtos WHERE grupo_id = ? ORDER BY id;",
+                (gid,),
+            ).fetchall()
+        ]
+        principal_id = (
+            int(row["produto_principal_id"])
+            if row["produto_principal_id"] is not None
+            else (members[0] if members else produto_id)
+        )
+        if principal_id not in members:
+            members = sorted({principal_id, *members})
+        return principal_id, members or [produto_id], str(row["grupo_nome"]), gid
+
+    def _load_groups_map(
+        self, conn: sqlite3.Connection
+    ) -> tuple[dict[int, sqlite3.Row], dict[int, list[Product]], dict[int, int]]:
+        if not self._has_table(conn, "grupos_produtos"):
+            return {}, {}, {}
+        group_rows = conn.execute(
+            "SELECT * FROM grupos_produtos ORDER BY nome COLLATE NOCASE, id;"
+        ).fetchall()
+        groups_by_id = {int(r["id"]): r for r in group_rows}
+        members_by_group: dict[int, list[Product]] = defaultdict(list)
+        member_to_principal: dict[int, int] = {}
+        if groups_by_id:
+            prod_rows = conn.execute(
+                """
+                SELECT p.*, g.nome AS grupo_nome
+                FROM produtos p
+                JOIN grupos_produtos g ON g.id = p.grupo_id
+                WHERE p.grupo_id IS NOT NULL
+                ORDER BY p.nome COLLATE NOCASE, p.id;
+                """
+            ).fetchall()
+            for pr in prod_rows:
+                prod = self._row_to_product(pr)
+                if prod.grupo_id is not None and prod.grupo_id in groups_by_id:
+                    members_by_group[prod.grupo_id].append(prod)
+                    member_to_principal[prod.id] = int(
+                        groups_by_id[prod.grupo_id]["produto_principal_id"]
+                    )
+        return groups_by_id, dict(members_by_group), member_to_principal
+
+    @staticmethod
+    def _make_group_product_view(principal: Product, group_row: sqlite3.Row) -> Product:
+        return replace(
+            principal,
+            nome=str(group_row["nome"]),
+            ativo=bool(group_row["ativo"]),
+            grupo_id=int(group_row["id"]),
+            grupo_nome=str(group_row["nome"]),
         )
 
     def _fetch_kit_components(
@@ -3751,19 +4360,23 @@ class InventoryService:
             )
 
     def _get_physical_totals(self, conn: sqlite3.Connection, produto_id: int) -> tuple[int, int]:
+        _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+        placeholders = ",".join("?" for _ in member_ids)
         row = conn.execute(
-            """
+            f"""
             SELECT
                 COALESCE(SUM(delta_fisico), 0) AS fisico,
                 COALESCE(SUM(delta_indisponivel), 0) AS indisponivel
             FROM movimentacoes
-            WHERE produto_id = ?;
+            WHERE produto_id IN ({placeholders});
             """,
-            (produto_id,),
+            tuple(member_ids),
         ).fetchone()
         return int(row["fisico"]), int(row["indisponivel"])
 
     def _get_reserved_total(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+        member_set = set(member_ids)
         rows = conn.execute(
             """
             SELECT * FROM itens_pedido
@@ -3775,27 +4388,31 @@ class InventoryService:
         total = 0
         for row in rows:
             for comp_pid, qty in self._expand_order_item_row(conn, row):
-                if comp_pid == produto_id:
+                if comp_pid in member_set:
                     total += qty
         return total
 
     def _get_in_transit_full(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+        placeholders = ",".join("?" for _ in member_ids)
         row = conn.execute(
-            """
+            f"""
             SELECT COALESCE(
                 SUM(ir.quantidade_enviada - ir.quantidade_recebida - ir.quantidade_retornada - ir.quantidade_perdida),
                 0
             ) AS em_transito
             FROM itens_remessa ir
             JOIN remessas r ON r.id = ir.remessa_id
-            WHERE ir.produto_id = ?
+            WHERE ir.produto_id IN ({placeholders})
               AND r.status != 'CANCELADA';
             """,
-            (produto_id,),
+            tuple(member_ids),
         ).fetchone()
         return int(row["em_transito"])
 
     def _get_returns_in_transit(self, conn: sqlite3.Connection, produto_id: int) -> int:
+        _, member_ids, _, _ = self._stock_unit_info(conn, produto_id)
+        member_set = set(member_ids)
         if not self._has_table(conn, "itens_pedido_componentes"):
             rows = conn.execute(
                 """
@@ -3808,12 +4425,13 @@ class InventoryService:
             total = 0
             for row in rows:
                 for comp_pid, qty in self._expand_order_item_row(conn, row):
-                    if comp_pid == produto_id:
+                    if comp_pid in member_set:
                         total += qty
             return total
         scope = "ip.canal = 'CASA'"
         if conn.execute("PRAGMA user_version").fetchone()[0] >= 7:
             scope = "(ip.canal = 'CASA' OR ip.destino_devolucao = 'CASA')"
+        placeholders = ",".join("?" for _ in member_ids)
         row = conn.execute(
             f"""
             SELECT COALESCE(
@@ -3822,12 +4440,12 @@ class InventoryService:
             ) AS devolucoes_em_transito
             FROM itens_pedido_componentes ipc
             JOIN itens_pedido ip ON ip.id = ipc.item_pedido_id
-            WHERE ipc.produto_id = ?
+            WHERE ipc.produto_id IN ({placeholders})
               AND {scope}
               AND ip.estado_estoque = 'DEVOLUCAO_ABERTA'
               AND ip.fora_de_escopo = 0;
             """,
-            (produto_id,),
+            tuple(member_ids),
         ).fetchone()
         return int(row["devolucoes_em_transito"])
 
@@ -3869,15 +4487,17 @@ class InventoryService:
         ).fetchone()
 
     def _compute_stock_balance(self, conn: sqlite3.Connection, product: Product) -> StockBalance:
-        fisico, indisponivel = self._get_physical_totals(conn, product.id)
-        reservado = self._get_reserved_total(conn, product.id)
+        principal_id, _, group_name, _ = self._stock_unit_info(conn, product.id)
+        fisico, indisponivel = self._get_physical_totals(conn, principal_id)
+        reservado = self._get_reserved_total(conn, principal_id)
         disponivel = compute_available(fisico, indisponivel, reservado)
-        em_transito = self._get_in_transit_full(conn, product.id)
-        devolucoes_em_transito = self._get_returns_in_transit(conn, product.id)
+        em_transito = self._get_in_transit_full(conn, principal_id)
+        devolucoes_em_transito = self._get_returns_in_transit(conn, principal_id)
+        anchor = product if principal_id == product.id else self._fetch_product(conn, principal_id)
         return StockBalance(
-            produto_id=product.id,
-            codigo_interno=product.codigo_interno,
-            nome=product.nome,
+            produto_id=principal_id,
+            codigo_interno=anchor.codigo_interno,
+            nome=group_name or anchor.nome,
             fisico=fisico,
             reservado=reservado,
             indisponivel=indisponivel,

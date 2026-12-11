@@ -441,3 +441,23 @@ SCHEMA_V5_STATEMENTS: tuple[str, ...] = (
         ON historico_saldos_diarios(produto_id, data_referencia)
     """,
 )
+
+SCHEMA_V9_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE grupos_produtos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        produto_principal_id INTEGER UNIQUE REFERENCES produtos(id) ON DELETE RESTRICT,
+        ativo INTEGER NOT NULL DEFAULT 1 CHECK (ativo IN (0, 1)),
+        observacoes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    ALTER TABLE produtos ADD COLUMN grupo_id INTEGER REFERENCES grupos_produtos(id) ON DELETE SET NULL
+    """,
+    """
+    CREATE INDEX idx_produtos_grupo ON produtos(grupo_id)
+    """,
+)

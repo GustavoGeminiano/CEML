@@ -7,6 +7,7 @@
       <p class="subtitle">Gerencie peças físicas, composições de kits e códigos externos do Mercado Livre.</p>
     </div>
     <div class="toolbar-actions">
+      <a href="/grupos" class="btn">Grupos de produtos</a>
       <a href="/cadastros/api" class="btn btn-primary">Abrir Cadastros API</a>
     </div>
   </div>
@@ -164,6 +165,9 @@
             <span class="badge badge-muted">Inativo</span>
             {% else %}
             <span class="badge badge-ok">Peça física</span>
+            {% endif %}
+            {% if item.grupo_nome %}
+            <span class="badge badge-info">Grupo: {{ item.grupo_nome }}</span>
             {% endif %}
           </td>
           <td data-label="Modelo / Cor / Tam.">{{ item.modelo or "—" }} / {{ item.cor or "—" }} / {{ item.tamanho or "—" }}</td>

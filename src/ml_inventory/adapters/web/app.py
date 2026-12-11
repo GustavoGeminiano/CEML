@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager, closing, suppress
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -600,6 +601,8 @@ def create_app(
         inv, _, _ = _services()
         try:
             product = inv.get_product(produto_id)
+            if product.grupo_nome:
+                product = replace(product, nome=product.grupo_nome)
             orders = inv.list_reserving_orders(produto_id)
         except InventoryError:
             return HTMLResponse("Peça não encontrada.", status_code=404)
@@ -620,6 +623,8 @@ def create_app(
         include_table_oob: bool = False,
     ) -> dict[str, Any]:
         product = inv.get_product(produto_id)
+        if product.grupo_nome:
+            product = replace(product, nome=product.grupo_nome)
         balance = inv.get_stock_balance(produto_id)
         orders = inv.list_open_return_orders(produto_id)
         recent_receipts = inv.list_return_receipts(produto_id=produto_id, limit=10)
@@ -754,7 +759,7 @@ def create_app(
         )
 
     @app.get("/produtos/{produto_id}", response_class=HTMLResponse)
-    def produto_detalhe_page(request: Request, produto_id: int) -> HTMLResponse:
+    def produto_detalhe_page(request: Request, produto_id: int) -> Response:
         inv, _, _ = _services()
         try:
             product = inv.get_product(produto_id)
@@ -762,6 +767,16 @@ def create_app(
             ctx = _base_ctx(request, inv, active_nav="estoque", page_title="Peça não encontrada")
             ctx.update({"error_title": "Peça não encontrada", "error_message": str(exc), "back_url": "/estoque"})
             return templates.TemplateResponse(request, "erro.html", ctx, status_code=404)
+
+        group_members = []
+        if product.grupo_id is not None:
+            groups_by_id = {g.id: g for g in inv.list_product_groups()}
+            group = groups_by_id.get(product.grupo_id)
+            if group is not None:
+                if group.produto_principal_id != product.id:
+                    return RedirectResponse(url=f"/produtos/{group.produto_principal_id}", status_code=303)
+                product = replace(product, nome=group.nome, ativo=group.ativo, grupo_nome=group.nome)
+                group_members = list(group.members)
 
         explanation = inv.explain_stock(produto_id)
         balance = inv.get_stock_balance(produto_id)
@@ -772,6 +787,7 @@ def create_app(
         ctx.update(
             {
                 "product": product,
+                "group_members": group_members,
                 "balance": balance,
                 "explanation": explanation,
                 "explanation_text": inv.format_stock_explanation_text(explanation),
@@ -973,7 +989,7 @@ def create_app(
         inv, imp, _ = _services()
         st = None if status_filter == "TODAS" else StatusPendencia(status_filter)
         pendencias = imp.list_pendencias_enriched(status=st)
-        catalog_options = inv.list_products(include_inactive=False, include_kits=True, include_oos=False)
+        catalog_options = inv.list_stock_units(include_inactive=False, include_kits=True)
         ctx = _base_ctx(
             request,
             inv,
@@ -1225,11 +1241,7 @@ def create_app(
             semanas=chosen_weeks,
             nivel=chosen_nivel,
         )
-        products = [
-            p
-            for p in inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
-            if p.controla_estoque
-        ]
+        products = inv.list_stock_units(include_inactive=False, include_kits=False)
         all_purchases = inv.list_supplier_purchases()
         compras_em_caminho = [
             c for c in all_purchases if c.status == StatusCompraFornecedor.EM_CAMINHO
@@ -1543,7 +1555,7 @@ def create_app(
     ) -> HTMLResponse:
         inv, imp, _ = _services()
         shipments = inv.list_shipments(status_filter="ABERTAS" if filtro == "ABERTAS" else None)
-        products = inv.list_products(include_inactive=False, include_kits=False, include_oos=False)
+        products = inv.list_stock_units(include_inactive=False, include_kits=False)
         suggested_code = f"REM-{datetime.now(SAO_PAULO_TZ).strftime('%Y%m%d-%H%M%S')}"
         ctx = _base_ctx(
             request, inv, active_nav="remessas", page_title="Remessas ao Full", error_msg=error_msg
@@ -1803,7 +1815,7 @@ def create_app(
         )
         ctx.update(
             {
-                "products": inv.list_products(include_inactive=False, include_kits=False, include_oos=False),
+                "products": inv.list_stock_units(include_inactive=False, include_kits=False),
                 "eligible_returns": inv.list_eligible_return_items(),
                 "recent_movements": inv.list_movements_enriched(limit=40),
                 "selected_produto_id": selected_produto_id,
@@ -2278,6 +2290,187 @@ def create_app(
     @app.get("/cadastros", response_class=HTMLResponse)
     def cadastros_page(request: Request) -> HTMLResponse:
         return _render_cadastros(request)
+
+    # ------------------------------------------------------------------
+    # Grupos de Produtos (Agrupamento de Estoque & Renomeação)
+    # ------------------------------------------------------------------
+
+    def _render_grupos(
+        request: Request,
+        *,
+        error_msg: str | None = None,
+        status_code: int = 200,
+        draft_name: str = "",
+        draft_selected_ids: set[int] | None = None,
+        draft_stock: str = "",
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        ctx = _base_ctx(
+            request, inv, active_nav="grupos", page_title="Grupos de produtos", error_msg=error_msg
+        )
+        groups = inv.list_product_groups()
+        ungrouped = inv.list_ungrouped_products(include_inactive=True)
+        overview_by_pid = {
+            entry["product"].id: entry
+            for entry in inv.list_stock_overview(include_inactive=True, include_count_state=True)
+        }
+        group_cards = []
+        for g in groups:
+            ov = overview_by_pid.get(g.produto_principal_id)
+            group_cards.append(
+                {
+                    "group": g,
+                    "overview": ov,
+                    "links_count": len(ov["links"]) if ov else 0,
+                }
+            )
+        ungrouped_rows = []
+        for p in ungrouped:
+            ov = overview_by_pid.get(p.id)
+            count_qty = ov["count_state"]["quantity"] if ov and "count_state" in ov else None
+            ungrouped_rows.append(
+                {
+                    "product": p,
+                    "count_qty": count_qty,
+                    "links": ov["links"] if ov else inv.list_external_links_for_product(p.id),
+                }
+            )
+        ctx.update(
+            {
+                "groups": group_cards,
+                "ungrouped_products": ungrouped_rows,
+                "draft_name": draft_name,
+                "draft_selected_ids": draft_selected_ids or set(),
+                "draft_stock": draft_stock,
+            }
+        )
+        return templates.TemplateResponse(request, "grupos.html", ctx, status_code=status_code)
+
+    @app.get("/grupos", response_class=HTMLResponse)
+    def grupos_page(request: Request) -> HTMLResponse:
+        return _render_grupos(request)
+
+    @app.post("/grupos/criar")
+    async def grupos_criar(request: Request) -> Response:
+        inv, _, _ = _services()
+        form = await request.form()
+        nome = str(form.get("nome", ""))
+        raw_ids = form.getlist("produto_ids")
+        raw_stock = str(form.get("estoque_inicial", "")).strip()
+        draft_ids: set[int] = set()
+        for raw_pid in raw_ids:
+            token = str(raw_pid).strip()
+            if token.isdigit():
+                draft_ids.add(int(token))
+        try:
+            selected_ids = [
+                _parse_positive_int(str(x), field_label="Produto")
+                for x in raw_ids
+                if str(x).strip()
+            ]
+            estoque_inicial = (
+                _parse_non_negative_int(raw_stock, field_label="Estoque atual em casa")
+                if raw_stock
+                else None
+            )
+            if estoque_inicial is not None and estoque_inicial > 2_147_483_647:
+                raise ValidationError("Quantidade fora do intervalo permitido.")
+            group, had_multiple_counts = inv.create_product_group(
+                nome=nome,
+                produto_ids=selected_ids,
+                estoque_inicial=estoque_inicial,
+            )
+            ok_msg = f"Grupo “{group.nome}” criado com {len(group.members)} peça(s)."
+            warn_msg = (
+                "Mais de um produto já tinha contagem registrada. Confira ou ajuste o saldo de casa em Conferir estoque."
+                if had_multiple_counts
+                else None
+            )
+            return _redirect_with_msg("/grupos", ok=ok_msg, warn=warn_msg)
+        except (InventoryError, ValueError) as exc:
+            return _render_grupos(
+                request,
+                error_msg=str(exc),
+                status_code=400,
+                draft_name=nome,
+                draft_selected_ids=draft_ids,
+                draft_stock=raw_stock,
+            )
+
+    @app.post("/grupos/{grupo_id}/renomear")
+    def grupos_renomear(request: Request, grupo_id: int, nome: str = Form(...)) -> Response:
+        inv, _, _ = _services()
+        try:
+            group = inv.rename_product_group(grupo_id=grupo_id, nome=nome)
+            return _redirect_with_msg("/grupos", ok=f"Grupo renomeado para “{group.nome}”.")
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_grupos(request, error_msg=str(exc), status_code=status_code)
+
+    @app.post("/grupos/{grupo_id}/adicionar")
+    def grupos_adicionar(request: Request, grupo_id: int, produto_id: str = Form(...)) -> Response:
+        inv, _, _ = _services()
+        try:
+            pid = _parse_positive_int(produto_id, field_label="Peça")
+            group, had_multiple = inv.add_product_to_group(grupo_id=grupo_id, produto_id=pid)
+            warn_msg = (
+                "O grupo e a peça adicionada já tinham contagens salvas. Confira o saldo em Conferir estoque."
+                if had_multiple
+                else None
+            )
+            return _redirect_with_msg(
+                "/grupos", ok=f"Peça adicionada ao grupo “{group.nome}”.", warn=warn_msg
+            )
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_grupos(request, error_msg=str(exc), status_code=status_code)
+
+    @app.post("/grupos/{grupo_id}/remover/{produto_id}")
+    def grupos_remover(request: Request, grupo_id: int, produto_id: int) -> Response:
+        inv, _, _ = _services()
+        try:
+            group, had_movements = inv.remove_product_from_group(
+                grupo_id=grupo_id, produto_id=produto_id
+            )
+            ok_msg = (
+                "Peça removida. Como era a última, o grupo foi desfeito."
+                if group is None
+                else f"Peça removida do grupo “{group.nome}”."
+            )
+            warn_msg = (
+                "Confira as contagens físicas em casa do grupo e da peça separada, se necessário."
+                if had_movements
+                else None
+            )
+            return _redirect_with_msg("/grupos", ok=ok_msg, warn=warn_msg)
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_grupos(request, error_msg=str(exc), status_code=status_code)
+
+    @app.post("/grupos/{grupo_id}/excluir")
+    def grupos_excluir(request: Request, grupo_id: int) -> Response:
+        inv, _, _ = _services()
+        try:
+            old_name = inv.delete_product_group(grupo_id=grupo_id)
+            return _redirect_with_msg(
+                "/grupos",
+                ok=f"Grupo “{old_name}” desfeito. As peças continuam cadastradas individualmente.",
+            )
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_grupos(request, error_msg=str(exc), status_code=status_code)
+
+    @app.post("/grupos/produtos/{produto_id}/renomear")
+    def grupos_renomear_produto(
+        request: Request, produto_id: int, nome: str = Form(...)
+    ) -> Response:
+        inv, _, _ = _services()
+        try:
+            product = inv.rename_product(produto_id=produto_id, nome=nome)
+            return _redirect_with_msg("/grupos", ok=f"Peça renomeada para “{product.nome}”.")
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            return _render_grupos(request, error_msg=str(exc), status_code=status_code)
 
     def _render_catalogo_api(
         request: Request,
