@@ -160,6 +160,8 @@
             <span class="badge badge-info">KIT</span>
             {% elif item.fora_de_escopo %}
             <span class="badge badge-muted">Fora de escopo</span>
+            {% elif not item.ativo %}
+            <span class="badge badge-muted">Inativo</span>
             {% else %}
             <span class="badge badge-ok">Peça física</span>
             {% endif %}

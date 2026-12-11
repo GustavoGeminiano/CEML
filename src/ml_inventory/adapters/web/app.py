@@ -1899,11 +1899,19 @@ def create_app(
         ctx = _base_ctx(
             request, inv, active_nav="contagem", page_title="Conferir Estoque", error_msg=error_msg
         )
-        entries = inv.list_stock_overview(include_count_state=True)
-        for entry in entries:
+        entries = inv.list_stock_overview(include_inactive=True, include_count_state=True)
+        stock_items: list[dict[str, Any]] = []
+        inactive_items: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
             entry["request_id"] = secrets.randbits(62) + 1
+            entry["sort_index"] = idx
+            if entry["product"].ativo:
+                stock_items.append(entry)
+            else:
+                inactive_items.append(entry)
         ctx.update({
-            "stock_items": entries,
+            "stock_items": stock_items,
+            "inactive_items": inactive_items,
             "selected_produto_id": selected_produto_id,
             "opening_draft": opening_draft or {},
         })
@@ -1933,6 +1941,131 @@ def create_app(
         return JSONResponse(
             {**state, "request_id": str(secrets.randbits(62) + 1)},
             status_code=409 if conflict else 200,
+        )
+
+    @app.post("/contagem/linha/{produto_id}/status")
+    def contagem_linha_status(
+        request: Request,
+        produto_id: int,
+        ativo: str = Form(...),
+    ) -> Response:
+        inv, _, _ = _services()
+        wants_json = "application/json" in request.headers.get("accept", "").lower()
+        try:
+            raw_ativo = ativo.strip()
+            if raw_ativo not in {"0", "1"}:
+                raise ValidationError("Status inválido para a peça.")
+            product = inv.set_product_active(produto_id=produto_id, ativo=(raw_ativo == "1"))
+            state = inv.get_count_row_state(produto_id)
+        except (InventoryError, ValueError) as exc:
+            status_code = 404 if isinstance(exc, NotFoundError) else 400
+            if wants_json:
+                return JSONResponse({"message": str(exc)}, status_code=status_code)
+            return _render_contagem(request, error_msg=str(exc), status_code=status_code)
+        message = (
+            "Peça reativada na contagem."
+            if product.ativo
+            else "Peça retirada da contagem."
+        )
+        if wants_json:
+            return JSONResponse(
+                {
+                    "produto_id": product.id,
+                    "ativo": bool(product.ativo),
+                    "version": state["version"],
+                    "quantity": state["quantity"],
+                    "request_id": str(secrets.randbits(62) + 1),
+                    "message": message,
+                }
+            )
+        return _redirect_with_msg("/contagem", ok=message)
+
+    @app.post("/contagem/linhas/salvar-todas")
+    async def contagem_linhas_salvar_todas(request: Request) -> JSONResponse:
+        inv, _, _ = _services()
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"message": "Nenhuma alteração válida enviada."}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"message": "Nenhuma alteração válida enviada."}, status_code=400)
+        raw_items = payload.get("itens")
+        if not isinstance(raw_items, list) or not raw_items:
+            return JSONResponse({"message": "Nenhuma alteração válida enviada."}, status_code=400)
+        if len(raw_items) > 5000:
+            return JSONResponse({"message": "Limite máximo de alterações por envio excedido."}, status_code=400)
+
+        try:
+            if not inv.get_config().get("abertura_em"):
+                raise ValidationError("Salve a abertura antes de editar a contagem.")
+            seen_pids: set[int] = set()
+            valid_items: list[dict[str, int]] = []
+            inline_errors: dict[int, dict[str, Any]] = {}
+            ordered_pids: list[int] = []
+
+            for raw_item in raw_items:
+                if not isinstance(raw_item, dict):
+                    raise ValidationError("Formato inválido na lista de alterações.")
+                raw_pid = raw_item.get("produto_id")
+                if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+                    raise ValidationError("Identificador de peça inválido.")
+                pid = _parse_positive_int(str(raw_pid), field_label="Peça")
+                if pid in seen_pids:
+                    raise ValidationError("Uma peça foi informada mais de uma vez.")
+                seen_pids.add(pid)
+                ordered_pids.append(pid)
+
+                try:
+                    raw_qty = raw_item.get("quantidade")
+                    raw_ver = raw_item.get("version")
+                    raw_req = raw_item.get("request_id")
+                    for val, label in ((raw_qty, "Quantidade"), (raw_ver, "Versão"), (raw_req, "Envio")):
+                        if isinstance(val, bool) or not isinstance(val, (int, str)):
+                            raise ValidationError(f"{label} inválido.")
+                    count = _parse_non_negative_int(str(raw_qty), field_label="Quantidade")
+                    revision = _parse_non_negative_int(str(raw_ver), field_label="Versão")
+                    token = _parse_positive_int(str(raw_req), field_label="Envio")
+                    if count > 2_147_483_647 or token > 2**63 - 1:
+                        raise ValidationError("Valor fora do intervalo permitido.")
+                    valid_items.append(
+                        {
+                            "produto_id": pid,
+                            "quantidade": count,
+                            "version": revision,
+                            "request_id": token,
+                        }
+                    )
+                except (InventoryError, ValueError) as exc:
+                    inline_errors[pid] = {
+                        "produto_id": pid,
+                        "status": "error",
+                        "message": str(exc),
+                    }
+
+            service_by_pid: dict[int, dict[str, Any]] = {}
+            if valid_items:
+                for res in inv.save_count_rows(valid_items):
+                    if res["status"] in {"ok", "conflict"}:
+                        res["request_id"] = str(secrets.randbits(62) + 1)
+                    service_by_pid[int(res["produto_id"])] = res
+
+            ordered_results = [
+                inline_errors[pid] if pid in inline_errors else service_by_pid[pid]
+                for pid in ordered_pids
+            ]
+        except (InventoryError, ValueError) as exc:
+            return JSONResponse({"message": str(exc)}, status_code=400)
+
+        saved_count = sum(1 for item in ordered_results if item["status"] == "ok")
+        conflict_count = sum(1 for item in ordered_results if item["status"] == "conflict")
+        error_count = sum(1 for item in ordered_results if item["status"] == "error")
+        return JSONResponse(
+            {
+                "saved_count": saved_count,
+                "conflict_count": conflict_count,
+                "error_count": error_count,
+                "results": ordered_results,
+            }
         )
 
     @app.post("/contagem")

@@ -1,18 +1,53 @@
 {% extends "base.html" %}
-{% macro quantity(name, product, value=none) %}
+{% macro quantity(name, product, value=none, disabled=false) %}
 <div class="count-stepper">
-  <button class="btn" type="button" data-count-step="-1" aria-label="Diminuir quantidade de {{ product.nome }}">−</button>
+  <button class="btn" type="button" data-count-step="-1" aria-label="Diminuir quantidade de {{ product.nome }}"{% if disabled %} disabled{% endif %}>−</button>
   <input name="{{ name }}" type="text" inputmode="numeric" pattern="[0-9]*"
          maxlength="10" placeholder="N/A" value="{{ value if value is not none else '' }}"
-         aria-label="Quantidade de {{ product.nome }} (em branco se não contada)">
-  <button class="btn" type="button" data-count-step="1" aria-label="Aumentar quantidade de {{ product.nome }}">+</button>
+         aria-label="Quantidade de {{ product.nome }} (em branco se não contada)"{% if disabled %} disabled{% endif %}>
+  <button class="btn" type="button" data-count-step="1" aria-label="Aumentar quantidade de {{ product.nome }}"{% if disabled %} disabled{% endif %}>+</button>
 </div>
 {% endmacro %}
-{% macro piece(p) %}
+{% macro piece(p, inactive=false) %}
 <div class="count-piece">
-  <strong>{{ p.nome }}</strong>
+  <div class="count-piece-heading">
+    <strong>{{ p.nome }}</strong>
+    <span class="badge badge-muted count-inactive-badge"{% if not inactive %} hidden{% endif %}>Inativa na contagem</span>
+  </div>
   <span class="muted">{{ p.modelo or "Modelo —" }} · {{ p.cor or "Cor —" }} · {{ p.tamanho or "Tamanho —" }}</span>
 </div>
+{% endmacro %}
+{% macro count_row_form(entry, inactive=false) %}
+{% set p = entry.product %}
+<form class="count-row{% if inactive %} count-row-inactive{% endif %}"
+      data-count-row
+      data-produto-id="{{ p.id }}"
+      data-sort-index="{{ entry.sort_index }}"
+      data-saved-value="{{ entry.count_state.quantity if entry.count_state.quantity is not none else '' }}"
+      action="/contagem/linha/{{ p.id }}"
+      method="post"
+      {% if selected_produto_id == p.id %}id="peca-selecionada"{% endif %}>
+  <input type="hidden" name="version" value="{{ entry.count_state.version }}">
+  <input type="hidden" name="request_id" value="{{ entry.request_id }}">
+  {{ quantity("quantidade", p, entry.count_state.quantity, inactive) }}
+  {{ piece(p, inactive) }}
+  <div class="count-actions">
+    <div class="count-action-buttons">
+      <button type="submit" class="btn btn-primary" data-count-save
+              aria-label="Salvar contagem de {{ p.nome }}"{% if inactive %} disabled hidden{% endif %}>Salvar</button>
+      <button type="submit"
+              class="btn count-toggle-btn{% if not inactive %} count-toggle-btn-retire{% endif %}"
+              formaction="/contagem/linha/{{ p.id }}/status"
+              formmethod="post"
+              formnovalidate
+              name="ativo"
+              value="{{ '1' if inactive else '0' }}"
+              data-count-toggle
+              aria-label="{{ 'Voltar ' ~ p.nome ~ ' para contagem' if inactive else 'Retirar ' ~ p.nome ~ ' da contagem' }}">{{ "Voltar para contagem" if inactive else "Retirar da contagem" }}</button>
+    </div>
+    <span class="count-feedback" role="status"></span>
+  </div>
+</form>
 {% endmacro %}
 {% block content %}
 <section class="card page-sheet">
@@ -33,7 +68,7 @@
 </section>
 
 <section class="card">
-  {% if not stock_items %}
+  {% if not stock_items and not inactive_items %}
   <p class="mb-0"><a href="/importacao">Importe Vendas BR ou Full</a> para cadastrar peças a partir dos relatórios.</p>
   {% elif not abertura_em %}
   <h2>Contagem inicial</h2>
@@ -49,6 +84,9 @@
         <input type="text" id="abertura_motivo" name="motivo" value="{{ opening_draft.get('reason', 'Contagem física inicial de abertura') }}" required>
       </div>
     </div>
+    {% if not stock_items %}
+    <p class="muted" id="contagem-ativos-vazio">Todas as peças estão em Produtos inativos. Reative ao menos uma peça abaixo para salvar a abertura inicial.</p>
+    {% endif %}
     {% for entry in stock_items %}
     {% set p = entry.product %}
     {% set draft = opening_draft.get("rows", {}).get(p.id|string, ("", "0")) %}
@@ -56,28 +94,71 @@
       <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
       {{ quantity("abertura_fisico", p, draft[0]) }}
       {{ piece(p) }}
-      <label class="count-damaged">Avariadas
-        <input type="number" name="abertura_indisponivel" min="0" max="2147483647" value="{{ draft[1] }}" required>
-      </label>
+      <div class="count-opening-actions">
+        <label class="count-damaged">Avariadas
+          <input type="number" name="abertura_indisponivel" min="0" max="2147483647" value="{{ draft[1] }}" required>
+        </label>
+        <button type="submit"
+                class="btn count-toggle-btn count-toggle-btn-retire"
+                formaction="/contagem/linha/{{ p.id }}/status"
+                formmethod="post"
+                formnovalidate
+                name="ativo"
+                value="0"
+                aria-label="Retirar {{ p.nome }} da contagem">Retirar da contagem</button>
+      </div>
     </div>
     {% endfor %}
-    <button type="submit" class="btn btn-primary mt-3">Salvar abertura inicial</button>
+    <button type="submit" class="btn btn-primary mt-3"{% if not stock_items %} disabled{% endif %}>Salvar abertura inicial</button>
   </form>
-  {% else %}
-  {% for entry in stock_items %}
-  {% set p = entry.product %}
-  <form class="count-row" data-count-row action="/contagem/linha/{{ p.id }}" method="post"
-        {% if selected_produto_id == p.id %}id="peca-selecionada"{% endif %}>
-    <input type="hidden" name="version" value="{{ entry.count_state.version }}">
-    <input type="hidden" name="request_id" value="{{ entry.request_id }}">
-    {{ quantity("quantidade", p, entry.count_state.quantity) }}
-    {{ piece(p) }}
-    <div class="count-actions">
-      <button type="submit" class="btn btn-primary" aria-label="Salvar contagem de {{ p.nome }}">Salvar</button>
-      <span class="count-feedback" role="status"></span>
+  <details class="inline-disclosure count-inactive-group" id="produtos-inativos-grupo"{% if not inactive_items %} hidden{% endif %}>
+    <summary>
+      <span>Produtos inativos</span>
+      <span class="badge badge-muted" id="produtos-inativos-qtd">{{ inactive_items|length }}</span>
+    </summary>
+    <div class="disclosure-body" id="produtos-inativos-lista">
+      {% for entry in inactive_items %}
+      {% set p = entry.product %}
+      <form class="count-row count-row-inactive" action="/contagem/linha/{{ p.id }}/status" method="post">
+        <input type="hidden" name="ativo" value="1">
+        {{ quantity("abertura_fisico_inativo", p, none, true) }}
+        {{ piece(p, true) }}
+        <div class="count-actions">
+          <div class="count-action-buttons">
+            <button type="submit" class="btn count-toggle-btn"
+                    aria-label="Voltar {{ p.nome }} para contagem">Voltar para contagem</button>
+          </div>
+        </div>
+      </form>
+      {% endfor %}
     </div>
-  </form>
-  {% endfor %}
+  </details>
+  {% else %}
+  <div id="contagem-ativos-lista">
+    {% for entry in stock_items %}
+    {{ count_row_form(entry, false) }}
+    {% endfor %}
+  </div>
+  <p class="muted mb-0" id="contagem-ativos-vazio"{% if stock_items %} hidden{% endif %}>Nenhuma peça ativa na contagem. Use "Voltar para contagem" em Produtos inativos se precisar reativar alguma peça.</p>
+  <div class="count-batch-bar" id="contagem-lote-barra" data-batch-url="/contagem/linhas/salvar-todas"{% if not stock_items %} hidden{% endif %}>
+    <div class="count-batch-status" id="contagem-lote-status" role="status" aria-live="polite">
+      Altere quantas peças quiser e salve tudo de uma vez.
+    </div>
+    <button type="button" class="btn btn-primary" id="salvar-todas-contagens" disabled>
+      Salvar todas as alterações
+    </button>
+  </div>
+  <details class="inline-disclosure count-inactive-group" id="produtos-inativos-grupo"{% if not inactive_items %} hidden{% endif %}>
+    <summary>
+      <span>Produtos inativos</span>
+      <span class="badge badge-muted" id="produtos-inativos-qtd">{{ inactive_items|length }}</span>
+    </summary>
+    <div class="disclosure-body" id="produtos-inativos-lista">
+      {% for entry in inactive_items %}
+      {{ count_row_form(entry, true) }}
+      {% endfor %}
+    </div>
+  </details>
   {% endif %}
 </section>
 <script src="{{ url_for('static', path='count.js') }}" defer></script>

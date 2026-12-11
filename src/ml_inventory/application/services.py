@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Sequence
+from typing import Any, Sequence
 
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
 from ml_inventory.domain.enums import (
@@ -29,6 +29,7 @@ from ml_inventory.domain.enums import (
 )
 from ml_inventory.domain.errors import (
     DuplicateError,
+    InventoryError,
     NotFoundError,
     ReversalError,
     StateTransitionError,
@@ -879,28 +880,111 @@ class InventoryService:
         conn = self._connect()
         try:
             with transaction(conn):
-                product = self._fetch_product(conn, produto_id)
-                if not product.ativo:
-                    raise ValidationError("A peça está inativa.")
-                if not conn.execute("SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL").fetchone():
-                    raise ValidationError("Salve a abertura antes de editar a contagem.")
-                replay = conn.execute(
-                    """SELECT quantidade_contada FROM movimentacoes
-                    WHERE produto_id = ? AND referencia_tipo = 'contagem' AND referencia_id = ?""",
-                    (produto_id, request_id),
-                ).fetchone()
-                state = self._count_row_state(conn, produto_id)
-                if replay:
-                    if replay["quantidade_contada"] != quantidade:
-                        raise ValidationError("Este envio já foi usado com outra quantidade.")
-                    return state, False
-                if state["version"] != version:
-                    return state, True
-                self._record_physical_count_in_conn(
-                    conn, produto_id=produto_id, quantidade_contada=quantidade,
-                    motivo="Conferência física em casa", occurred_iso=_now_iso(), request_id=request_id,
+                return self._save_count_row_in_conn(
+                    conn,
+                    produto_id=produto_id,
+                    quantidade=quantidade,
+                    version=version,
+                    request_id=request_id,
                 )
-                return self._count_row_state(conn, produto_id), False
+        finally:
+            conn.close()
+
+    def _save_count_row_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        produto_id: int,
+        quantidade: int,
+        version: int,
+        request_id: int,
+    ) -> tuple[dict[str, int | None], bool]:
+        product = self._fetch_product(conn, produto_id)
+        if not product.ativo:
+            raise ValidationError("A peça está inativa.")
+        if not conn.execute("SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL").fetchone():
+            raise ValidationError("Salve a abertura antes de editar a contagem.")
+        replay = conn.execute(
+            """SELECT quantidade_contada FROM movimentacoes
+            WHERE produto_id = ? AND referencia_tipo = 'contagem' AND referencia_id = ?""",
+            (produto_id, request_id),
+        ).fetchone()
+        state = self._count_row_state(conn, produto_id)
+        if replay:
+            if replay["quantidade_contada"] != quantidade:
+                raise ValidationError("Este envio já foi usado com outra quantidade.")
+            return state, False
+        if state["version"] != version:
+            return state, True
+        self._record_physical_count_in_conn(
+            conn,
+            produto_id=produto_id,
+            quantidade_contada=quantidade,
+            motivo="Conferência física em casa",
+            occurred_iso=_now_iso(),
+            request_id=request_id,
+        )
+        return self._count_row_state(conn, produto_id), False
+
+    def save_count_rows(self, items: Sequence[dict[str, int]]) -> list[dict[str, Any]]:
+        """Apply multiple count updates, committing each product independently."""
+        if not items:
+            raise ValidationError("Nenhuma alteração válida enviada.")
+        seen_ids: set[int] = set()
+        for item in items:
+            pid = int(item["produto_id"])
+            if pid <= 0:
+                raise ValidationError("Identificador de peça inválido.")
+            if pid in seen_ids:
+                raise ValidationError("Uma peça foi informada mais de uma vez.")
+            seen_ids.add(pid)
+
+        conn = self._connect()
+        try:
+            if not conn.execute("SELECT 1 FROM configuracoes WHERE abertura_em IS NOT NULL").fetchone():
+                raise ValidationError("Salve a abertura antes de editar a contagem.")
+            results: list[dict[str, Any]] = []
+            for item in items:
+                pid = int(item["produto_id"])
+                try:
+                    with transaction(conn):
+                        state, conflict = self._save_count_row_in_conn(
+                            conn,
+                            produto_id=pid,
+                            quantidade=int(item["quantidade"]),
+                            version=int(item["version"]),
+                            request_id=int(item["request_id"]),
+                        )
+                    if conflict:
+                        qty_text = state["quantity"] if state["quantity"] is not None else "N/A"
+                        results.append(
+                            {
+                                "produto_id": pid,
+                                "status": "conflict",
+                                "version": state["version"],
+                                "quantity": state["quantity"],
+                                "message": f"Saldo mudou para {qty_text}. Confira antes de salvar novamente.",
+                            }
+                        )
+                    else:
+                        results.append(
+                            {
+                                "produto_id": pid,
+                                "status": "ok",
+                                "version": state["version"],
+                                "quantity": state["quantity"],
+                                "message": "Contagem salva.",
+                            }
+                        )
+                except InventoryError as exc:
+                    results.append(
+                        {
+                            "produto_id": pid,
+                            "status": "error",
+                            "message": str(exc),
+                        }
+                    )
+            return results
         finally:
             conn.close()
 
@@ -912,6 +996,35 @@ class InventoryService:
             (produto_id,),
         ).fetchone()
         return {"version": row["version"], "quantity": row["physical"] if row["counted"] else None}
+
+    def get_count_row_state(self, produto_id: int) -> dict[str, int | None]:
+        """Return the latest physical count state and version for a product row."""
+        conn = self._connect()
+        try:
+            self._fetch_product(conn, produto_id)
+            return self._count_row_state(conn, produto_id)
+        finally:
+            conn.close()
+
+    def set_product_active(self, *, produto_id: int, ativo: bool) -> Product:
+        """Activate or deactivate a tracked physical product in stock counting."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                product = self._fetch_product(conn, produto_id)
+                if product.eh_kit or product.fora_de_escopo or not product.controla_estoque:
+                    raise ValidationError(
+                        "Apenas peças físicas controladas podem ser retiradas ou reativadas na contagem."
+                    )
+                new_flag = 1 if ativo else 0
+                if int(product.ativo) != new_flag:
+                    conn.execute(
+                        "UPDATE produtos SET ativo = ?, updated_at = ? WHERE id = ?",
+                        (new_flag, _now_iso(), produto_id),
+                    )
+                return self._fetch_product(conn, produto_id)
+        finally:
+            conn.close()
 
     def record_full_withdrawal(
         self,
