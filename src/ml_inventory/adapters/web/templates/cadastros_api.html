@@ -51,7 +51,7 @@
   </div>
   {% endif %}
   {% if catalog.rows %}
-  <script src="/static/catalog-setup.js" defer></script>
+  <script src="{{ static_url('catalog-setup.js') if static_url is defined else '/static/catalog-setup.js?v=20261211c' }}" defer></script>
   <script type="application/json" id="catalog-submitted">{{ submitted|tojson }}</script>
   <noscript><p class="alert alert-warning">Ative o JavaScript para agrupar anúncios.</p></noscript>
   <form method="post" action="/cadastros/api/salvar" id="catalog-form">

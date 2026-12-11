@@ -33,12 +33,28 @@ def test_contagem_initial_renders_active_rows_batch_bar_and_hidden_inactive_grou
     assert resp.status_code == 200
     html = resp.text
 
-    urls = re.findall(r"https?://[^\s'\"<>]+", html)
-    assert all(url.startswith("http://127.0.0.1:8765/") for url in urls)
+    assert "http://" not in html and "https://" not in html
+    assert re.search(r"/static/styles\.css\?v=[0-9a-f]{10}", html) is not None
+    assert re.search(r"/static/count\.js\?v=[0-9a-f]{10}", html) is not None
     assert "Retirar da contagem" in html
     assert 'id="contagem-lote-barra"' in html
     assert 'id="salvar-todas-contagens"' in html
     assert "Salvar todas as alterações" in html
+
+    css_resp = client.get("/static/styles.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers.get("cache-control") == "no-cache"
+    batch_block = re.search(r"\.count-batch-bar\s*\{([^}]*)\}", css_resp.text)
+    assert batch_block is not None
+    assert "top: 72px;" in batch_block.group(1)
+    assert "bottom:" not in batch_block.group(1)
+    assert "flex-wrap: nowrap;" in css_resp.text
+
+    js_resp = client.get("/static/count.js")
+    assert js_resp.status_code == 200
+    assert js_resp.headers.get("cache-control") == "no-cache"
+    assert "salvar-todas-contagens" in js_resp.text
+    assert "pageshow" in js_resp.text
 
     group_match = re.search(r'<details[^>]*id="produtos-inativos-grupo"[^>]*>', html)
     assert group_match is not None

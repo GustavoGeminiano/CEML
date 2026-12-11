@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#FFE600">
   <title>{{ page_title ~ " — CEML" if page_title else "CEML — Controle de Estoque Mercado Livre" }}</title>
-  <link rel="stylesheet" href="/static/styles.css">
-  <script src="/static/htmx.min.js" defer></script>
-  <script src="/static/disclosures.js" defer></script>
+  <link rel="stylesheet" href="{{ static_url('styles.css') if static_url is defined else '/static/styles.css?v=20261211c' }}">
+  <script src="{{ static_url('htmx.min.js') if static_url is defined else '/static/htmx.min.js?v=20261211c' }}" defer></script>
+  <script src="{{ static_url('disclosures.js') if static_url is defined else '/static/disclosures.js?v=20261211c' }}" defer></script>
 </head>
 <body>
   <a href="#conteudo-principal" class="skip-link">Pular para o conteúdo</a>

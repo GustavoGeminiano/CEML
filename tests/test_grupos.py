@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import date
 from io import BytesIO
 from pathlib import Path
+import re
 
 import openpyxl
 from fastapi.testclient import TestClient
@@ -438,3 +439,19 @@ def test_group_validation_guards_and_zero_external_urls(tmp_path: Path) -> None:
     for rel in ("templates/grupos.html", "static/groups.js", "templates/base.html", "static/styles.css"):
         text = (root / rel).read_text(encoding="utf-8")
         assert "http://" not in text and "https://" not in text
+
+    grupos_html = client.get("/grupos").text
+    assert "http://" not in grupos_html and "https://" not in grupos_html
+    assert re.search(r"/static/styles\.css\?v=[0-9a-f]{10}", grupos_html) is not None
+    assert re.search(r"/static/groups\.js\?v=[0-9a-f]{10}", grupos_html) is not None
+
+    groups_js_resp = client.get("/static/groups.js")
+    assert groups_js_resp.status_code == 200
+    assert groups_js_resp.headers.get("cache-control") == "no-cache"
+
+    css_resp = client.get("/static/styles.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers.get("cache-control") == "no-cache"
+    picker_block = re.search(r"label\.group-picker-item,[\s\S]*?\{([\s\S]*?)\}", css_resp.text)
+    assert picker_block is not None
+    assert "grid-template-columns: 24px minmax(0, 1fr);" in picker_block.group(1)

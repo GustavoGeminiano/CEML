@@ -44,7 +44,7 @@ function formatBatchSummary(saved, conflicts, errors) {
   if (conflicts === 0 && errors === 0) {
     return saved === 1 ? "1 alteração salva." : `${saved} alterações salvas.`;
   }
-  return `${parts.join(" · ")}. Confira os avisos acima.`;
+  return `${parts.join(" · ")}. Confira os avisos abaixo.`;
 }
 
 function refreshBatchBar(keepStatusMessage = false) {
@@ -181,7 +181,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     save.addEventListener("click", () => { clickedToggle = false; });
   }
 
-  input.addEventListener("input", () => {
+  const handleInputChange = () => {
     if (input.value.trim() === (form.dataset.savedValue ?? "") && !pendingPayload) {
       feedback.textContent = "";
       feedback.classList.remove("count-error");
@@ -190,7 +190,9 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
       feedback.classList.remove("count-error");
     }
     refreshBatchBar();
-  });
+  };
+  input.addEventListener("input", handleInputChange);
+  input.addEventListener("change", handleInputChange);
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -416,4 +418,8 @@ if (batchButton && batchBar) {
 
 syncContainers();
 refreshBatchBar();
+window.addEventListener("pageshow", () => {
+  rowControllers.forEach((ctrl) => { ctrl.syncDisabled(); });
+  refreshBatchBar();
+});
 document.getElementById("peca-selecionada")?.scrollIntoView({ block: "center" });

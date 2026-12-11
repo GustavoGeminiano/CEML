@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import secrets
 import threading
@@ -395,8 +396,13 @@ def create_app(
                 return HTMLResponse("Abra o CEML e tente novamente.", status_code=403)
             async with write_lock:
                 return await call_next(request)
-        return await call_next(request)
-    app.mount("/static", StaticFiles(directory=str(resource_dir / "static")), name="static")
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    static_dir = resource_dir / "static"
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     report_files = ReportFiles(db_path_obj.parent / (db_path_obj.stem + "-planilhas"))
 
@@ -406,6 +412,24 @@ def create_app(
     templates.env.filters["fmt_mov_tipo"] = _fmt_mov_tipo
     templates.env.filters["fmt_pendencia_tipo"] = _fmt_pendencia_tipo
     templates.env.filters["urlencode"] = lambda v: quote(str(v), safe="")
+
+    static_version_cache: dict[str, tuple[int, int, str]] = {}
+
+    def _static_url(filename: str) -> str:
+        clean = filename.lstrip("/")
+        file_path = static_dir / clean
+        try:
+            stat = file_path.stat()
+        except OSError:
+            return f"/static/{clean}"
+        cached = static_version_cache.get(clean)
+        if cached is None or cached[0] != stat.st_mtime_ns or cached[1] != stat.st_size:
+            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()[:10]
+            cached = (stat.st_mtime_ns, stat.st_size, digest)
+            static_version_cache[clean] = cached
+        return f"/static/{clean}?v={cached[2]}"
+
+    templates.env.globals["static_url"] = _static_url
 
     app.state.db_path = db_path_obj
     app.state.primary_backup_dir = backup_dir_obj

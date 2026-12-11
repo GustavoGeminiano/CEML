@@ -1595,7 +1595,7 @@ select[multiple] {
   justify-content: flex-end;
   gap: 8px;
 }
-.count-action-buttons .btn { white-space: nowrap; }
+.count-action-buttons .btn { white-space: nowrap; flex-shrink: 0; }
 .count-opening-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1628,14 +1628,14 @@ select[multiple] {
 #produtos-inativos-lista .count-row-inactive:last-child { border-bottom: 0; }
 .count-batch-bar {
   position: sticky;
-  bottom: 12px;
+  top: 72px;
   z-index: 15;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 16px;
+  margin: 0 0 16px 0;
   padding: 14px 16px;
   background: var(--white, #ffffff);
   border: 1px solid var(--border, #d9d9d9);
@@ -1722,7 +1722,7 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
   .count-actions { justify-items: stretch; }
   .count-action-buttons, .count-opening-actions { justify-content: flex-start; }
   .count-feedback { grid-column: 1 / -1; max-width: 100%; }
-  .count-batch-bar { bottom: 8px; padding: 12px; }
+  .count-batch-bar { top: 68px; padding: 12px; }
   .count-batch-bar .btn { width: 100%; }
 }
 @media (max-width: 380px) {
@@ -1731,6 +1731,7 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
   .topbar-brand { gap: 6px; flex-wrap: wrap; }
   .mode-badge { font-size: .6rem; padding: 2px 5px; }
   .topbar-action-btn { padding-inline: 8px; font-size: .8125rem; }
+  .count-action-buttons { flex-wrap: wrap; }
   .count-stepper { width: 10rem; grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem; }
 }
 @media print {
@@ -1857,11 +1858,13 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
   background: var(--gray-50);
 }
 
+label.group-picker-item,
 .group-picker-item {
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
   align-items: center;
   gap: 12px;
+  width: 100%;
   padding: 10px 12px;
   background: var(--white);
   border: 1px solid var(--border);
@@ -1880,6 +1883,9 @@ section[id], details[id], form[id] { scroll-margin-top: 88px; }
   min-height: 22px;
   margin: 0;
   accent-color: var(--primary);
+  cursor: pointer;
+  justify-self: center;
+  flex-shrink: 0;
 }
 
 .group-picker-info {

@@ -142,5 +142,5 @@
 {% endif %}
 
 <script id="chart-data" type="application/json">{{ chart_data.points | tojson }}</script>
-<script src="{{ url_for('static', path='sales-charts.js') }}" defer></script>
+<script src="{{ static_url('sales-charts.js') if static_url is defined else '/static/sales-charts.js?v=20261211c' }}" defer></script>
 {% endblock %}

@@ -164,5 +164,5 @@
   </details>
   {% endif %}
 </section>
-<script src="{{ url_for('static', path='count.js') }}" defer></script>
+<script src="{{ static_url('count.js') if static_url is defined else '/static/count.js?v=20261211c' }}" defer></script>
 {% endblock %}

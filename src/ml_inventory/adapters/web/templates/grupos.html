@@ -196,5 +196,5 @@
   </div>
 </details>
 
-<script src="/static/groups.js" defer></script>
+<script src="{{ static_url('groups.js') if static_url is defined else '/static/groups.js?v=20261211c' }}" defer></script>
 {% endblock %}
