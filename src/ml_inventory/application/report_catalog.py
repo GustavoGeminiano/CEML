@@ -163,7 +163,7 @@ def register_report_products(
             continue
         if all(key in links for key in by_key):
             continue
-        code = "REL-" + hashlib.sha256(sku.encode()).hexdigest()[:24]
+        code = normalize_code("REL-" + hashlib.sha256(sku.encode()).hexdigest()[:24])
         existing = conn.execute(
             "SELECT * FROM produtos WHERE codigo_interno = ?;", (code,)
         ).fetchone()

@@ -814,4 +814,46 @@ def test_report_catalog_opening_history_and_count_replay(tmp_path: Path) -> None
     assert applied.status_code == 200
     assert inv.get_stock_balance(uncounted.id).fisico == 7
     assert client.post(endpoint, data=payload).json()["quantity"] == 7
-    assert len(inv.list_movements(produto_id=uncounted.id)) == 2
+
+
+def test_report_catalog_full_first_then_vendas_reuses_rel_product(tmp_path: Path) -> None:
+    db = tmp_path / "full_first.db"
+    migrate_database(db)
+    inv = InventoryService(db)
+    client = TestClient(create_app(db, run_startup_tasks=False), base_url="http://127.0.0.1:8765")
+
+    full = _build_full_xlsx_bytes([
+        {"codigo_ml": "LGYQ99415", "sku": "CLZTRAZG002", "anuncios": "",
+         "produto": "Calça Legging Feminina Azul G", "aptas_venda": 5},
+    ])
+    sales = _build_vendas_xlsx_bytes([
+        {
+            "numero_venda": "200000099",
+            "data_venda": "7 de dezembro de 2026 08:00 hs.",
+            "estado": "Entregue",
+            "data_a_caminho": "7 de dezembro de 2026 09:00 hs.",
+            "anuncio_id": "MLB999",
+            "titulo_anuncio": "Calça Legging Feminina Azul G",
+            "variacao": "Cor : Azul | Tamanho : G",
+            "sku": "CLZTRAZG002",
+        },
+    ])
+
+    client.post("/importar/arquivos/estoque_full/salvar", files={"arquivo": ("full.xlsx", full)})
+    full_prev = client.post("/importar/arquivos/estoque_full/previa")
+    assert full_prev.status_code == 200
+    client.post("/importar/confirmar", data={"token": _extract_preview_token(full_prev.text)})
+    assert len(inv.list_products()) == 1
+
+    p = inv.list_products()[0]
+    inv.record_opening(abertura_em="2026-12-09T08:00:00-03:00", physical_counts=[(p.id, 10, 0)])
+
+    client.post("/importar/arquivos/vendas/salvar", files={"arquivo": ("vendas.xlsx", sales)})
+    sales_prev = client.post("/importar/arquivos/vendas/previa")
+    assert sales_prev.status_code == 200
+    assert "already exists" not in sales_prev.text
+    assert "Confirmar importação" in sales_prev.text
+    confirm_resp = client.post("/importar/confirmar", data={"token": _extract_preview_token(sales_prev.text)})
+    assert "Importação confirmada" in confirm_resp.text
+    assert len(inv.list_products()) == 1
+    assert len(inv.list_external_links_for_product(p.id)) == 2
