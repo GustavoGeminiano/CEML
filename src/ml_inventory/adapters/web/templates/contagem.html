@@ -137,12 +137,6 @@
     </div>
   </details>
   {% else %}
-  <div id="contagem-ativos-lista">
-    {% for entry in stock_items %}
-    {{ count_row_form(entry, false) }}
-    {% endfor %}
-  </div>
-  <p class="muted mb-0" id="contagem-ativos-vazio"{% if stock_items %} hidden{% endif %}>Nenhuma peça ativa na contagem. Use "Voltar para contagem" em Produtos inativos se precisar reativar alguma peça.</p>
   <div class="count-batch-bar" id="contagem-lote-barra" data-batch-url="/contagem/linhas/salvar-todas"{% if not stock_items %} hidden{% endif %}>
     <div class="count-batch-status" id="contagem-lote-status" role="status" aria-live="polite">
       Altere quantas peças quiser e salve tudo de uma vez.
@@ -151,6 +145,12 @@
       Salvar todas as alterações
     </button>
   </div>
+  <div id="contagem-ativos-lista">
+    {% for entry in stock_items %}
+    {{ count_row_form(entry, false) }}
+    {% endfor %}
+  </div>
+  <p class="muted mb-0" id="contagem-ativos-vazio"{% if stock_items %} hidden{% endif %}>Nenhuma peça ativa na contagem. Use "Voltar para contagem" em Produtos inativos se precisar reativar alguma peça.</p>
   <details class="inline-disclosure count-inactive-group" id="produtos-inativos-grupo"{% if not inactive_items %} hidden{% endif %}>
     <summary>
       <span>Produtos inativos</span>
