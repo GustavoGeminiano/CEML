@@ -1590,11 +1590,12 @@ select[multiple] {
 .count-actions { display: grid; gap: .35rem; justify-items: end; }
 .count-action-buttons {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
 }
+.count-action-buttons .btn { white-space: nowrap; }
 .count-opening-actions {
   display: flex;
   flex-wrap: wrap;
