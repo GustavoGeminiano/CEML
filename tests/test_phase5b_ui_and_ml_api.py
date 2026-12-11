@@ -156,7 +156,8 @@ def test_clean_responsive_drawer_ui_and_zero_external_links(tmp_path: Path) -> N
     assert 'data-label="Em Casa (Disponível)"' in home.text
     assert 'data-label="Devoluções em Trânsito"' in home.text
     assert "Conferir estoque" in home.text
-    assert "Registrar envio ao Full" in home.text
+    assert 'href="/remessas"' not in home.text
+    assert "Registrar envio ao Full" not in home.text
     assert "/integracoes/mercadolivre" in home.text
     assert "Conta Mercado Livre" in home.text
     assert "https://" not in home.text and "http://" not in home.text

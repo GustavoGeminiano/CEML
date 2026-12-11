@@ -220,7 +220,8 @@ def test_static_vendored_htmx_and_zero_external_deps(
     assert "/static/htmx.min.js" in home.text
     assert "https://" not in home.text and "http://" not in home.text
     assert "Importação" in home.text
-    assert "Registrar envio ao Full" in home.text
+    assert 'href="/remessas"' not in home.text
+    assert "Registrar envio ao Full" not in home.text
     assert "Conferir estoque" in home.text
 
 
