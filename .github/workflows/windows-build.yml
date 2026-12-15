@@ -3,6 +3,7 @@ name: Build Windows Executable
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -79,6 +80,16 @@ jobs:
               throw "Smoke test failed: /static/htmx.min.js returned $($htmxResp.StatusCode)"
             }
 
+            $financeResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/financeiro" -UseBasicParsing -TimeoutSec 5
+            if ($financeResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /financeiro returned $($financeResp.StatusCode)"
+            }
+
+            $quickImportResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/static/quick-import.js" -UseBasicParsing -TimeoutSec 5
+            if ($quickImportResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /static/quick-import.js returned $($quickImportResp.StatusCode)"
+            }
+
             $exportPath = Join-Path $smokeDir "estoque.xlsx"
             Invoke-WebRequest -Uri "http://127.0.0.1:18765/estoque/exportar.xlsx" -OutFile $exportPath -TimeoutSec 10
             $workbook = [System.IO.Compression.ZipFile]::OpenRead($exportPath)
@@ -113,3 +124,43 @@ jobs:
           path: dist/ControleEstoqueML.exe
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    needs: build-windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Windows bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ControleEstoqueML-windows
+          path: release-assets
+
+      - name: Verify executable and generate SHA-256 checksum
+        working-directory: release-assets
+        run: |
+          test -f ControleEstoqueML.exe
+          sha256sum ControleEstoqueML.exe > ControleEstoqueML.exe.sha256
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/ControleEstoqueML.exe \
+              release-assets/ControleEstoqueML.exe.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/ControleEstoqueML.exe \
+              release-assets/ControleEstoqueML.exe.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "CEML $TAG" \
+              --generate-notes
+          fi
