@@ -122,6 +122,7 @@ class ReplenishmentItemPlan:
     explicacao_full: str
     explicacao_compra: str
     explicacao_resumo: str
+    alvo_casa_compra: int = 0
 
 
     @property
@@ -141,6 +142,12 @@ class ReplenishmentItemPlan:
     def frase_compra(self) -> str:
         if self.base_previsao == "SEM_HISTORICO" and not self.sugestao_compra:
             return "Ainda falta histórico de vendas para estimar a compra."
+        compra_echelon = max(0, self.alvo_echelon_compra - self.estoque_echelon)
+        if self.sugestao_compra > compra_echelon:
+            return (
+                f"Em Casa, a meta é {self.alvo_casa_compra} peça(s) (hoje: {self.casa_disponivel} em Casa "
+                f"e {self.compras_em_caminho} a caminho); o estoque do Full não atende vendas de Casa."
+            )
         return (
             f"A meta é ter {self.alvo_echelon_compra} peça(s), contando "
             f"{self.estoque_da_rede} na rede e {self.compras_em_caminho} a caminho do fornecedor."
@@ -815,13 +822,13 @@ class ReplenishmentService:
             )
 
             horizonte_dias = effective_cfg.horizonte_padrao_semanas * 7
-            h_full = max(
+            h_full = effective_cfg.lead_time_full_dias + max(
                 horizonte_dias,
-                effective_cfg.lead_time_full_dias + effective_cfg.ciclo_reposicao_full_dias,
+                effective_cfg.ciclo_reposicao_full_dias,
             )
-            h_compra = max(
+            h_compra = effective_cfg.lead_time_fornecedor_dias + max(
                 horizonte_dias,
-                effective_cfg.lead_time_fornecedor_dias + effective_cfg.ciclo_compra_dias,
+                effective_cfg.ciclo_compra_dias,
             )
 
             _, _, member_to_principal = self.inventory._load_groups_map(conn)
@@ -854,9 +861,44 @@ class ReplenishmentService:
             demand_map: dict[tuple[int, date], list[int]] = defaultdict(lambda: [0, 0, 0])
             opening = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
             earliest = ref_date
+            opening_date: date | None = None
             if opening and opening["abertura_em"]:
                 opening_date = ensure_aware_sao_paulo(opening["abertura_em"]).date()
                 earliest = min(earliest, max(window_start, opening_date))
+
+            vendas_cov = conn.execute(
+                """
+                SELECT MAX(periodo_fim) AS max_fim, MAX(data_referencia) AS max_ref
+                FROM importacoes
+                WHERE tipo = 'VENDAS_BR' AND status = 'CONFIRMADA';
+                """
+            ).fetchone()
+            max_ped_row = conn.execute(
+                "SELECT MAX(data_venda) AS max_venda FROM pedidos;"
+            ).fetchone()
+            max_pedido_date = (
+                ensure_aware_sao_paulo(max_ped_row["max_venda"]).date()
+                if max_ped_row is not None and max_ped_row["max_venda"]
+                else None
+            )
+            sales_dates: list[date] = []
+            if vendas_cov is not None:
+                for col in ("max_fim", "max_ref"):
+                    if vendas_cov[col]:
+                        sales_dates.append(ensure_aware_sao_paulo(vendas_cov[col]).date())
+            if sales_dates:
+                if max_pedido_date is not None:
+                    sales_dates.append(max_pedido_date)
+                sales_observed_until: date | None = max(sales_dates)
+            elif (
+                max_pedido_date is not None
+                and opening_date is not None
+                and max_pedido_date < opening_date
+            ):
+                sales_observed_until = max_pedido_date
+            else:
+                sales_observed_until = None
+
             skus_with_full_sales: set[int] = set()
             for dr in demand_rows:
                 earliest = min(earliest, dr.data)
@@ -881,13 +923,18 @@ class ReplenishmentService:
                 cpid = _canon(raw_pid)
                 by_day = avail_merged[cpid]
                 for av in day_list:
+                    st_casa = av.status_casa
+                    st_full = av.status_full
+                    if sales_observed_until is not None and av.data > sales_observed_until:
+                        st_casa = StatusDisponibilidade.DESCONHECIDO
+                        st_full = StatusDisponibilidade.DESCONHECIDO
                     prev = by_day.get(av.data)
                     if prev is None:
-                        by_day[av.data] = (av.status_casa, av.status_full)
+                        by_day[av.data] = (st_casa, st_full)
                     else:
                         by_day[av.data] = (
-                            av.status_casa if avail_prio[av.status_casa] > avail_prio[prev[0]] else prev[0],
-                            av.status_full if avail_prio[av.status_full] > avail_prio[prev[1]] else prev[1],
+                            st_casa if avail_prio[st_casa] > avail_prio[prev[0]] else prev[0],
+                            st_full if avail_prio[st_full] > avail_prio[prev[1]] else prev[1],
                         )
 
             # Confirmed codigo_ml links + latest official Full positions
@@ -1076,7 +1123,7 @@ class ReplenishmentService:
                 enviar_hoje = min(necessidade_full, disp_envio_casa)
                 falta_para_completar_full = max(0, necessidade_full - enviar_hoje)
 
-                # Echelon supplier purchase
+                # Echelon supplier purchase + Casa-channel own floor
                 compras_caminho = compras_map.get(prod.id, 0)
                 estoque_echelon = casa_disponivel + compras_caminho + full_aptas + transito_full
                 alvo_compra_dem, exp_compra_dem, metodo_compra = forecast_horizon_quantile(
@@ -1088,7 +1135,17 @@ class ReplenishmentService:
                     profile=profile,
                 )
                 alvo_echelon = alvo_compra_dem
-                sugestao_compra = max(0, alvo_echelon - estoque_echelon)
+                alvo_casa_compra, _, _ = forecast_horizon_quantile(
+                    summary,
+                    channel="CASA",
+                    start_date=ref_date,
+                    horizon_days=h_compra,
+                    nivel_seguranca=effective_cfg.nivel_seguranca_padrao,
+                    profile=profile,
+                )
+                compra_echelon = max(0, alvo_echelon - estoque_echelon)
+                compra_canal_casa = max(0, alvo_casa_compra - (casa_disponivel + compras_caminho))
+                sugestao_compra = max(compra_echelon, compra_canal_casa)
 
                 metodo_protecao = (
                     metodo_compra
@@ -1119,6 +1176,7 @@ class ReplenishmentService:
                     h_compra=h_compra,
                     alvo_echelon=alvo_echelon,
                     sugestao_compra=sugestao_compra,
+                    alvo_casa_compra=alvo_casa_compra,
                 )
 
                 plan_items.append(
@@ -1172,6 +1230,7 @@ class ReplenishmentService:
                         explicacao_full=exp_full,
                         explicacao_compra=exp_compra,
                         explicacao_resumo=exp_resumo,
+                        alvo_casa_compra=alvo_casa_compra,
                     )
                 )
 
@@ -1212,6 +1271,7 @@ def _build_portuguese_explanations(
     h_compra: int,
     alvo_echelon: int,
     sugestao_compra: int,
+    alvo_casa_compra: int = 0,
 ) -> tuple[str, str, str, str]:
     """Generate simple, jargon-free Brazilian Portuguese explanations per piece."""
     if summary.base_previsao == "SEM_HISTORICO":
@@ -1261,7 +1321,14 @@ def _build_portuguese_explanations(
         )
     exp_full = " ".join(full_parts)
 
-    if sugestao_compra > 0:
+    compra_echelon = max(0, alvo_echelon - estoque_echelon)
+    if sugestao_compra > compra_echelon:
+        exp_compra = (
+            f"Canal Casa ({h_compra} dias): {casa_disponivel} em Casa + {compras_caminho} comprada(s) "
+            f"a caminho. Para cobrir a meta de {alvo_casa_compra} peça(s) das vendas de Casa, sugerimos comprar "
+            f"{sugestao_compra} (o saldo atual no Full de {full_aptas} aptas + {transito_full} em trânsito não atende vendas de Casa)."
+        )
+    elif sugestao_compra > 0:
         exp_compra = (
             f"Loja inteira ({h_compra} dias): {casa_disponivel} de saldo em Casa + {compras_caminho} comprada(s) "
             f"a caminho + {full_aptas} no Full + {transito_full} em trânsito para o Full = {estoque_echelon} peça(s). "

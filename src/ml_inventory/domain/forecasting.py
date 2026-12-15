@@ -558,7 +558,7 @@ def forecast_catalog_demand(
         old_rate = _historical_sales_prior(sku, reference_date)
         prior_r = mu_base * size_factor if mu_base is not None else raw_r
         if n_avail < 14 and old_rate > 0:
-            prior_r = (prior_r + old_rate) / 2 if mu_base is not None else old_rate
+            prior_r = old_rate
             base_kind = "HISTORICO_PRE_CORTE"
         if n_avail == 0:
             adj_r = prior_r

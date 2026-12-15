@@ -637,9 +637,11 @@ def test_replenishment_transit_lost_sales_alert_home_cap_and_echelon(tmp_path: P
     assert item1.risco_ruptura_antes_chegada is True
     assert item1.dias_ate_zerar_full is not None and item1.dias_ate_zerar_full < 12
 
-    # Lost sales check: projected stock at arrival >= 0 and need only covers post-arrival window (7 days)
+    # Lost sales check: projected stock at arrival >= 0 and need only covers post-arrival window (14 days for 2 weeks)
     assert item1.estoque_full_projetado_chegada >= 0
-    assert item1.horizonte_full_dias == 19  # max(14, 12 + 7)
+    assert item1.horizonte_full_dias == 26  # 12 + max(14, 7)
+    assert item1.horizonte_compra_dias == 19  # 5 + max(14, 7)
+    assert rep.generate_plan(today=plan_today, horizonte_semanas=1).itens[0].horizonte_full_dias == 19
     assert item1.necessidade_full > 0
     # Casa livre = 12, reserva = 2 -> max sendable today = 10
     assert item1.casa_disponivel_livre == 12
@@ -751,3 +753,255 @@ def test_pre_cutoff_sales_inform_prior_without_confirming_stock() -> None:
     assert summary.taxa_diaria_bruta == 0
     assert summary.base_previsao == "HISTORICO_PRE_CORTE"
     assert summary.taxa_diaria_ajustada == pytest.approx(4 / 28)
+
+
+def test_pre_cutoff_prior_is_not_halved_by_zero_post_opening_peers() -> None:
+    unknown = StatusDisponibilidade.DESCONHECIDO
+    available = StatusDisponibilidade.DISPONIVEL
+    pre_pts = tuple(
+        DailyDemandPoint(date(2026, 11, 1) + timedelta(days=i), 1, 0, unknown, unknown, demanda_pre_corte=1)
+        for i in range(28)
+    )
+    peer_zero_pts = tuple(
+        DailyDemandPoint(date(2026, 12, 11) + timedelta(days=i), 0, 0, available, unknown)
+        for i in range(5)
+    )
+    summaries, _ = forecast_catalog_demand(
+        [
+            SkuForecastInput(1, "PRETA-G", "Calça Preta G", modelo="LEGGING", cor="PRETA", tamanho="G", daily_points=pre_pts),
+            SkuForecastInput(2, "PRETA-M", "Calça Preta M", modelo="LEGGING", cor="PRETA", tamanho="M", daily_points=peer_zero_pts),
+        ],
+        reference_date=date(2026, 12, 15),
+    )
+    assert summaries[1].base_previsao == "HISTORICO_PRE_CORTE"
+    assert summaries[1].taxa_diaria_ajustada == pytest.approx(1.0)
+
+
+def test_unimported_post_opening_days_do_not_inject_zero_sales(tmp_path: Path) -> None:
+    db_path = _setup_db(tmp_path)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+    rep = ReplenishmentService(db_path)
+
+    p1 = inv.register_product(codigo_interno="PRETA-G", nome="Calça Preta G", modelo="LEGGING", cor="PRETA", tamanho="G")
+    p2 = inv.register_product(codigo_interno="AZUL-M", nome="Calça Azul M", modelo="LEGGING", cor="AZUL", tamanho="M")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.SKU_LOJA, produto_id=p1.id, valor="SKU-PRETA-G")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.SKU_LOJA, produto_id=p2.id, valor="SKU-AZUL-M")
+
+    # Opening on Dec 11 with physical stock in Casa
+    inv.record_opening(
+        abertura_em="2026-12-11T09:00:00-03:00",
+        physical_counts=[(p1.id, 5), (p2.id, 5)],
+    )
+
+    # Import VENDAS_BR ending on Dec 10 (56 pre-cutoff Casa units over 28 days => 2.0/day)
+    rows = tuple(
+        ParsedVendasBrRow(
+            row_number=i + 1,
+            numero_venda=f"V-PRE-{i}",
+            chave_item_externa=f"K-PRE-{i}",
+            data_venda=f"{(date(2026, 11, 13) + timedelta(days=i)).isoformat()}T12:00:00-03:00",
+            canal=CanalLogistico.CASA,
+            quantidade_pedida=2,
+            estado_alvo=EstadoEstoqueItem.ENTREGUE,
+            sku_bruto="SKU-PRETA-G",
+            data_evento_efetivo=f"{(date(2026, 11, 13) + timedelta(days=i)).isoformat()}T12:00:00-03:00",
+        )
+        for i in range(28)
+    )
+    imp.confirm_parsed_report(
+        ParsedVendasBrReport(
+            nome_arquivo="vendas_pre.xlsx",
+            arquivo_hash="hash_vendas_pre_10",
+            data_referencia="2026-12-10T14:00:00-03:00",
+            periodo_inicio="2026-11-13T12:00:00-03:00",
+            periodo_fim="2026-12-10T14:00:00-03:00",
+            total_linhas_lidas=28,
+            pacotes_pai_ignorados=0,
+            items=rows,
+        )
+    )
+
+    plan_stale = rep.generate_plan(today=date(2026, 12, 15))
+    item_p1 = next(it for it in plan_stale.itens if it.produto_id == p1.id)
+    item_p2 = next(it for it in plan_stale.itens if it.produto_id == p2.id)
+    assert item_p1.dias_disponiveis_total == 0
+    assert item_p2.dias_disponiveis_total == 0
+    assert item_p1.taxa_diaria_total == pytest.approx(2.0)
+
+    # Now import a fresh VENDAS_BR covering through Dec 15 -> post-opening days enter observed availability
+    imp.confirm_parsed_report(
+        ParsedVendasBrReport(
+            nome_arquivo="vendas_pos.xlsx",
+            arquivo_hash="hash_vendas_pos_15",
+            data_referencia="2026-12-15T12:00:00-03:00",
+            periodo_inicio="2026-12-11T09:00:00-03:00",
+            periodo_fim="2026-12-15T12:00:00-03:00",
+            total_linhas_lidas=1,
+            pacotes_pai_ignorados=0,
+            items=(
+                ParsedVendasBrRow(
+                    row_number=1,
+                    numero_venda="V-POS-1",
+                    chave_item_externa="K-POS-1",
+                    data_venda="2026-12-15T11:00:00-03:00",
+                    canal=CanalLogistico.CASA,
+                    quantidade_pedida=2,
+                    estado_alvo=EstadoEstoqueItem.DESPACHADO,
+                    sku_bruto="SKU-PRETA-G",
+                    dispatch_evidence=True,
+                    despachado_em="2026-12-15T11:00:00-03:00",
+                    data_evento_efetivo="2026-12-15T11:00:00-03:00",
+                ),
+            ),
+        )
+    )
+    plan_fresh = rep.generate_plan(today=date(2026, 12, 15))
+    item_p1_fresh = next(it for it in plan_fresh.itens if it.produto_id == p1.id)
+    assert item_p1_fresh.dias_disponiveis_total >= 5
+
+
+def test_zero_casa_stock_suggests_purchase_even_when_full_has_excess_stock(tmp_path: Path) -> None:
+    db_path = _setup_db(tmp_path)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+    rep = ReplenishmentService(db_path)
+
+    p = inv.register_product(codigo_interno="PRETA-G", nome="Calça Preta G", modelo="LEGGING", cor="PRETA", tamanho="G")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.CODIGO_ML, produto_id=p.id, valor="MLB-PRETA-G")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.SKU_LOJA, produto_id=p.id, valor="SKU-PRETA-G")
+
+    # Opening on Dec 01 with 30 in Casa; keep Casa available all 14 days while selling 1/day Casa and 1/day Full
+    inv.record_opening(abertura_em="2026-12-01T08:00:00-03:00", physical_counts=[(p.id, 30)])
+    venda_rows: list[ParsedVendasBrRow] = []
+    for i in range(14):
+        d_str = (date(2026, 12, 1) + timedelta(days=i)).isoformat()
+        imp.confirm_parsed_report(
+            ParsedEstoqueFullReport(
+                nome_arquivo=f"full_cf_{i}.xlsx",
+                arquivo_hash=f"hash_cf_{i}",
+                referencia_em=f"{d_str}T09:00:00-03:00",
+                total_linhas_lidas=1,
+                entries=(FullPositionEntry(codigo_ml="MLB-PRETA-G", aptas_venda=25),),
+            ),
+            abrangencia=AbrangenciaLoteFull.COMPLETO,
+        )
+        venda_rows.append(
+            ParsedVendasBrRow(
+                row_number=2 * i + 1,
+                numero_venda=f"C-CF-{i}",
+                chave_item_externa=f"KC-CF-{i}",
+                data_venda=f"{d_str}T12:00:00-03:00",
+                canal=CanalLogistico.CASA,
+                quantidade_pedida=1,
+                estado_alvo=EstadoEstoqueItem.DESPACHADO,
+                sku_bruto="SKU-PRETA-G",
+                dispatch_evidence=True,
+                despachado_em=f"{d_str}T12:00:00-03:00",
+                data_evento_efetivo=f"{d_str}T12:00:00-03:00",
+            )
+        )
+        venda_rows.append(
+            ParsedVendasBrRow(
+                row_number=2 * i + 2,
+                numero_venda=f"F-CF-{i}",
+                chave_item_externa=f"KF-CF-{i}",
+                data_venda=f"{d_str}T13:00:00-03:00",
+                canal=CanalLogistico.FULL,
+                quantidade_pedida=1,
+                estado_alvo=EstadoEstoqueItem.ENTREGUE,
+                sku_bruto="SKU-PRETA-G",
+                data_evento_efetivo=f"{d_str}T13:00:00-03:00",
+            )
+        )
+    imp.confirm_parsed_report(
+        ParsedVendasBrReport(
+            nome_arquivo="vendas_cf_14d.xlsx",
+            arquivo_hash="hash_vendas_cf_14d",
+            data_referencia="2026-12-14T23:00:00-03:00",
+            periodo_inicio="2026-12-01T12:00:00-03:00",
+            periodo_fim="2026-12-14T23:00:00-03:00",
+            total_linhas_lidas=len(venda_rows),
+            pacotes_pai_ignorados=0,
+            items=tuple(venda_rows),
+        )
+    )
+
+    # Zero out remaining Casa physical balance on Dec 15 (remaining 16 units shipped out / lost -> 0 in Casa),
+    # while Full still has 25 aptas.
+    inv.record_physical_count(
+        produto_id=p.id,
+        quantidade_contada=0,
+        motivo="Zerando Casa para simular ruptura em Casa com sobra no Full",
+        ocorrido_em="2026-12-15T08:00:00-03:00",
+    )
+
+    plan = rep.generate_plan(today=date(2026, 12, 15))
+    item = next(it for it in plan.itens if it.produto_id == p.id)
+    assert item.casa_disponivel == 0
+    assert item.full_aptas == 25
+    assert item.alvo_casa_compra > 0
+    assert item.sugestao_compra == item.alvo_casa_compra
+    assert "não atende vendas de Casa" in item.frase_compra
+    assert "Canal Casa" in item.explicacao_compra
+
+    # Supplier purchase EM_CAMINHO covers Casa suggestion and preserves invariant on arrival
+    compra = inv.create_supplier_purchase(
+        produto_id=p.id,
+        quantidade=item.sugestao_compra,
+        pedido_em="2026-12-15T09:00:00-03:00",
+    )
+    plan_ordered = rep.generate_plan(today=date(2026, 12, 15))
+    item_ordered = next(it for it in plan_ordered.itens if it.produto_id == p.id)
+    assert item_ordered.sugestao_compra == 0
+
+    inv.confirm_supplier_purchase_receipt(compra_id=compra.id, recebida_em="2026-12-15T10:00:00-03:00")
+    plan_received = rep.generate_plan(today=date(2026, 12, 15))
+    item_received = next(it for it in plan_received.itens if it.produto_id == p.id)
+    assert item_received.casa_disponivel == item.alvo_casa_compra
+    assert item_received.sugestao_compra == 0
+
+
+def test_full_horizon_scales_with_selected_weeks(tmp_path: Path) -> None:
+    db_path = _setup_db(tmp_path)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+    rep = ReplenishmentService(db_path)
+
+    p = inv.register_product(codigo_interno="TOP-M", nome="Calça Top M", modelo="TOP", cor="PRETA", tamanho="M")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.CODIGO_ML, produto_id=p.id, valor="MLB-TOP-M")
+    inv.record_opening(abertura_em="2026-12-01T08:00:00-03:00", physical_counts=[(p.id, 40)])
+
+    for i in range(14):
+        d_str = (date(2026, 12, 1) + timedelta(days=i)).isoformat()
+        imp.confirm_parsed_report(
+            ParsedEstoqueFullReport(
+                nome_arquivo=f"full_w_{i}.xlsx",
+                arquivo_hash=f"hash_w_{i}",
+                referencia_em=f"{d_str}T09:00:00-03:00",
+                total_linhas_lidas=1,
+                entries=(FullPositionEntry(codigo_ml="MLB-TOP-M", aptas_venda=10),),
+            ),
+            abrangencia=AbrangenciaLoteFull.COMPLETO,
+        )
+        inv.sync_order_item(
+            OrderItemInput(
+                numero_venda=f"F-W-{i}",
+                chave_item_externa=f"KF-W-{i}",
+                data_venda=f"{d_str}T12:00:00-03:00",
+                canal=CanalLogistico.FULL,
+                quantidade_pedida=2,
+                estado_alvo=EstadoEstoqueItem.ENTREGUE,
+                produto_id=p.id,
+            )
+        )
+
+    plan_1w = rep.generate_plan(today=date(2026, 12, 15), horizonte_semanas=1)
+    plan_2w = rep.generate_plan(today=date(2026, 12, 15), horizonte_semanas=2)
+    it1 = next(it for it in plan_1w.itens if it.produto_id == p.id)
+    it2 = next(it for it in plan_2w.itens if it.produto_id == p.id)
+
+    assert it1.horizonte_full_dias == 19  # 12 + max(7, 7)
+    assert it2.horizonte_full_dias == 26  # 12 + max(14, 7)
+    assert it2.alvo_full_pos_chegada > it1.alvo_full_pos_chegada
+    assert it2.necessidade_full > it1.necessidade_full
