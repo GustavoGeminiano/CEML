@@ -90,6 +90,16 @@ jobs:
               throw "Smoke test failed: /static/quick-import.js returned $($quickImportResp.StatusCode)"
             }
 
+            $updatesPageResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/atualizacoes" -UseBasicParsing -TimeoutSec 5
+            if ($updatesPageResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /atualizacoes returned $($updatesPageResp.StatusCode)"
+            }
+
+            $updatesStatusResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/atualizacoes/status" -UseBasicParsing -TimeoutSec 5
+            if ($updatesStatusResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /atualizacoes/status returned $($updatesStatusResp.StatusCode)"
+            }
+
             $exportPath = Join-Path $smokeDir "estoque.xlsx"
             Invoke-WebRequest -Uri "http://127.0.0.1:18765/estoque/exportar.xlsx" -OutFile $exportPath -TimeoutSec 10
             $workbook = [System.IO.Compression.ZipFile]::OpenRead($exportPath)
