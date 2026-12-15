@@ -782,7 +782,8 @@ def test_pilot_vs_real_separation_paths_db_and_cross_mode_guard(
     client_real = TestClient(app_real, base_url="http://127.0.0.1:8765")
     resp_r = client_real.get("/estoque")
     assert resp_r.status_code == 200
-    assert "BASE REAL" in resp_r.text
+    assert "BASE REAL" not in resp_r.text
+    assert "PILOTO / TESTE" not in resp_r.text
     assert "Modo Piloto / Teste" not in resp_r.text
 
     # Prevent overwriting REAL DB with a PILOTO_TESTE backup
@@ -973,7 +974,8 @@ def test_secondary_backup_folder_guards_and_opening_preserves_mode(tmp_path: Pat
         follow_redirects=True,
     )
     assert ab_resp.status_code == 200
-    assert "BASE REAL" in ab_resp.text
+    assert "BASE REAL" not in ab_resp.text
+    assert "PILOTO / TESTE" not in ab_resp.text
     assert inv.get_config()["modo_base"] == "REAL"
     bal = inv.get_stock_balance(prod.id)
     assert (bal.fisico, bal.indisponivel, bal.disponivel) == (12, 1, 11)

@@ -28,6 +28,8 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         assert ".return-arrival-split" in css.text
         assert ".return-arrival-form" in css.text
         assert ".fin-period-stepper" in css.text
+        assert ".drawer-footer" in css.text
+        assert ".drawer-version" in css.text
 
         charts_js = client.get("/static/sales-charts.js")
         assert charts_js.status_code == 200
@@ -61,6 +63,10 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
             resp = client.get(route)
             assert resp.status_code == 200, f"GET {route} failed with {resp.status_code}"
             assert '<span class="brand-wordmark" translate="no">CEML</span>' in resp.text
+            assert "BASE REAL" not in resp.text
+            assert 'class="drawer-footer"' in resp.text
+            assert 'class="drawer-version"' in resp.text
+            assert 'href="/atualizacoes"' in resp.text
             assert '<meta name="theme-color" content="#FFE600">' in resp.text
             assert 'href="#conteudo-principal"' in resp.text
             assert 'class="page-stage"' in resp.text
