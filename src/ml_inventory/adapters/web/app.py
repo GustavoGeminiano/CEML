@@ -41,10 +41,16 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
 from ml_inventory.adapters.sqlite.migrations import migrate_database
 from ml_inventory.adapters.web.paths import resolve_web_resource_dir
 from ml_inventory.adapters.web.report_files import ReportFiles, MAX_FILE_BYTES
+from ml_inventory.adapters.web.view_helpers import (
+    build_color_size_matrix,
+    extract_stock_facets,
+    filter_stock_rows,
+    visible_code,
+)
 from ml_inventory.application.batch_status import latest_batch_status
 from ml_inventory.application.backups import BackupService
 from ml_inventory.application.catalog_setup import CatalogGroup, CatalogSetupService
-from ml_inventory.application.imports import ImportService
+from ml_inventory.application.imports import IdenticalReportError, ImportService
 from ml_inventory.application.replenishment import (
     ReplenishmentService,
     split_replenishment_lists,
@@ -73,6 +79,7 @@ from ml_inventory.domain.models import (
 from ml_inventory.domain.normalization import (
     SAO_PAULO_TZ,
     ensure_aware_sao_paulo,
+    format_color_label,
     parse_portuguese_datetime_sao_paulo,
 )
 
@@ -368,6 +375,13 @@ def create_app(
         await run_in_threadpool(migrate_database, db_path_obj, backup_dir=backup_dir_obj)
         if modo_base is not None:
             await run_in_threadpool(InventoryService(db_path_obj).ensure_initial_modo_base, modo_base)
+        auto_grp = await run_in_threadpool(InventoryService(db_path_obj).auto_group_report_products)
+        if auto_grp["grupos_criados"] or auto_grp["pecas_adicionadas"]:
+            logging.getLogger("ml_inventory.launcher").info(
+                "Agrupamento automático inicial: %s grupo(s) criado(s), %s peça(s) adicionada(s).",
+                auto_grp["grupos_criados"],
+                auto_grp["pecas_adicionadas"],
+            )
         worker = asyncio.create_task(automatic_backups())
         ml_worker = asyncio.create_task(automatic_ml_sync())
         try:
@@ -411,6 +425,8 @@ def create_app(
     templates.env.filters["fmt_date"] = _fmt_date
     templates.env.filters["fmt_mov_tipo"] = _fmt_mov_tipo
     templates.env.filters["fmt_pendencia_tipo"] = _fmt_pendencia_tipo
+    templates.env.filters["visible_code"] = visible_code
+    templates.env.filters["fmt_color"] = format_color_label
     templates.env.filters["urlencode"] = lambda v: quote(str(v), safe="")
 
     static_version_cache: dict[str, tuple[int, int, str]] = {}
@@ -446,6 +462,15 @@ def create_app(
             BackupService(db_path_obj, primary_backup_dir=backup_dir_obj),
         )
 
+    def _pending_group_suggestions(inv: InventoryService) -> dict[str, Any]:
+        suggestions = inv.suggest_product_groups()
+        pending = [s for s in suggestions if not s.get("all_manually_ungrouped")]
+        return {
+            "suggestions": pending,
+            "total_members": sum(len(s["members"]) for s in pending),  # type: ignore[arg-type]
+            "has_multiple_counts": any(bool(s.get("has_multiple_counts")) for s in pending),
+        }
+
     def _base_ctx(
         request: Request,
         inv: InventoryService,
@@ -457,7 +482,8 @@ def create_app(
         error_msg: str | None = None,
     ) -> dict[str, Any]:
         cfg = inv.get_config()
-        open_count = len(inv.list_pendencias(StatusPendencia.ABERTA))
+        pend_summary = ImportService(db_path_obj).get_open_pendencias_summary()
+        open_count = int(pend_summary["actionable_badge_count"])
         ml_store, _, _ = _ml_services()
         ml_status = ml_store.get_public_status()
         return {
@@ -466,6 +492,7 @@ def create_app(
             "report_slots": report_files.list_slots() if active_nav == "importar" else [],
             "page_title": page_title,
             "open_pendencias_count": open_count,
+            "open_pendencias_summary": pend_summary,
             "abertura_em": cfg.get("abertura_em"),
             "modo_base": cfg.get("modo_base") or ModoBase.REAL.value,
             "ml_status": ml_status,
@@ -502,15 +529,61 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     @app.get("/estoque", response_class=HTMLResponse)
-    def estoque_page(request: Request, q: str = "") -> HTMLResponse:
+    def estoque_page(
+        request: Request,
+        q: str = "",
+        cor: str = "",
+        tamanho: str = "",
+        visao: str = "lista",
+    ) -> HTMLResponse:
         inv, imp, _ = _services()
-        rows = inv.list_stock_overview(query=q or None, include_count_state=True)
-        all_rows = inv.list_stock_overview(include_count_state=True) if q else rows
+        chosen_view = "grade" if visao == "grade" else "lista"
+        all_rows = inv.list_stock_overview(include_count_state=True)
+        base_rows = inv.list_stock_overview(query=q or None, include_count_state=True) if q else all_rows
+        rows = filter_stock_rows(base_rows, cor=cor, tamanho=tamanho)
+        facets = extract_stock_facets(all_rows)
+        matrix = build_color_size_matrix(rows)
         negative_products = [r for r in all_rows if r["balance"].alerta_estoque_negativo]
         ctx = _base_ctx(request, inv, active_nav="estoque", page_title="Estoque Atual")
+
+        today_summary: dict[str, Any] | None = None
+        if all_rows:
+            devolucoes_transito = sum(int(r["balance"].devolucoes_em_transito) for r in all_rows)
+            enviar_full_units = 0
+            enviar_full_skus = 0
+            risco_full_count = 0
+            comprar_units = 0
+            comprar_skus = 0
+            if ctx["abertura_em"]:
+                try:
+                    plan = ReplenishmentService(db_path_obj).generate_plan()
+                    enviar_list, comprar_list = split_replenishment_lists(plan)
+                    enviar_full_units = sum(item.enviar_hoje for item in enviar_list)
+                    enviar_full_skus = len(enviar_list)
+                    risco_full_count = sum(1 for item in enviar_list if item.risco_ruptura_antes_chegada)
+                    comprar_units = sum(item.sugestao_compra for item in comprar_list)
+                    comprar_skus = len(comprar_list)
+                except InventoryError:
+                    pass
+            today_summary = {
+                "enviar_full_units": enviar_full_units,
+                "enviar_full_skus": enviar_full_skus,
+                "risco_full_count": risco_full_count,
+                "comprar_units": comprar_units,
+                "comprar_skus": comprar_skus,
+                "devolucoes_transito": devolucoes_transito,
+                "actionable_pendencias": ctx["open_pendencias_count"],
+                "uncounted_count": sum(1 for r in all_rows if r["count_state"]["quantity"] is None),
+            }
+
         ctx.update(
             {
                 "query": q,
+                "cor": cor,
+                "tamanho": tamanho,
+                "visao": chosen_view,
+                "facets": facets,
+                "matrix": matrix,
                 "rows": rows,
                 "report_dates": inv.get_last_report_dates(),
                 "batch_status": latest_batch_status(db_path_obj),
@@ -518,6 +591,8 @@ def create_app(
                 "unrouted_returns": inv.list_unrouted_full_returns(),
                 "negative_products": negative_products,
                 "full_suggestions": imp.suggest_full_shipment_receipts(),
+                "today_summary": today_summary,
+                "pending_group_suggestions": _pending_group_suggestions(inv),
             }
         )
         return templates.TemplateResponse(request, "estoque.html", ctx)
@@ -611,13 +686,30 @@ def create_app(
         return templates.TemplateResponse(request, "graficos.html", ctx)
 
     @app.get("/estoque/tabela", response_class=HTMLResponse)
-    def estoque_tabela_partial(request: Request, q: str = "") -> HTMLResponse:
+    def estoque_tabela_partial(
+        request: Request,
+        q: str = "",
+        cor: str = "",
+        tamanho: str = "",
+        visao: str = "lista",
+    ) -> HTMLResponse:
         inv, _, _ = _services()
-        rows = inv.list_stock_overview(query=q or None, include_count_state=True)
+        chosen_view = "grade" if visao == "grade" else "lista"
+        base_rows = inv.list_stock_overview(query=q or None, include_count_state=True)
+        rows = filter_stock_rows(base_rows, cor=cor, tamanho=tamanho)
+        matrix = build_color_size_matrix(rows)
         return templates.TemplateResponse(
             request,
             "partials/estoque_table.html",
-            {"request": request, "rows": rows, "query": q},
+            {
+                "request": request,
+                "rows": rows,
+                "query": q,
+                "cor": cor,
+                "tamanho": tamanho,
+                "visao": chosen_view,
+                "matrix": matrix,
+            },
         )
 
     @app.get("/estoque/{produto_id}/reservas", response_class=HTMLResponse)
@@ -837,9 +929,179 @@ def create_app(
             {
                 "imports_history": imp.list_imports()[:20],
                 "execution_result": None,
+                "quick_import_results": None,
             }
         )
         return templates.TemplateResponse(request, "importar.html", ctx)
+
+    @app.post("/importar/rapido", response_class=HTMLResponse)
+    async def importar_rapido(request: Request) -> HTMLResponse:
+        inv, imp, _ = _services()
+        parsed_reports: list[tuple[str, str, ParsedVendasBrReport | ParsedEstoqueFullReport]] = []
+        quick_results: list[dict[str, Any]] = []
+        selected_count = 0
+
+        async with request.form() as form:
+            for item in form.getlist("arquivos"):
+                filename = getattr(item, "filename", None)
+                if not filename:
+                    continue
+                selected_count += 1
+                clean_name = str(filename).replace("\\", "/").rsplit("/", 1)[-1]
+                try:
+                    content = item.file.read(MAX_FILE_BYTES + 1)
+                    if Path(clean_name).suffix.lower() != ".xlsx":
+                        raise ValidationError("Selecione uma planilha .xlsx válida.")
+                    if not content or len(content) > MAX_FILE_BYTES:
+                        raise ValidationError("Arquivo vazio ou maior que 20 MB.")
+                    report = parse_xlsx_bytes(content, filename=clean_name)
+                    slot_key = "vendas" if isinstance(report, ParsedVendasBrReport) else "estoque_full"
+                    report_files.save(slot_key, clean_name, content)
+                    parsed_reports.append((clean_name, slot_key, report))
+                except (InventoryError, ValueError, OSError) as exc:
+                    quick_results.append(
+                        {
+                            "filename": clean_name,
+                            "kind_label": "Não reconhecida",
+                            "status": "erro",
+                            "message": str(exc),
+                            "novos": 0,
+                            "atualizados": 0,
+                            "pendencias": 0,
+                        }
+                    )
+
+        if selected_count == 0:
+            ctx = _base_ctx(
+                request,
+                inv,
+                active_nav="importar",
+                page_title="Importação",
+                error_msg="Selecione pelo menos uma planilha (.xlsx) para atualizar.",
+            )
+            ctx.update(
+                {
+                    "imports_history": imp.list_imports()[:20],
+                    "execution_result": None,
+                    "quick_import_results": None,
+                }
+            )
+            return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
+
+        abertura_em = inv.get_config().get("abertura_em")
+        parsed_reports.sort(
+            key=lambda entry: (
+                isinstance(entry[2], ParsedVendasBrReport)
+                if not abertura_em
+                else isinstance(entry[2], ParsedEstoqueFullReport),
+                entry[0].casefold(),
+            )
+        )
+
+        success_count = 0
+        for clean_name, _slot_key, report in parsed_reports:
+            is_vendas = isinstance(report, ParsedVendasBrReport)
+            kind_label = "Vendas BR" if is_vendas else "Estoque Geral do Full"
+            try:
+                if is_vendas and not inv.get_config().get("abertura_em"):
+                    created = imp.confirm_report_catalog(report)
+                    success_count += 1
+                    quick_results.append(
+                        {
+                            "filename": clean_name,
+                            "kind_label": kind_label,
+                            "status": "catalogo",
+                            "message": (
+                                f"Cadastro concluído com {created} peça(s) nova(s). "
+                                "Agora informe a contagem inicial em Conferir estoque."
+                            ),
+                            "novos": created,
+                            "atualizados": 0,
+                            "pendencias": 0,
+                        }
+                    )
+                else:
+                    res = imp.confirm_parsed_report(report, abrangencia=AbrangenciaLoteFull.COMPLETO)
+                    success_count += 1
+                    quick_results.append(
+                        {
+                            "filename": clean_name,
+                            "kind_label": kind_label,
+                            "status": "confirmada",
+                            "message": (
+                                f"{res.novos_aplicados} novo(s), {res.atualizados_aplicados} atualizado(s), "
+                                f"{res.pendencias_abertas} pendência(s)."
+                            ),
+                            "novos": res.novos_aplicados,
+                            "atualizados": res.atualizados_aplicados,
+                            "pendencias": res.pendencias_abertas,
+                            "result": res,
+                        }
+                    )
+            except IdenticalReportError:
+                success_count += 1
+                quick_results.append(
+                    {
+                        "filename": clean_name,
+                        "kind_label": kind_label,
+                        "status": "identico",
+                        "message": "Arquivo idêntico ao já importado (já estava atualizado).",
+                        "novos": 0,
+                        "atualizados": 0,
+                        "pendencias": 0,
+                    }
+                )
+            except (InventoryError, ValueError) as exc:
+                quick_results.append(
+                    {
+                        "filename": clean_name,
+                        "kind_label": kind_label,
+                        "status": "erro",
+                        "message": str(exc),
+                        "novos": 0,
+                        "atualizados": 0,
+                        "pendencias": 0,
+                    }
+                )
+
+        has_errors = any(r["status"] == "erro" for r in quick_results)
+        ok_msg = (
+            f"Atualização rápida concluída para {success_count} arquivo(s)."
+            if success_count > 0
+            else None
+        )
+        warn_msg = (
+            "Alguns arquivos não puderam ser importados. Confira os detalhes abaixo."
+            if has_errors and success_count > 0
+            else None
+        )
+        error_msg = (
+            "Não foi possível importar os arquivos selecionados."
+            if has_errors and success_count == 0
+            else None
+        )
+        ctx = _base_ctx(
+            request,
+            inv,
+            active_nav="importar",
+            page_title="Importação",
+            ok_msg=ok_msg,
+            warn_msg=warn_msg,
+            error_msg=error_msg,
+        )
+        ctx.update(
+            {
+                "imports_history": imp.list_imports()[:20],
+                "execution_result": None,
+                "quick_import_results": quick_results,
+            }
+        )
+        return templates.TemplateResponse(
+            request,
+            "importar.html",
+            ctx,
+            status_code=400 if (has_errors and success_count == 0) else 200,
+        )
 
     @app.post("/importar/arquivos/salvar-todos")
     async def salvar_todas_planilhas(request: Request) -> RedirectResponse:
@@ -942,7 +1204,13 @@ def create_app(
                 page_title="Importação",
                 error_msg=str(exc),
             )
-            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            ctx.update(
+                {
+                    "imports_history": imp.list_imports()[:20],
+                    "execution_result": None,
+                    "quick_import_results": None,
+                }
+            )
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         ctx = _base_ctx(request, inv, active_nav="importar", page_title="Prévia da Importação")
@@ -965,7 +1233,13 @@ def create_app(
                 page_title="Importação",
                 error_msg="Prévia expirada ou já confirmada. Envie a planilha novamente.",
             )
-            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            ctx.update(
+                {
+                    "imports_history": imp.list_imports()[:20],
+                    "execution_result": None,
+                    "quick_import_results": None,
+                }
+            )
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         try:
@@ -986,7 +1260,13 @@ def create_app(
                 page_title="Importação",
                 error_msg=str(exc),
             )
-            ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": None})
+            ctx.update(
+                {
+                    "imports_history": imp.list_imports()[:20],
+                    "execution_result": None,
+                    "quick_import_results": None,
+                }
+            )
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         ctx = _base_ctx(
@@ -996,7 +1276,13 @@ def create_app(
             page_title="Importação Confirmada",
             ok_msg="Importação gravada no banco de dados com sucesso.",
         )
-        ctx.update({"imports_history": imp.list_imports()[:20], "execution_result": result})
+        ctx.update(
+            {
+                "imports_history": imp.list_imports()[:20],
+                "execution_result": result,
+                "quick_import_results": None,
+            }
+        )
         return templates.TemplateResponse(request, "importar.html", ctx)
 
     # ------------------------------------------------------------------
@@ -1007,12 +1293,23 @@ def create_app(
         request: Request,
         *,
         status_filter: str = "ABERTA",
+        categoria_filter: str = "todas",
         error_msg: str | None = None,
         status_code: int = 200,
     ) -> HTMLResponse:
         inv, imp, _ = _services()
+        if categoria_filter not in {"todas", "calca", "kit_conjunto", "fora_calcas", "full", "operacional"}:
+            categoria_filter = "todas"
         st = None if status_filter == "TODAS" else StatusPendencia(status_filter)
-        pendencias = imp.list_pendencias_enriched(status=st)
+        grouped = imp.list_pendencias_grouped(status=st)
+        link_groups = grouped["link_groups"]
+        actionable_other = grouped["actionable_other"]
+        if status_filter == "ABERTA" and categoria_filter != "todas":
+            if categoria_filter == "operacional":
+                link_groups = []
+            else:
+                link_groups = [g for g in link_groups if g["category"] == categoria_filter]
+                actionable_other = []
         catalog_options = inv.list_stock_units(include_inactive=False, include_kits=True)
         ctx = _base_ctx(
             request,
@@ -1024,17 +1321,80 @@ def create_app(
         ctx.update(
             {
                 "status_filter": status_filter,
-                "pendencias": pendencias,
+                "categoria_filter": categoria_filter,
+                "pendencias": grouped["items"],
+                "pendencias_total_items": grouped["total_items"],
+                "pendencias_truncated": grouped["truncated"],
+                "link_groups": link_groups,
+                "actionable_other": actionable_other,
+                "historical_notices": grouped["historical_notices"],
+                "pend_summary": grouped["summary"],
                 "catalog_options": catalog_options,
             }
         )
         return templates.TemplateResponse(request, "pendencias.html", ctx, status_code=status_code)
 
     @app.get("/pendencias", response_class=HTMLResponse)
-    def pendencias_page(request: Request, status: str = "ABERTA") -> HTMLResponse:
+    def pendencias_page(
+        request: Request, status: str = "ABERTA", categoria: str = "todas"
+    ) -> HTMLResponse:
         if status not in {"ABERTA", "RESOLVIDA", "IGNORADA", "TODAS"}:
             status = "ABERTA"
-        return _render_pendencias(request, status_filter=status)
+        return _render_pendencias(request, status_filter=status, categoria_filter=categoria)
+
+    @app.post("/pendencias/auto-vincular-calcas")
+    def pendencias_auto_vincular_calcas(request: Request) -> Response:
+        _, imp, _ = _services()
+        try:
+            res = imp.auto_resolve_pending_calca_links()
+            return _redirect_with_msg(
+                "/pendencias",
+                ok=(
+                    f"Auto-vínculo de calças concluído: {res['vinculos_criados']} variação(ões) vinculada(s), "
+                    f"{res['pendencias_resolvidas']} pendência(s) resolvida(s), "
+                    f"{res['pedidos_aplicados']} pedido(s) aplicado(s)."
+                ),
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/lote/fora-de-escopo")
+    def pendencias_lote_fora_de_escopo(
+        request: Request,
+        anuncio_id: str = Form(""),
+        categoria: str = Form(""),
+    ) -> Response:
+        _, imp, _ = _services()
+        try:
+            if anuncio_id.strip():
+                res = imp.mark_listing_out_of_scope(anuncio_id)
+                label = f"Anúncio {anuncio_id.strip().upper()} marcado como fora de escopo"
+            elif categoria.strip():
+                res = imp.mark_category_out_of_scope(categoria.strip())
+                label = "Categoria marcada como fora de escopo"
+            else:
+                raise ValidationError("Informe o anúncio ou categoria para marcar como fora de escopo.")
+            return _redirect_with_msg(
+                "/pendencias",
+                ok=(
+                    f"{label}: {res.resolvidas} pendência(s) resolvida(s), "
+                    f"{res.itens_aplicados} pedido(s) registrado(s)."
+                ),
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/lote/ignorar-historicos")
+    def pendencias_lote_ignorar_historicos(request: Request) -> Response:
+        _, imp, _ = _services()
+        try:
+            count = imp.ignore_historical_notices()
+            return _redirect_with_msg(
+                "/pendencias",
+                ok=f"{count} aviso(s) histórico(s) anterior(es) à abertura arquivado(s).",
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
 
     @app.post("/pendencias/reaplicar")
     def pendencias_reaplicar(request: Request) -> Response:
@@ -1189,14 +1549,28 @@ def create_app(
         enviar_full_items, comprar_casa_items = split_replenishment_lists(plan)
         enviar_ids = {item.produto_id for item in enviar_full_items}
         comprar_ids = {item.produto_id for item in comprar_casa_items}
+        action_ids = enviar_ids | comprar_ids
+        reposicao_acao_items = sorted(
+            (item for item in plan.itens if item.produto_id in action_ids),
+            key=lambda item: (
+                not item.risco_ruptura_antes_chegada,
+                -item.enviar_hoje,
+                -item.sugestao_compra,
+                -item.necessidade_full,
+                item.nome.casefold(),
+            ),
+        )
+        reposicao_cobertos_items = sorted(
+            (item for item in plan.itens if item.produto_id not in action_ids),
+            key=lambda item: item.nome.casefold(),
+        )
         cobertos_full_items = [item for item in plan.itens if item.produto_id not in enviar_ids]
         cobertos_compra_items = [item for item in plan.itens if item.produto_id not in comprar_ids]
 
         cfg_app = inv.get_config()
-        open_pendencias = inv.list_pendencias(StatusPendencia.ABERTA)
-        vinculo_pendencias_count = sum(
-            1 for p in open_pendencias if p["tipo"] == TipoPendencia.VINCULO_PRODUTO.value
-        )
+        pend_summary = ImportService(db_path_obj).get_open_pendencias_summary()
+        vinculo_pendencias_count = int(pend_summary["unique_link_groups"])
+        vinculo_pendencias_rows = int(pend_summary["total_vinculo_rows"])
 
         report_dates = inv.get_last_report_dates()
         full_info = report_dates.get("estoque_full")
@@ -1223,6 +1597,7 @@ def create_app(
             "nivel": plan.nivel_seguranca.value,
             "abertura_em": cfg_app.get("abertura_em"),
             "vinculo_pendencias_count": vinculo_pendencias_count,
+            "vinculo_pendencias_rows": vinculo_pendencias_rows,
             "full_alert_kind": full_alert_kind,
             "full_ref_dt": full_ref_dt,
             "full_age_days": full_age_days,
@@ -1231,6 +1606,8 @@ def create_app(
             "comprar_casa_items": comprar_casa_items,
             "cobertos_full_items": cobertos_full_items,
             "cobertos_compra_items": cobertos_compra_items,
+            "reposicao_acao_items": reposicao_acao_items,
+            "reposicao_cobertos_items": reposicao_cobertos_items,
             "total_enviar_hoje": sum(item.enviar_hoje for item in enviar_full_items),
             "risco_count": sum(1 for item in enviar_full_items if item.risco_ruptura_antes_chegada),
             "total_sugestao_compra": sum(item.sugestao_compra for item in comprar_casa_items),
@@ -1948,8 +2325,11 @@ def create_app(
         ctx.update({
             "stock_items": stock_items,
             "inactive_items": inactive_items,
+            "facets": extract_stock_facets(stock_items),
+            "matrix": build_color_size_matrix(stock_items),
             "selected_produto_id": selected_produto_id,
             "opening_draft": opening_draft or {},
+            "pending_group_suggestions": _pending_group_suggestions(inv),
         })
         return templates.TemplateResponse(request, "contagem.html", ctx, status_code=status_code)
 
@@ -2363,6 +2743,7 @@ def create_app(
             {
                 "groups": group_cards,
                 "ungrouped_products": ungrouped_rows,
+                "suggested_groups": inv.suggest_product_groups(),
                 "draft_name": draft_name,
                 "draft_selected_ids": draft_selected_ids or set(),
                 "draft_stock": draft_stock,
@@ -2373,6 +2754,37 @@ def create_app(
     @app.get("/grupos", response_class=HTMLResponse)
     def grupos_page(request: Request) -> HTMLResponse:
         return _render_grupos(request)
+
+    @app.post("/grupos/sugestoes/aplicar")
+    async def grupos_sugestoes_aplicar(request: Request) -> Response:
+        inv, _, _ = _services()
+        form = await request.form()
+        mode = str(form.get("mode", "all")).strip()
+        keys = [str(k) for k in form.getlist("suggestion_key") if str(k).strip()]
+        raw_redirect = str(form.get("redirect_to", "/grupos")).strip()
+        target_path = raw_redirect if raw_redirect in {"/grupos", "/contagem", "/estoque"} else "/grupos"
+        try:
+            if mode == "pending":
+                res = inv.apply_suggested_product_groups(keys=None, exclude_manual_optout=True)
+            elif mode == "all":
+                res = inv.apply_suggested_product_groups(keys=None, exclude_manual_optout=False)
+            else:
+                res = inv.apply_suggested_product_groups(keys=keys)
+            ok_msg = (
+                f"Agrupamento aplicado: {res['grupos_criados']} grupo(s) criado(s), "
+                f"{res['pecas_adicionadas']} peça(s) adicionada(s), "
+                f"{res['pecas_unificadas']} peça(s) unificada(s)."
+            )
+            warn_msg = (
+                "Alguns grupos unificaram peças que já tinham contagens antigas. Confira os saldos em Conferir estoque."
+                if res["avisos_multiplas_contagens"] > 0
+                else None
+            )
+            return _redirect_with_msg(target_path, ok=ok_msg, warn=warn_msg)
+        except (InventoryError, ValueError) as exc:
+            if target_path != "/grupos":
+                return _redirect_with_msg(target_path, err=str(exc))
+            return _render_grupos(request, error_msg=str(exc), status_code=400)
 
     @app.post("/grupos/criar")
     async def grupos_criar(request: Request) -> Response:
@@ -2733,6 +3145,7 @@ def create_app(
                 "primary_dir": str(bak.primary_backup_dir),
                 "secondary_dir": str(sec_dir) if sec_dir else None,
                 "secondary_health": bak.check_secondary_folder_health(),
+                "cloud_suggestions": bak.detect_cloud_backup_suggestions(),
                 "backups": bak.list_backups(),
                 "restore_validation": restore_validation,
             }

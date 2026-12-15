@@ -19,6 +19,68 @@
   </div>
 </section>
 
+{% if suggested_groups %}
+<section class="card" id="sugestoes-grupos">
+  <div class="section-head">
+    <div>
+      <h2>Agrupamento automático sugerido (Cor + Tamanho)</h2>
+      <p class="subtitle">
+        Encontramos <strong>{{ suggested_groups|length }}</strong> grupo(s) com mesma cor e tamanho prontos para unificar o estoque em casa.
+      </p>
+    </div>
+    <form method="post" action="/grupos/sugestoes/aplicar">
+      <input type="hidden" name="mode" value="all">
+      <button type="submit" class="btn btn-primary">
+        Agrupar tudo automaticamente ({{ suggested_groups|length }})
+      </button>
+    </form>
+  </div>
+
+  <div class="group-cards mt-2">
+    {% for s in suggested_groups %}
+    <article class="group-card">
+      <div class="group-card-head">
+        <div>
+          <div class="count-piece-heading">
+            <h3 class="mb-0">{{ s.nome }}</h3>
+            <span class="badge {{ 'badge-ok' if s.action == 'adicionar' else 'badge-info' }}">
+              {{ "Adicionar ao grupo existente" if s.action == "adicionar" else "Novo grupo" }}
+            </span>
+            <span class="badge badge-muted">{{ s.members|length }} anúncio(s)</span>
+            {% if s.has_multiple_counts %}
+            <span class="badge badge-warn">Conferir contagem após unir</span>
+            {% endif %}
+          </div>
+          <p class="muted mt-1 mb-0">
+            {{ s.modelo }} · {{ s.cor }} · {{ s.tamanho }}
+          </p>
+        </div>
+        <form method="post" action="/grupos/sugestoes/aplicar">
+          <input type="hidden" name="mode" value="selected">
+          <input type="hidden" name="suggestion_key" value="{{ s.key }}">
+          <button type="submit" class="btn btn-sm">Aplicar</button>
+        </form>
+      </div>
+      <details class="inline-disclosure mt-2">
+        <summary>Ver anúncios incluídos ({{ s.members|length }})</summary>
+        <div class="disclosure-body">
+          <ul class="list-compact mb-0">
+            {% for m in s.members %}
+            {% set vc = m.codigo_interno | visible_code %}
+            <li>
+              <strong>{{ m.nome }}</strong>
+              {% if vc %}<span class="muted">· <code>{{ vc }}</code></span>{% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+      </details>
+    </article>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
 <section class="card">
   <h2>Criar novo grupo</h2>
   <p class="muted">Escolha as peças que representam o mesmo produto em casa e dê um nome fácil para ver no estoque.</p>
@@ -53,6 +115,7 @@
     <div class="group-picker-list" id="lista-pecas-sem-grupo">
       {% for item in ungrouped_products %}
       {% set p = item.product %}
+      {% set vc = p.codigo_interno | visible_code %}
       <label class="group-picker-item" data-group-filter="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}">
         <input type="checkbox" name="produto_ids" value="{{ p.id }}"
                {% if p.id in draft_selected_ids %}checked{% endif %}>
@@ -64,7 +127,7 @@
             {% endif %}
           </div>
           <span class="muted">
-            {{ p.modelo or "Modelo —" }} · {{ p.cor or "Cor —" }} · {{ p.tamanho or "Tamanho —" }} · <code>{{ p.codigo_interno }}</code>
+            {{ p.modelo or "Modelo —" }} · {{ (p.cor | fmt_color) if p.cor else "Cor —" }} · {{ p.tamanho or "Tamanho —" }}{% if vc %} · <code>{{ vc }}</code>{% endif %}
             · Em casa: {{ item.count_qty if item.count_qty is not none else "N/A" }}
           </span>
         </div>
@@ -120,11 +183,12 @@
         <strong>Peças dentro deste grupo</strong>
         <ul class="group-member-list mt-2">
           {% for m in g.members %}
+          {% set mvc = m.codigo_interno | visible_code %}
           <li class="group-member-row">
             <div>
               <strong>{{ m.nome }}</strong>
               <span class="muted">
-                · {{ m.cor or "Cor —" }} · {{ m.tamanho or "Tamanho —" }} · <code>{{ m.codigo_interno }}</code>
+                · {{ (m.cor | fmt_color) if m.cor else "Cor —" }} · {{ m.tamanho or "Tamanho —" }}{% if mvc %} · <code>{{ mvc }}</code>{% endif %}
               </span>
             </div>
             <form method="post" action="/grupos/{{ g.id }}/remover/{{ m.id }}">
@@ -143,7 +207,8 @@
             <option value="">— Escolha uma peça sem grupo —</option>
             {% for u in ungrouped_products %}
             {% set up = u.product %}
-            <option value="{{ up.id }}">{{ up.nome }} ({{ up.codigo_interno }})</option>
+            {% set uvc = up.codigo_interno | visible_code %}
+            <option value="{{ up.id }}">{{ up.nome }}{% if uvc %} ({{ uvc }}){% endif %}</option>
             {% endfor %}
           </select>
         </div>
@@ -179,11 +244,12 @@
     <div class="group-rename-list" id="lista-renomear-avulsas">
       {% for item in ungrouped_products %}
       {% set p = item.product %}
+      {% set vc = p.codigo_interno | visible_code %}
       <form method="post" action="/grupos/produtos/{{ p.id }}/renomear" class="group-rename-row"
             data-rename-filter="{{ (p.nome ~ ' ' ~ p.codigo_interno ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or ''))|lower }}">
         <div class="group-rename-meta">
           <strong>{{ p.nome }}</strong>
-          <span class="muted"><code>{{ p.codigo_interno }}</code></span>
+          {% if vc %}<span class="muted"><code>{{ vc }}</code></span>{% endif %}
         </div>
         <div class="group-rename-inputs">
           <input type="text" name="nome" value="{{ p.nome }}" aria-label="Novo nome para {{ p.nome }}" required>

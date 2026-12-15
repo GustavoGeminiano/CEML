@@ -772,7 +772,14 @@ def test_report_catalog_opening_history_and_count_replay(tmp_path: Path) -> None
     assert "Cadastro concluído" in confirm(page).text
     products = inv.list_products()
     assert len(products) == 2
-    assert {len(inv.list_external_links_for_product(p.id)) for p in products} == {1, 2}
+    groups = inv.list_product_groups()
+    assert len(groups) == 1
+    assert groups[0].nome == "Calça Legging Preto M"
+    assert {
+        sum(1 for lnk in inv.list_external_links_for_product(p.id) if lnk.produto_id == p.id)
+        for p in products
+    } == {1, 2}
+    assert {len(inv.list_external_links_for_product(p.id)) for p in products} == {3}
     assert inv.list_movements() == []
     assert "0 peça(s) nova(s)" in confirm(preview("vendas")).text
 
@@ -781,7 +788,11 @@ def test_report_catalog_opening_history_and_count_replay(tmp_path: Path) -> None
     products = inv.list_products()
     assert len(products) == 3
     assert inv.list_movements() == []
-    linked = next(p for p in products if len(inv.list_external_links_for_product(p.id)) == 3)
+    linked = next(
+        p
+        for p in products
+        if sum(1 for lnk in inv.list_external_links_for_product(p.id) if lnk.produto_id == p.id) == 3
+    )
     opening = client.post("/configuracoes/abertura", data={
         "abertura_em": "2026-12-09T08:00", "motivo": "Inventário inicial",
         "abertura_produto_id": [str(p.id) for p in products],

@@ -4,7 +4,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Importação</h1>
-      <p class="subtitle">Guarde cada relatório no seu espaço. Substitua o arquivo quando baixar uma versão nova.</p>
+      <p class="subtitle">Arraste suas planilhas de Vendas ou Estoque Full para atualizar tudo em 1 clique.</p>
     </div>
     <div class="toolbar-actions">
       <a href="/estoque" class="btn">Voltar ao Estoque</a>
@@ -62,6 +62,62 @@
 </section>
 {% endif %}
 
+{% if quick_import_results %}
+<section class="card card-success" id="resultado-importacao-rapida">
+  <h2>Resumo da atualização rápida</h2>
+  {% set has_catalog = quick_import_results | selectattr('status', 'equalto', 'catalogo') | list | length > 0 %}
+  {% set total_pends = quick_import_results | sum(attribute='pendencias') %}
+  <ul class="list-compact mb-3">
+    {% for r in quick_import_results %}
+    <li>
+      <span class="badge {% if r.status == 'erro' %}badge-danger{% elif r.status == 'identico' %}badge-muted{% elif r.status == 'catalogo' %}badge-info{% else %}badge-ok{% endif %}">
+        {{ r.kind_label }}
+      </span>
+      <strong>{{ r.filename }}</strong> — {{ r.message }}
+    </li>
+    {% endfor %}
+  </ul>
+  <div class="inline-form">
+    <a href="/estoque" class="btn btn-primary">Ver estoque atualizado</a>
+    {% if has_catalog %}
+    <a href="/contagem#abertura" class="btn">Fazer contagem inicial</a>
+    {% endif %}
+    {% if total_pends > 0 %}
+    <a href="/pendencias" class="btn">Resolver pendências ({{ total_pends }})</a>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="section-head">
+    <div>
+      <h2>Atualização rápida (1 passo)</h2>
+      <p class="subtitle">
+        Escolha ou arraste as planilhas de <strong>Vendas BR</strong> e/ou <strong>Estoque Geral do Full</strong> (<code>.xlsx</code>) juntas. O sistema identifica o tipo automaticamente e atualiza tudo de uma vez.
+      </p>
+    </div>
+    {% if ml_connected %}
+    <form method="post" action="/integracoes/mercadolivre/sincronizar">
+      <input type="hidden" name="redirect_to" value="/importacao">
+      <button type="submit" class="btn">Sincronizar ML agora</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <form method="post" action="/importar/rapido" enctype="multipart/form-data">
+    <label for="arquivos-rapidos" class="dropzone" id="quick-import-dropzone">
+      <strong>Solte aqui suas planilhas .xlsx ou clique para escolher</strong>
+      <span class="muted">Pode enviar Vendas BR e Estoque Full juntos no mesmo envio (até 20 MB cada).</span>
+      <input type="file" id="arquivos-rapidos" name="arquivos" accept=".xlsx" multiple>
+    </label>
+    <ul id="quick-import-files" class="dropzone-files" hidden></ul>
+    <div class="inline-form mt-3">
+      <button type="submit" class="btn btn-primary">Atualizar estoque agora</button>
+    </div>
+  </form>
+</section>
+
 <section class="card">
   <h2>Suas planilhas</h2>
   <details class="inline-disclosure" id="report-help" data-disclosure>
@@ -78,12 +134,13 @@
     <button class="btn btn-primary" type="submit">Salvar todos os relatórios</button>
     <p class="muted mt-1">Salva os arquivos selecionados abaixo. Os espaços sem nova seleção mantêm o arquivo atual.</p>
   </form>
+
   <div class="report-inbox">
-    {% for slot in report_slots %}
+    {% for slot in report_slots if slot.supported %}
     <details class="report-slot disclosure" id="relatorio-{{ slot.key }}" data-disclosure>
       <summary class="report-slot-heading">
         <span class="disclosure-title">{{ slot.title }} #{{ loop.index }}</span>
-        <span class="badge {{ 'badge-info' if slot.supported else 'badge-muted' }}">{{ 'Leitura disponível' if slot.supported else 'Somente arquivo' }}</span>
+        <span class="badge badge-info">Leitura disponível</span>
         <span class="report-summary-file" data-file-state>{{ slot.file.filename if slot.file else 'Nenhum arquivo enviado' }}</span>
       </summary>
       <div class="disclosure-body">
@@ -106,7 +163,7 @@
         </div>
         <button class="btn" type="submit" form="salvar-relatorios" formaction="/importar/arquivos/{{ slot.key }}/salvar">{{ 'Substituir arquivo' if slot.file else 'Salvar arquivo' }}</button>
       </form>
-      {% if slot.supported and slot.file %}
+      {% if slot.file %}
       <form class="mt-3" method="post" action="/importar/arquivos/{{ slot.key }}/previa">
         {% if slot.key == 'estoque_full' %}
         <div class="grid-2">
@@ -125,12 +182,50 @@
         {% endif %}
         <button class="btn btn-primary" type="submit">Analisar e ver prévia</button>
       </form>
-      {% elif not slot.supported %}
-      <p class="muted mt-2">Arquivo guardado para consulta.</p>
       {% endif %}
       </div>
     </details>
     {% endfor %}
+
+    {% set extra_slots = report_slots | rejectattr('supported') | list %}
+    {% if extra_slots %}
+    <details class="inline-disclosure" id="outras-planilhas-consulta" data-disclosure>
+      <summary>Outras planilhas guardadas para consulta ({{ extra_slots|length }})</summary>
+      <div class="disclosure-body">
+        {% for slot in extra_slots %}
+        <details class="report-slot disclosure" id="relatorio-{{ slot.key }}" data-disclosure>
+          <summary class="report-slot-heading">
+            <span class="disclosure-title">{{ slot.title }}</span>
+            <span class="badge badge-muted">Somente arquivo</span>
+            <span class="report-summary-file" data-file-state>{{ slot.file.filename if slot.file else 'Nenhum arquivo enviado' }}</span>
+          </summary>
+          <div class="disclosure-body">
+          {% if slot.file %}
+          <p class="report-filename"><strong>{{ slot.file.filename }}</strong></p>
+          <p class="muted">{{ (slot.file.size / 1024) | round(1) }} KB · Enviado em {{ slot.file.uploaded_at | fmt_dt }}</p>
+          <div class="inline-form mb-2">
+            <a class="btn btn-sm" href="/importar/arquivos/{{ slot.key }}/baixar">Baixar arquivo</a>
+            <form method="post" action="/importar/arquivos/{{ slot.key }}/remover">
+              <button type="submit" class="btn btn-sm">Remover arquivo <span class="sr-only">{{ slot.title }}</span></button>
+            </form>
+          </div>
+          {% else %}
+          <p class="muted">Nenhum arquivo enviado.</p>
+          {% endif %}
+          <form method="post" action="/importar/arquivos/{{ slot.key }}/salvar" enctype="multipart/form-data">
+            <div class="form-group">
+              <label for="arquivo-{{ slot.key }}">{{ 'Escolher nova versão' if slot.file else 'Escolher planilha' }} ({{ slot.extension }}, até 20 MB)</label>
+              <input type="file" id="arquivo-{{ slot.key }}" name="{{ slot.key }}" form="salvar-relatorios" accept="{{ slot.extension }}">
+            </div>
+            <button class="btn" type="submit" form="salvar-relatorios" formaction="/importar/arquivos/{{ slot.key }}/salvar">{{ 'Substituir arquivo' if slot.file else 'Salvar arquivo' }}</button>
+          </form>
+          <p class="muted mt-2">Arquivo guardado para consulta.</p>
+          </div>
+        </details>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
   </div>
   <button class="btn btn-primary mt-3" type="submit" form="salvar-relatorios">Salvar todos os relatórios</button>
 </section>
@@ -182,4 +277,6 @@
   <p class="muted mb-0">Nenhuma planilha importada ainda.</p>
   {% endif %}
 </div></details>
+
+<script src="{{ static_url('quick-import.js') if static_url is defined else '/static/quick-import.js?v=20261214a' }}" defer></script>
 {% endblock %}

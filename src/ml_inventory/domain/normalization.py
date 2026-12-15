@@ -263,3 +263,32 @@ def build_external_identifier_value(
     if not cleaned:
         raise ValidationError(f"Identifier value is required for tipo_identificador={tipo.value!r}.")
     return cleaned, None, None
+
+
+SIZE_ORDER = ("PP", "P", "M", "G", "GG", "XG", "XGG")
+_SIZE_RANK = {size: idx for idx, size in enumerate(SIZE_ORDER)}
+_COLOR_PREPOSITIONS = frozenset({"de", "da", "do", "das", "dos", "e", "em"})
+
+
+def size_sort_key(size: str | None) -> tuple[int, str]:
+    """Sort standard apparel sizes in garment order before alphabetical fallback."""
+    cleaned = normalize_whitespace(size).upper()
+    if cleaned in _SIZE_RANK:
+        return (0, f"{_SIZE_RANK[cleaned]:02d}_{cleaned}")
+    return (1, strip_accents(cleaned).casefold())
+
+
+def format_color_label(color: str | None) -> str:
+    """Format a normalized color string in readable Portuguese title case."""
+    cleaned = normalize_whitespace(color)
+    if not cleaned:
+        return ""
+    words = []
+    for idx, word in enumerate(cleaned.casefold().split(" ")):
+        if idx > 0 and word in _COLOR_PREPOSITIONS:
+            words.append(word)
+        elif "-" in word:
+            words.append("-".join(part.capitalize() for part in word.split("-")))
+        else:
+            words.append(word.capitalize())
+    return " ".join(words)

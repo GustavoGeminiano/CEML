@@ -41,6 +41,25 @@
   </div>
 </section>
 
+{% if cloud_suggestions and not secondary_dir %}
+<section class="card">
+  <h2>Pasta na nuvem encontrada</h2>
+  <p class="subtitle mb-2">
+    Ative o backup automático na nuvem em 1 clique para guardar uma cópia fora deste computador.
+  </p>
+  <div class="inline-form">
+    {% for sug in cloud_suggestions %}
+    <form method="post" action="/backup/configurar-secundaria">
+      <input type="hidden" name="pasta_backup" value="{{ sug.path }}">
+      <button type="submit" class="btn btn-primary">
+        Usar {{ sug.label }} ({{ sug.path }})
+      </button>
+    </form>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
 {% if restore_validation %}
 <section class="card {% if restore_validation.matches_active_db %}card-success{% else %}card-warning{% endif %}" id="resultado-validacao">
   <h2>Validação de restauração isolada (base ativa preservada)</h2>
@@ -113,6 +132,16 @@
 <div class="grid-2">
   <details class="card disclosure" id="options-backup-1" data-disclosure><summary>Configurar pasta da cópia secundária</summary><div class="disclosure-body">
     <p class="muted">Informe uma pasta sincronizada (ex.: OneDrive ou Google Drive) para receber uma cópia verificada de cada backup.</p>
+    {% if cloud_suggestions %}
+    <div class="inline-form mb-2">
+      {% for sug in cloud_suggestions %}
+      <form method="post" action="/backup/configurar-secundaria">
+        <input type="hidden" name="pasta_backup" value="{{ sug.path }}">
+        <button type="submit" class="btn btn-sm">Usar {{ sug.label }}</button>
+      </form>
+      {% endfor %}
+    </div>
+    {% endif %}
     <form method="post" action="/backup/configurar-secundaria">
       <div class="form-group">
         <label for="pasta_backup">Caminho da pasta secundária</label>

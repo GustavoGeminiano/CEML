@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +18,7 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import (
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
 from ml_inventory.application.report_catalog import (
     REPORT_CATALOG_SOURCE,
+    extract_single_calca_variant,
     is_composite_title,
     register_report_products,
 )
@@ -53,10 +56,12 @@ from ml_inventory.domain.normalization import (
     SAO_PAULO_TZ,
     build_external_identifier_value,
     ensure_aware_sao_paulo,
+    format_color_label,
     format_iso_sao_paulo,
     normalize_code,
     normalize_variation,
     normalize_whitespace,
+    strip_accents,
 )
 from ml_inventory.domain.rules import (
     classify_initial_order_item,
@@ -66,6 +71,49 @@ from ml_inventory.domain.rules import (
 
 def _now_iso() -> str:
     return datetime.now(SAO_PAULO_TZ).isoformat()
+
+
+def _fold_text(value: str | None) -> str:
+    return strip_accents(normalize_whitespace(value)).casefold()
+
+
+def _is_zero_full_entry(entry: FullPositionEntry) -> bool:
+    return (
+        entry.aptas_venda == 0
+        and entry.nao_aptas_venda == 0
+        and entry.temporariamente_nao_aptas == 0
+        and entry.entrada_pendente == 0
+        and entry.em_transferencia == 0
+        and entry.devolvidas_comprador == 0
+    )
+
+
+def classify_pendencia_category(
+    p: dict[str, Any], *, abertura_em: str | None = None
+) -> str:
+    """Classify an open pendencia into user-facing operational or link categories."""
+    if p.get("tipo") != TipoPendencia.VINCULO_PRODUTO.value:
+        if p.get("tipo") == TipoPendencia.OUTRO.value and abertura_em and p.get("data_venda"):
+            try:
+                if ensure_aware_sao_paulo(str(p["data_venda"])) < ensure_aware_sao_paulo(abertura_em):
+                    return "historico"
+            except ValidationError:
+                pass
+        return "operacional"
+
+    if p.get("origem_relatorio") == TipoImportacao.ESTOQUE_FULL.value:
+        return "full"
+
+    payload = p.get("payload") if isinstance(p.get("payload"), dict) else {}
+    titulo = p.get("titulo_anuncio_bruto") or (
+        payload.get("titulo_anuncio_bruto") if isinstance(payload, dict) else None
+    )
+    pertence_a_kit = bool(payload.get("pertence_a_kit")) if isinstance(payload, dict) else False
+    if pertence_a_kit or is_composite_title(str(titulo or "")):
+        return "kit_conjunto"
+    if re.match(r"^(?:calca\b|legging\b)", _fold_text(str(titulo or ""))):
+        return "calca"
+    return "fora_calcas"
 
 
 @dataclass(frozen=True)
@@ -119,7 +167,7 @@ class ImportService:
             )
             if self._has_confirmed_hash(conn, kind, report.arquivo_hash):
                 return self._report_preview_in_conn(conn, report, abrangencia)
-            created = register_report_products(conn, self.inventory, report)
+            created = register_report_products(conn, self.inventory, report, auto_group=False)
             return replace(
                 self._report_preview_in_conn(conn, report, abrangencia),
                 produtos_cadastrados=created,
@@ -726,6 +774,596 @@ class ImportService:
         conn = self._connect()
         try:
             return self._suggest_full_shipment_receipts_in_conn(conn)
+        finally:
+            conn.close()
+
+    def _build_pendencia_group_key(self, item: dict[str, Any]) -> tuple[str, ...]:
+        if item.get("origem_relatorio") == TipoImportacao.ESTOQUE_FULL.value or (
+            item.get("codigo_ml_bruto")
+            and not item.get("anuncio_id")
+            and not item.get("sku_bruto")
+        ):
+            return ("CODIGO_ML", normalize_code(item.get("codigo_ml_bruto")))
+        if item.get("anuncio_id"):
+            var_norm = item.get("variacao_normalizada") or normalize_variation(
+                item.get("variacao_bruta")
+            )
+            return ("ANUNCIO_VARIACAO", normalize_code(item.get("anuncio_id")), var_norm)
+        if item.get("sku_bruto"):
+            return ("SKU_LOJA", normalize_code(item.get("sku_bruto")))
+        return ("ID", str(item["id"]))
+
+    def list_pendencias_grouped(
+        self,
+        status: StatusPendencia | None = StatusPendencia.ABERTA,
+        *,
+        include_suggestions: bool = True,
+        history_limit: int = 200,
+    ) -> dict[str, Any]:
+        """Return grouped open pendencias (actionable links, other operational, historical notices)."""
+        items = self.list_pendencias_enriched(status=status)
+        cfg = self.inventory.get_config()
+        abertura_em = str(cfg.get("abertura_em") or "") or None
+
+        if status != StatusPendencia.ABERTA:
+            truncated = len(items) > history_limit
+            return {
+                "items": items[:history_limit],
+                "total_items": len(items),
+                "truncated": truncated,
+                "link_groups": [],
+                "actionable_other": [],
+                "historical_notices": [],
+                "summary": {
+                    "total_rows": len(items),
+                    "total_vinculo_rows": 0,
+                    "unique_link_groups": 0,
+                    "calca_groups": 0,
+                    "calca_rows": 0,
+                    "fora_calcas_groups": 0,
+                    "fora_calcas_rows": 0,
+                    "kit_groups": 0,
+                    "kit_rows": 0,
+                    "full_groups": 0,
+                    "full_rows": 0,
+                    "actionable_other_count": 0,
+                    "historical_notices_count": 0,
+                    "actionable_badge_count": 0,
+                },
+            }
+
+        variant_to_product: dict[tuple[str, str], int] = {}
+        if include_suggestions:
+            units = self.inventory.list_stock_units(include_inactive=False, include_kits=False)
+            for u in units:
+                ck = _fold_text(u.cor)
+                sk = normalize_code(u.tamanho)
+                if not ck or not sk:
+                    continue
+                if (ck, sk) not in variant_to_product or u.grupo_id is not None:
+                    variant_to_product[(ck, sk)] = u.id
+
+        grouped_buckets: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+        actionable_other: list[dict[str, Any]] = []
+        historical_notices: list[dict[str, Any]] = []
+
+        for item in items:
+            cat = classify_pendencia_category(item, abertura_em=abertura_em)
+            item["category"] = cat
+            if item.get("tipo") == TipoPendencia.VINCULO_PRODUTO.value:
+                grouped_buckets[self._build_pendencia_group_key(item)].append(item)
+            elif cat == "historico":
+                historical_notices.append(item)
+            else:
+                actionable_other.append(item)
+
+        listing_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"groups": 0, "rows": 0})
+        raw_groups: list[dict[str, Any]] = []
+        for gkey, rows in grouped_buckets.items():
+            rep = rows[0]
+            anuncio_id = normalize_code(rep.get("anuncio_id")) or None
+            if anuncio_id:
+                listing_stats[anuncio_id]["groups"] += 1
+                listing_stats[anuncio_id]["rows"] += len(rows)
+
+            cats = Counter(str(r["category"]) for r in rows)
+            cat = cats.most_common(1)[0][0]
+            skus = sorted(
+                {
+                    normalize_code(r.get("sku_bruto"))
+                    for r in rows
+                    if normalize_code(r.get("sku_bruto"))
+                }
+            )
+            canais = sorted(
+                {
+                    str(r.get("canal"))
+                    for r in rows
+                    if r.get("canal")
+                }
+            )
+            total_units = sum(int(r.get("quantidade_pedida") or 0) for r in rows)
+            dates = [str(r.get("data_venda") or r.get("created_at") or "") for r in rows]
+            latest_date = max((d for d in dates if d), default="")
+
+            suggested_product_id: int | None = None
+            if include_suggestions and cat == "calca":
+                variants = set()
+                valid_all = True
+                for r in rows:
+                    v = extract_single_calca_variant(
+                        r.get("titulo_anuncio_bruto"), r.get("variacao_bruta")
+                    )
+                    if v is None:
+                        valid_all = False
+                        break
+                    variants.add((_fold_text(v[0]), v[1]))
+                if valid_all and len(variants) == 1:
+                    suggested_product_id = variant_to_product.get(next(iter(variants)))
+
+            raw_groups.append(
+                {
+                    "key": gkey,
+                    "representative_id": int(rep["id"]),
+                    "count": len(rows),
+                    "total_units": total_units,
+                    "category": cat,
+                    "origem_relatorio": rep.get("origem_relatorio"),
+                    "anuncio_id": anuncio_id,
+                    "variacao_bruta": rep.get("variacao_bruta"),
+                    "variacao_normalizada": rep.get("variacao_normalizada"),
+                    "sku_bruto": skus[0] if len(skus) == 1 else (", ".join(skus) if skus else None),
+                    "skus": skus,
+                    "codigo_ml_bruto": rep.get("codigo_ml_bruto"),
+                    "titulo_anuncio_bruto": rep.get("titulo_anuncio_bruto"),
+                    "descricao": rep.get("descricao"),
+                    "numero_venda": rep.get("numero_venda") if len(rows) == 1 else None,
+                    "canais": canais,
+                    "latest_date": latest_date,
+                    "created_at": rep.get("created_at"),
+                    "suggested_product_id": suggested_product_id,
+                }
+            )
+
+        category_priority = {
+            "calca": 0,
+            "full": 1,
+            "kit_conjunto": 2,
+            "fora_calcas": 3,
+        }
+        for grp in raw_groups:
+            aid = grp["anuncio_id"]
+            if aid:
+                grp["listing_group_count"] = listing_stats[aid]["groups"]
+                grp["listing_total_rows"] = listing_stats[aid]["rows"]
+            else:
+                grp["listing_group_count"] = 1
+                grp["listing_total_rows"] = grp["count"]
+
+        raw_groups.sort(
+            key=lambda g: (
+                -int(g["count"]),
+                category_priority.get(str(g["category"]), 9),
+                _fold_text(str(g.get("titulo_anuncio_bruto") or g.get("codigo_ml_bruto") or "")),
+                int(g["representative_id"]),
+            )
+        )
+
+        calca_groups = sum(1 for g in raw_groups if g["category"] == "calca")
+        calca_rows = sum(int(g["count"]) for g in raw_groups if g["category"] == "calca")
+        fora_calcas_groups = sum(1 for g in raw_groups if g["category"] == "fora_calcas")
+        fora_calcas_rows = sum(int(g["count"]) for g in raw_groups if g["category"] == "fora_calcas")
+        kit_groups = sum(1 for g in raw_groups if g["category"] == "kit_conjunto")
+        kit_rows = sum(int(g["count"]) for g in raw_groups if g["category"] == "kit_conjunto")
+        full_groups = sum(1 for g in raw_groups if g["category"] == "full")
+        full_rows = sum(int(g["count"]) for g in raw_groups if g["category"] == "full")
+        total_vinculo_rows = sum(int(g["count"]) for g in raw_groups)
+
+        summary = {
+            "total_rows": len(items),
+            "total_vinculo_rows": total_vinculo_rows,
+            "unique_link_groups": len(raw_groups),
+            "calca_groups": calca_groups,
+            "calca_rows": calca_rows,
+            "fora_calcas_groups": fora_calcas_groups,
+            "fora_calcas_rows": fora_calcas_rows,
+            "kit_groups": kit_groups,
+            "kit_rows": kit_rows,
+            "full_groups": full_groups,
+            "full_rows": full_rows,
+            "actionable_other_count": len(actionable_other),
+            "historical_notices_count": len(historical_notices),
+            "actionable_badge_count": len(raw_groups) + len(actionable_other),
+        }
+        return {
+            "items": items,
+            "total_items": len(items),
+            "truncated": False,
+            "link_groups": raw_groups,
+            "actionable_other": actionable_other,
+            "historical_notices": historical_notices,
+            "summary": summary,
+        }
+
+    def get_open_pendencias_summary(self) -> dict[str, int]:
+        """Return lightweight counts of grouped actionable vs historical open pendencias."""
+        return dict(
+            self.list_pendencias_grouped(StatusPendencia.ABERTA, include_suggestions=False)[
+                "summary"
+            ]
+        )
+
+    def auto_resolve_pending_calca_links(self) -> dict[str, int]:
+        """Auto-link unambiguous single Calça/Legging `(anuncio_id, variacao)` pendencias and replay."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pendencias
+                    WHERE status = ? AND tipo = ? AND origem_relatorio = ?
+                    ORDER BY id;
+                    """,
+                    (
+                        StatusPendencia.ABERTA.value,
+                        TipoPendencia.VINCULO_PRODUTO.value,
+                        TipoImportacao.VENDAS_BR.value,
+                    ),
+                ).fetchall()
+
+                grouped: dict[tuple[str, str], list[tuple[sqlite3.Row, dict[str, Any]]]] = defaultdict(list)
+                for row in rows:
+                    anuncio = normalize_code(row["anuncio_id"])
+                    if not anuncio:
+                        continue
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                    if payload.get("pertence_a_kit"):
+                        continue
+                    var_norm = row["variacao_normalizada"] or normalize_variation(row["variacao_bruta"])
+                    grouped[(anuncio, var_norm)].append((row, payload))
+
+                active_prods = conn.execute(
+                    """
+                    SELECT p.id, p.codigo_interno, p.nome, p.cor, p.tamanho, p.observacoes, p.grupo_id,
+                           g.produto_principal_id,
+                           (SELECT COUNT(*) FROM itens_pedido ip WHERE ip.produto_id = p.id) AS order_hits
+                    FROM produtos p
+                    LEFT JOIN grupos_produtos g ON g.id = p.grupo_id
+                    WHERE p.eh_kit = 0 AND p.controla_estoque = 1 AND p.fora_de_escopo = 0 AND p.ativo = 1
+                    ORDER BY p.id;
+                    """
+                ).fetchall()
+
+                sku_link_rows = conn.execute(
+                    """
+                    SELECT valor_identificador, produto_id FROM vinculos_externos
+                    WHERE tipo_identificador = ? AND confirmado = 1 AND fora_de_escopo = 0 AND produto_id IS NOT NULL;
+                    """,
+                    (TipoIdentificadorExterno.SKU_LOJA.value,),
+                ).fetchall()
+                sku_to_pids: dict[str, set[int]] = defaultdict(set)
+                for lr in sku_link_rows:
+                    sku_to_pids[normalize_code(lr["valor_identificador"])].add(int(lr["produto_id"]))
+
+                prods_by_variant: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+                prod_by_id: dict[int, sqlite3.Row] = {}
+                for pr in active_prods:
+                    pid = int(pr["id"])
+                    prod_by_id[pid] = pr
+                    ck = _fold_text(pr["cor"])
+                    sk = normalize_code(pr["tamanho"])
+                    if ck and sk:
+                        prods_by_variant[(ck, sk)].append(pr)
+                    obs = str(pr["observacoes"] or "")
+                    m_sku = re.search(r"SKU\s+(\S+)", obs)
+                    if m_sku:
+                        sku_to_pids[normalize_code(m_sku.group(1))].add(pid)
+
+                created_products = 0
+                created_product_ids: set[int] = set()
+                created_links = 0
+
+                for (anuncio, _var_norm), items in grouped.items():
+                    extracted_variants: set[tuple[str, str]] = set()
+                    sample_color = ""
+                    sample_size = ""
+                    valid_group = True
+                    skus_in_group: set[str] = set()
+                    var_original: str | None = None
+
+                    for row, payload in items:
+                        if var_original is None and row["variacao_bruta"] is not None:
+                            var_original = str(row["variacao_bruta"])
+                        sku_val = normalize_code(payload.get("sku_bruto") or row["sku_bruto"])
+                        if sku_val:
+                            skus_in_group.add(sku_val)
+                        variant = extract_single_calca_variant(
+                            payload.get("titulo_anuncio_bruto") or row["titulo_anuncio_bruto"],
+                            payload.get("variacao_bruta") or row["variacao_bruta"],
+                        )
+                        if variant is None:
+                            valid_group = False
+                            break
+                        sample_color, sample_size = variant
+                        extracted_variants.add((_fold_text(sample_color), sample_size))
+
+                    if not valid_group or len(extracted_variants) != 1:
+                        continue
+
+                    variant_key = next(iter(extracted_variants))
+                    candidates = prods_by_variant.get(variant_key, [])
+
+                    # 1. Exact SKU hint matching the same physical variant
+                    sku_matched_units: set[int] = set()
+                    for sku_val in skus_in_group:
+                        for pid in sku_to_pids.get(sku_val, ()):
+                            pr = prod_by_id.get(pid)
+                            if pr is None:
+                                continue
+                            if (_fold_text(pr["cor"]), normalize_code(pr["tamanho"])) == variant_key:
+                                anchor = int(pr["produto_principal_id"]) if pr["produto_principal_id"] else pid
+                                sku_matched_units.add(anchor)
+
+                    target_pid: int | None = None
+                    if len(sku_matched_units) == 1:
+                        target_pid = next(iter(sku_matched_units))
+                    elif candidates:
+                        grouped_anchors = [
+                            int(pr["produto_principal_id"])
+                            for pr in candidates
+                            if pr["produto_principal_id"] is not None
+                        ]
+                        if grouped_anchors:
+                            target_pid = Counter(grouped_anchors).most_common(1)[0][0]
+                        else:
+                            best = max(candidates, key=lambda pr: (int(pr["order_hits"]), -int(pr["id"])))
+                            target_pid = int(best["id"])
+                    else:
+                        var_code = normalize_code(
+                            "REL-VAR-"
+                            + hashlib.sha256(f"{variant_key[0]}|{variant_key[1]}".encode()).hexdigest()[:20]
+                        )
+                        existing_var_prod = conn.execute(
+                            "SELECT id FROM produtos WHERE codigo_interno = ?;", (var_code,)
+                        ).fetchone()
+                        if existing_var_prod is not None:
+                            target_pid = int(existing_var_prod["id"])
+                        else:
+                            color_label = format_color_label(sample_color)
+                            new_prod = self.inventory._register_product_in_conn(
+                                conn,
+                                codigo_interno=var_code,
+                                nome=f"Calça Legging {color_label} {sample_size}",
+                                modelo="Legging",
+                                cor=normalize_code(sample_color),
+                                tamanho=sample_size,
+                                observacoes=REPORT_CATALOG_SOURCE,
+                            )
+                            target_pid = new_prod.id
+                            created_products += 1
+                            created_product_ids.add(target_pid)
+                            new_row = conn.execute(
+                                """
+                                SELECT p.id, p.codigo_interno, p.nome, p.cor, p.tamanho, p.observacoes, p.grupo_id,
+                                       NULL AS produto_principal_id, 0 AS order_hits
+                                FROM produtos p WHERE p.id = ?;
+                                """,
+                                (target_pid,),
+                            ).fetchone()
+                            if new_row is not None:
+                                prod_by_id[target_pid] = new_row
+                                prods_by_variant[variant_key].append(new_row)
+
+                    try:
+                        self.inventory._add_external_link_in_conn(
+                            conn,
+                            tipo_identificador=TipoIdentificadorExterno.ANUNCIO_VARIACAO,
+                            produto_id=target_pid,
+                            anuncio_id=anuncio,
+                            variacao=var_original if var_original is not None else "",
+                            fator_quantidade=1,
+                            fora_de_escopo=False,
+                            confirmado=True,
+                            observacoes=REPORT_CATALOG_SOURCE,
+                            allow_identical_reuse=True,
+                        )
+                        created_links += 1
+                    except DuplicateError:
+                        continue
+
+                if created_product_ids:
+                    self.inventory._auto_group_report_products_in_conn(
+                        conn, target_produto_ids=created_product_ids
+                    )
+                reapply_res = self._reapply_open_pendencias_in_conn(conn)
+                return {
+                    "vinculos_criados": created_links,
+                    "produtos_criados": created_products,
+                    "pendencias_resolvidas": reapply_res.resolvidas,
+                    "pedidos_aplicados": reapply_res.itens_aplicados,
+                    "lotes_full_vinculados": reapply_res.lotes_full_vinculados,
+                    "ainda_abertas": reapply_res.ainda_abertas,
+                }
+        finally:
+            conn.close()
+
+    def _register_oos_for_pending_row(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, observacoes: str
+    ) -> None:
+        if row["origem_relatorio"] == TipoImportacao.ESTOQUE_FULL.value or (
+            row["codigo_ml_bruto"] and not row["anuncio_id"] and not row["sku_bruto"]
+        ):
+            chosen_type = TipoIdentificadorExterno.CODIGO_ML
+            anuncio_val = None
+            variacao_val = None
+            valor_val = row["codigo_ml_bruto"]
+        elif row["anuncio_id"]:
+            chosen_type = TipoIdentificadorExterno.ANUNCIO_VARIACAO
+            anuncio_val = row["anuncio_id"]
+            variacao_val = (
+                row["variacao_bruta"]
+                if row["variacao_bruta"] is not None
+                else row["variacao_normalizada"]
+            )
+            valor_val = None
+        elif row["sku_bruto"]:
+            chosen_type = TipoIdentificadorExterno.SKU_LOJA
+            anuncio_val = None
+            variacao_val = None
+            valor_val = row["sku_bruto"]
+        elif row["codigo_ml_bruto"]:
+            chosen_type = TipoIdentificadorExterno.CODIGO_ML
+            anuncio_val = None
+            variacao_val = None
+            valor_val = row["codigo_ml_bruto"]
+        elif row["variation_id_bruto"]:
+            chosen_type = TipoIdentificadorExterno.VARIATION_ID
+            anuncio_val = None
+            variacao_val = None
+            valor_val = row["variation_id_bruto"]
+        else:
+            return
+
+        try:
+            self.inventory._add_external_link_in_conn(
+                conn,
+                tipo_identificador=chosen_type,
+                produto_id=None,
+                anuncio_id=anuncio_val,
+                variacao=variacao_val,
+                valor=valor_val,
+                fator_quantidade=1,
+                fora_de_escopo=True,
+                confirmado=True,
+                observacoes=observacoes,
+                allow_identical_reuse=True,
+            )
+        except DuplicateError:
+            pass
+
+    def mark_listing_out_of_scope(self, anuncio_id: str) -> ReapplyResult:
+        """Mark all open variations of an external listing ID as out-of-scope and replay."""
+        clean_anuncio = normalize_code(anuncio_id)
+        if not clean_anuncio:
+            raise ValidationError("Informe o código do anúncio.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pendencias
+                    WHERE status = ? AND tipo = ? AND UPPER(anuncio_id) = ?
+                    ORDER BY id;
+                    """,
+                    (
+                        StatusPendencia.ABERTA.value,
+                        TipoPendencia.VINCULO_PRODUTO.value,
+                        clean_anuncio,
+                    ),
+                ).fetchall()
+                if not rows:
+                    raise NotFoundError(f"Nenhuma pendência em aberto encontrada para {clean_anuncio}.")
+                for row in rows:
+                    self._register_oos_for_pending_row(
+                        conn, row, observacoes=f"Fora de escopo em lote ({clean_anuncio})"
+                    )
+                return self._reapply_open_pendencias_in_conn(conn)
+        finally:
+            conn.close()
+
+    def mark_category_out_of_scope(self, category: str) -> ReapplyResult:
+        """Mark all open `VINCULO_PRODUTO` items in `fora_calcas` or `kit_conjunto` as out-of-scope."""
+        if category not in {"fora_calcas", "kit_conjunto"}:
+            raise ValidationError("Categoria inválida para marcação em lote.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pendencias
+                    WHERE status = ? AND tipo = ?
+                    ORDER BY id;
+                    """,
+                    (StatusPendencia.ABERTA.value, TipoPendencia.VINCULO_PRODUTO.value),
+                ).fetchall()
+                matched = 0
+                for row in rows:
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                    cat = classify_pendencia_category(
+                        {**dict(row), "payload": payload},
+                        abertura_em=None,
+                    )
+                    if cat != category:
+                        continue
+                    matched += 1
+                    self._register_oos_for_pending_row(
+                        conn, row, observacoes=f"Fora de escopo em lote ({category})"
+                    )
+                if matched == 0:
+                    return ReapplyResult(
+                        resolvidas=0,
+                        ainda_abertas=int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM pendencias WHERE tipo = ? AND status = ?;",
+                                (TipoPendencia.VINCULO_PRODUTO.value, StatusPendencia.ABERTA.value),
+                            ).fetchone()[0]
+                        ),
+                        itens_aplicados=0,
+                        lotes_full_vinculados=0,
+                    )
+                return self._reapply_open_pendencias_in_conn(conn)
+        finally:
+            conn.close()
+
+    def ignore_historical_notices(self) -> int:
+        """Archive pre-opening historical exchange/info `OUTRO` pendencias as IGNORADA."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
+                abertura_em = str(cfg["abertura_em"]) if cfg is not None and cfg["abertura_em"] else None
+                if not abertura_em:
+                    return 0
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pendencias
+                    WHERE status = ? AND tipo = ?
+                    ORDER BY id;
+                    """,
+                    (StatusPendencia.ABERTA.value, TipoPendencia.OUTRO.value),
+                ).fetchall()
+                now = _now_iso()
+                archived = 0
+                for row in rows:
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                    cat = classify_pendencia_category(
+                        {**dict(row), "payload": payload, "data_venda": payload.get("data_venda")},
+                        abertura_em=abertura_em,
+                    )
+                    if cat != "historico":
+                        continue
+                    desc = str(row["descricao"] or "")
+                    if "Ignorada:" not in desc:
+                        desc = f"{desc} | Ignorada: Aviso histórico anterior à data de abertura arquivado em lote."
+                    conn.execute(
+                        """
+                        UPDATE pendencias
+                        SET status = ?,
+                            descricao = ?,
+                            resolvida_em = ?,
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            StatusPendencia.IGNORADA.value,
+                            desc,
+                            now,
+                            now,
+                            row["id"],
+                        ),
+                    )
+                    archived += 1
+                return archived
         finally:
             conn.close()
 
@@ -1389,6 +2027,8 @@ class ImportService:
         if is_oos:
             return _FullClassification(bucket="fora_escopo", link=link, is_oos=True)
         if link is None:
+            if _is_zero_full_entry(entry):
+                return _FullClassification(bucket="ja_importados")
             return _FullClassification(bucket="pendentes")
 
         prev = latest_by_code.get(entry.codigo_ml)
@@ -1687,7 +2327,51 @@ class ImportService:
             if origin == TipoImportacao.ESTOQUE_FULL.value:
                 code_ml = normalize_code(payload.get("codigo_ml") or p_row["codigo_ml_bruto"])
                 link, is_oos = self._resolve_link_for_full_code(conn, code_ml)
-                if link is None or (exclusions_only and not is_oos):
+                if link is None:
+                    if not exclusions_only:
+                        latest_pos = conn.execute(
+                            """
+                            SELECT pf.* FROM posicoes_full pf
+                            JOIN lotes_posicoes_full l ON l.id = pf.lote_id
+                            WHERE pf.codigo_ml = ?
+                            ORDER BY l.referencia_em DESC, l.id DESC, pf.id DESC
+                            LIMIT 1;
+                            """,
+                            (code_ml,),
+                        ).fetchone()
+                        if latest_pos is not None and (
+                            int(latest_pos["aptas_venda"])
+                            + int(latest_pos["nao_aptas_venda"])
+                            + int(latest_pos["temporariamente_nao_aptas"])
+                            + int(latest_pos["entrada_pendente"])
+                            + int(latest_pos["em_transferencia"])
+                            + int(latest_pos["devolvidas_comprador"])
+                        ) == 0:
+                            desc = str(p_row["descricao"] or "")
+                            if "Ignorada:" not in desc:
+                                desc = f"{desc} | Ignorada: Código Full sem vínculo e com saldo zerado."
+                            conn.execute(
+                                """
+                                UPDATE pendencias
+                                SET status = ?,
+                                    descricao = ?,
+                                    resolvida_em = ?,
+                                    updated_at = ?
+                                WHERE id = ?;
+                                """,
+                                (
+                                    StatusPendencia.IGNORADA.value,
+                                    desc,
+                                    now,
+                                    now,
+                                    p_row["id"],
+                                ),
+                            )
+                            resolvidas += 1
+                            continue
+                    ainda_abertas += 1
+                    continue
+                if exclusions_only and not is_oos:
                     ainda_abertas += 1
                     continue
                 if not is_oos and link.produto_id is not None:

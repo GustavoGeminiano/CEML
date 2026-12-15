@@ -44,6 +44,15 @@
         </a>
       </div>
 
+      <nav class="topbar-nav" aria-label="Atalhos principais">
+        <a href="/estoque" class="topbar-nav-link {% if active_nav == 'estoque' %}active{% endif %}" {% if active_nav == 'estoque' %}aria-current="page"{% endif %}>Estoque</a>
+        <a href="/contagem" class="topbar-nav-link {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>Conferir</a>
+        <a href="/reposicao" class="topbar-nav-link {% if active_nav == 'reposicao' %}active{% endif %}" {% if active_nav == 'reposicao' %}aria-current="page"{% endif %}>Reposição</a>
+        <a href="/graficos" class="topbar-nav-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>Gráficos</a>
+        <a href="/financeiro" class="topbar-nav-link {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>Financeiro</a>
+        <a href="/grupos" class="topbar-nav-link {% if active_nav == 'grupos' %}active{% endif %}" {% if active_nav == 'grupos' %}aria-current="page"{% endif %}>Grupos</a>
+      </nav>
+
       <div class="topbar-actions">
         {% if ml_connected %}
         <form method="post" action="/integracoes/mercadolivre/sincronizar" class="topbar-sync-form">

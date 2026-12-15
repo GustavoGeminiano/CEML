@@ -42,9 +42,32 @@
     state.textContent = input.files.length ? 'Selecionado: ' + input.files[0].name : state.dataset.original;
     panel.classList.toggle('has-selection', Boolean(input.files.length));
   });
+  document.addEventListener('toggle', function (event) {
+    const target = event.target;
+    if (!(target instanceof HTMLDetailsElement)) return;
+    if (!target.classList.contains('return-arrival-split') || !target.open) return;
+    document.querySelectorAll('details.return-arrival-split[open]').forEach(function (other) {
+      if (other !== target) other.open = false;
+    });
+  }, true);
+  document.addEventListener('click', function (event) {
+    const openSplits = document.querySelectorAll('details.return-arrival-split[open]');
+    if (!openSplits.length) return;
+    openSplits.forEach(function (panel) {
+      if (!panel.contains(event.target)) panel.open = false;
+    });
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') return;
+    document.querySelectorAll('details.return-arrival-split[open]').forEach(function (panel) {
+      panel.open = false;
+      const trigger = panel.querySelector('.return-arrival-trigger');
+      if (trigger) trigger.focus();
+    });
+  });
   let closedForPrint = [];
   window.addEventListener('beforeprint', function () {
-    closedForPrint = Array.from(document.querySelectorAll('main details:not([open])'));
+    closedForPrint = Array.from(document.querySelectorAll('main details:not([open]):not(.return-arrival-split)'));
     closedForPrint.forEach(function (panel) { panel.open = true; });
   });
   window.addEventListener('afterprint', function () {

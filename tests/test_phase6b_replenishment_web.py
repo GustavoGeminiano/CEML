@@ -230,10 +230,14 @@ def test_reposicao_filters_htmx_partial_get_fallback_and_responsive_tables(tmp_p
     assert page_default.status_code == 200
     assert 'hx-get="/reposicao/painel"' in page_default.text
     assert 'class="responsive-table"' in page_default.text
-    assert 'data-label="Full + trânsito"' in page_default.text
-    assert 'data-label="Enviar hoje"' in page_default.text
-    assert 'data-label="Estoque da rede"' in page_default.text
-    assert 'data-label="Compras a caminho"' in page_default.text
+    assert 'data-label="Casa"' in page_default.text
+    assert 'data-label="Sugestão de Casa"' in page_default.text
+    assert 'data-label="Full"' in page_default.text
+    assert 'data-label="Sugestão do Full"' in page_default.text
+    assert "Por quê?" not in page_default.text
+    assert "<h2>Enviar ao Full</h2>" not in page_default.text
+    assert "<h2>Comprar para Casa</h2>" not in page_default.text
+    assert "<h2>Plano de reposição</h2>" in page_default.text
     assert "Risco de faltar antes da chegada" in page_default.text
     assert "Calça Legging Preta M" in page_default.text
     assert "Calça Flare Vinho G" in page_default.text
@@ -243,11 +247,12 @@ def test_reposicao_filters_htmx_partial_get_fallback_and_responsive_tables(tmp_p
     assert "4 semana(s) (28 dias)" in page_4_cons.text
     assert "Mais seguro" in page_4_cons.text
 
-    # HTMX partial returns fragment only (no base.html shell)
+    # HTMX partial returns fragment only (no base.html shell) and renders each SKU only once in unified table
     partial_1 = client.get("/reposicao/painel?semanas=1&nivel=NORMAL")
     assert partial_1.status_code == 200
     assert "<!DOCTYPE html>" not in partial_1.text
     assert "1 semana(s) (7 dias)" in partial_1.text
+    assert partial_1.text.count("Calça Legging Preta M") == 1
 
     partial_4 = client.get("/reposicao/painel?semanas=4&nivel=CONSERVADOR")
     assert partial_4.status_code == 200

@@ -12,7 +12,7 @@
 
 {% if vinculo_pendencias_count %}
 <div class="alert alert-info" role="alert">
-  <strong>Pendências de vínculo em aberto ({{ vinculo_pendencias_count }}):</strong>
+  <strong>Pendências de vínculo em aberto ({{ vinculo_pendencias_count }}{% if vinculo_pendencias_rows and vinculo_pendencias_rows > vinculo_pendencias_count %} · {{ vinculo_pendencias_rows }} vendas{% endif %}):</strong>
   vendas ou posições do Full sem vínculo com o catálogo não entram no cálculo até você resolver em
   <a href="/pendencias">Pendências</a>.
 </div>
@@ -60,229 +60,118 @@
   </div>
 </section>
 
-<section class="card">
+{% macro render_reposicao_row(item) %}
+{% set vc = item.codigo_interno | visible_code %}
+<tr class="{% if item.risco_ruptura_antes_chegada %}row-alert{% endif %}">
+  <td class="cell-primary" data-label="Peça">
+    <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
+    <div class="muted">
+      {% if item.cor %}{{ item.cor | fmt_color }}{% endif %}
+      {% if item.tamanho %}{% if item.cor %} · {% endif %}{{ item.tamanho }}{% endif %}
+      {% if vc %}{% if item.cor or item.tamanho %} · {% endif %}{{ vc }}{% endif %}
+    </div>
+    {% if item.risco_ruptura_antes_chegada %}
+    <span class="badge badge-danger">Risco de faltar antes da chegada</span>
+    {% endif %}
+    {% if item.divergencia_transito_full %}
+    <span class="badge badge-warn">Divergência de trânsito</span>
+    {% endif %}
+  </td>
+  <td class="num" data-label="Casa">
+    <strong>{{ item.casa_disponivel }}</strong>
+    {% if item.compras_em_caminho > 0 %}
+    <div class="muted">+{{ item.compras_em_caminho }} a caminho</div>
+    {% endif %}
+  </td>
+  <td class="num" data-label="Sugestão de Casa" title="{{ item.frase_compra }}">
+    {% if item.sugestao_compra > 0 %}
+    <span class="stock-main-num">{{ item.sugestao_compra }}</span>
+    {% else %}
+    <span class="muted">0</span>
+    {% endif %}
+  </td>
+  <td class="num" data-label="Full">
+    <strong>{{ item.full_aptas }}</strong>
+    {% if item.transito_full_reconciliado > 0 %}
+    <div class="muted">+{{ item.transito_full_reconciliado }} trânsito</div>
+    {% endif %}
+  </td>
+  <td class="num" data-label="Sugestão do Full" title="{{ item.frase_envio }}">
+    {% if item.enviar_hoje > 0 %}
+    <span class="stock-main-num">{{ item.enviar_hoje }}</span>
+    {% else %}
+    <span class="muted">0</span>
+    {% endif %}
+    {% if item.falta_para_completar_full > 0 %}
+    <div class="muted">Precisa {{ item.necessidade_full }} (falta em casa)</div>
+    {% endif %}
+  </td>
+</tr>
+{% endmacro %}
+
+<section class="card" id="comprar-fornecedor">
   <div class="section-head">
     <div>
-      <h2>Enviar ao Full</h2>
+      <h2>Plano de reposição</h2>
       <p class="subtitle">
-        Prioridade para abastecer o Full (prazo estimado até ficar vendável: {{ config.lead_time_full_dias }} dias;
-        reserva mínima em Casa: {{ config.reserva_minima_casa }}).
+        Prazo Full: {{ config.lead_time_full_dias }}d · Prazo fornecedor: {{ config.lead_time_fornecedor_dias }}d · Reserva em Casa: {{ config.reserva_minima_casa }}.
       </p>
     </div>
-    {% if total_enviar_hoje > 0 %}
     <div class="inline-form">
+      {% if total_enviar_hoje > 0 %}
       <a
         href="/remessas?origem=reposicao&semanas={{ semanas }}&nivel={{ nivel }}#nova-remessa"
         class="btn btn-primary"
       >
         Criar remessa no Full ({{ total_enviar_hoje }} pç)
       </a>
-    </div>
-    {% endif %}
-  </div>
-
-  {% if enviar_full_items %}
-  <div class="table-wrap">
-    <table class="responsive-table">
-      <thead>
-        <tr>
-          <th>Peça</th>
-          <th class="num">Full + trânsito</th>
-          <th class="num">Precisa no Full</th>
-          <th class="num">Enviar hoje</th>
-          <th class="num">Falta</th>
-          <th>Alerta</th>
-          <th>Por quê?</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for item in enviar_full_items %}
-        <tr class="{% if item.risco_ruptura_antes_chegada %}row-alert{% endif %}">
-          <td class="cell-primary" data-label="Peça">
-            <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
-            <div class="muted">
-              {% if item.cor %}{{ item.cor }}{% endif %}
-              {% if item.tamanho %}{% if item.cor %} · {% endif %}{{ item.tamanho }}{% endif %}
-              {% if item.cor or item.tamanho %} · {% endif %}{{ item.codigo_interno }}
-            </div>
-            {% if item.divergencia_transito_full %}
-            <span class="badge badge-warn">Divergência de trânsito</span>
-            {% endif %}
-          </td>
-          <td class="num" data-label="Full + trânsito">
-            <strong>{{ item.full_aptas + item.transito_full_reconciliado }}</strong>
-            <div class="muted">{{ item.full_aptas }} aptas + {{ item.transito_full_reconciliado }} trânsito</div>
-          </td>
-          <td class="num" data-label="Precisa no Full">
-            <div>
-              <strong>{{ item.necessidade_full }}</strong>
-              <div class="muted">Alvo: {{ item.alvo_full_pos_chegada }}</div>
-            </div>
-          </td>
-          <td class="num" data-label="Enviar hoje">
-            <div>
-              <span class="stock-main-num">{{ item.enviar_hoje }}</span>
-              <div class="muted">Casa livre: {{ item.casa_disponivel_livre }}</div>
-            </div>
-          </td>
-          <td class="num" data-label="Falta">
-            {% if item.falta_para_completar_full > 0 %}
-            <span class="badge badge-warn">{{ item.falta_para_completar_full }}</span>
-            {% else %}
-            0
-            {% endif %}
-          </td>
-          <td data-label="Alerta">
-            <div>
-              {% if item.risco_ruptura_antes_chegada %}
-              <span class="badge badge-danger">Risco de faltar antes da chegada</span>
-              {% if item.dias_ate_zerar_full is not none %}
-              <div class="muted">Em {{ item.dias_ate_zerar_full }} dia(s)</div>
-              {% endif %}
-              {% else %}
-              <span class="badge badge-ok">Coberto até chegada</span>
-              {% endif %}
-            </div>
-          </td>
-          <td data-label="Por quê?">
-            {{ item.frase_envio }}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% else %}
-  <p class="muted mb-0">Nenhuma peça precisa ser enviada ao Full neste horizonte.</p>
-  {% endif %}
-
-  {% if cobertos_full_items %}
-  <details class="details-disclosure mt-2">
-    <summary>Ver peças sem envio sugerido ({{ cobertos_full_items|length }})</summary>
-    <div class="table-wrap mt-2">
-      <table class="responsive-table">
-        <thead>
-          <tr>
-            <th>Peça</th>
-            <th class="num">Full + trânsito</th>
-            <th class="num">Casa livre</th>
-            <th>Por quê?</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for item in cobertos_full_items %}
-          <tr>
-            <td class="cell-primary" data-label="Peça">
-              <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
-              <span class="muted">({{ item.codigo_interno }})</span>
-            </td>
-            <td class="num" data-label="Full + trânsito">{{ item.full_aptas + item.transito_full_reconciliado }}</td>
-            <td class="num" data-label="Casa livre">{{ item.casa_disponivel_livre }}</td>
-            <td data-label="Por quê?">{{ item.frase_envio }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </details>
-  {% endif %}
-</section>
-
-<section class="card">
-  <div class="section-head">
-    <div>
-      <h2>Comprar para Casa</h2>
-      <p class="subtitle">
-        Cálculo considerando a loja inteira (Casa + compras a caminho + Full + trânsito Full) para não comprar dobrado
-        (prazo do fornecedor: {{ config.lead_time_fornecedor_dias }} dias).
-      </p>
-    </div>
-    <div class="inline-form">
+      {% endif %}
       <a href="/reposicao/exportar.xlsx?semanas={{ semanas }}&nivel={{ nivel }}" class="btn btn-sm">
         Exportar listas (.xlsx)
       </a>
     </div>
   </div>
 
-  {% if comprar_casa_items %}
+  {% if reposicao_acao_items %}
   <div class="table-wrap">
     <table class="responsive-table">
       <thead>
         <tr>
           <th>Peça</th>
-          <th class="num">Estoque da rede</th>
-          <th class="num">Compras a caminho</th>
-          <th class="num">Sugestão de compra</th>
-          <th>Por quê?</th>
+          <th class="num">Casa</th>
+          <th class="num">Sugestão de Casa</th>
+          <th class="num">Full</th>
+          <th class="num">Sugestão do Full</th>
         </tr>
       </thead>
       <tbody>
-        {% for item in comprar_casa_items %}
-        <tr>
-          <td class="cell-primary" data-label="Peça">
-            <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
-            <div class="muted">
-              {% if item.cor %}{{ item.cor }}{% endif %}
-              {% if item.tamanho %}{% if item.cor %} · {% endif %}{{ item.tamanho }}{% endif %}
-              {% if item.cor or item.tamanho %} · {% endif %}{{ item.codigo_interno }}
-            </div>
-          </td>
-          <td class="num" data-label="Estoque da rede">
-            <div>
-              <strong>{{ item.estoque_da_rede }}</strong>
-              <div class="muted">Casa: {{ item.casa_disponivel }} · Full: {{ item.full_aptas }} · Trânsito: {{ item.transito_full_reconciliado }}</div>
-            </div>
-          </td>
-          <td class="num" data-label="Compras a caminho">
-            <div>
-              <strong>{{ item.compras_em_caminho }}</strong>
-              {% if item.compras_em_caminho > 0 %}
-              <div class="muted">Abatida(s)</div>
-              {% endif %}
-            </div>
-          </td>
-          <td class="num" data-label="Sugestão de compra">
-            <div>
-              <span class="stock-main-num">{{ item.sugestao_compra }}</span>
-              <div class="muted">Alvo ({{ item.horizonte_compra_dias }}d): {{ item.alvo_echelon_compra }}</div>
-            </div>
-          </td>
-          <td data-label="Por quê?">
-            {{ item.frase_compra }}
-          </td>
-        </tr>
+        {% for item in reposicao_acao_items %}
+        {{ render_reposicao_row(item) }}
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <p class="muted mb-0">Nenhuma compra com fornecedor necessária neste horizonte.</p>
+  <p class="muted mb-0">Nenhuma reposição ou compra necessária neste horizonte.</p>
   {% endif %}
 
-  {% if cobertos_compra_items %}
+  {% if reposicao_cobertos_items %}
   <details class="details-disclosure mt-2">
-    <summary>Ver peças sem compra sugerida ({{ cobertos_compra_items|length }})</summary>
+    <summary>Ver peças sem reposição sugerida ({{ reposicao_cobertos_items|length }})</summary>
     <div class="table-wrap mt-2">
       <table class="responsive-table">
         <thead>
           <tr>
             <th>Peça</th>
-            <th class="num">Estoque da rede</th>
-            <th class="num">Compras a caminho</th>
-            <th>Por quê?</th>
+            <th class="num">Casa</th>
+            <th class="num">Sugestão de Casa</th>
+            <th class="num">Full</th>
+            <th class="num">Sugestão do Full</th>
           </tr>
         </thead>
         <tbody>
-          {% for item in cobertos_compra_items %}
-          <tr>
-            <td class="cell-primary" data-label="Peça">
-              <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
-              <span class="muted">({{ item.codigo_interno }})</span>
-            </td>
-            <td class="num" data-label="Estoque da rede">{{ item.estoque_da_rede }}</td>
-            <td class="num" data-label="Compras a caminho">{{ item.compras_em_caminho }}</td>
-            <td data-label="Por quê?">{{ item.frase_compra }}</td>
-          </tr>
+          {% for item in reposicao_cobertos_items %}
+          {{ render_reposicao_row(item) }}
           {% endfor %}
         </tbody>
       </table>

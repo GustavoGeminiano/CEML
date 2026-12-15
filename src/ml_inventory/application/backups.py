@@ -179,6 +179,52 @@ class BackupService:
         self.max_safety_backups = max(1, int(max_safety_backups))
         self.inventory = InventoryService(self.db_path)
 
+    @staticmethod
+    def detect_cloud_backup_suggestions() -> list[dict[str, str]]:
+        """Detect existing local cloud-sync folders (OneDrive/Google Drive/Dropbox) for 1-click setup."""
+        candidates: list[tuple[str, Path]] = []
+        home = Path.home()
+
+        for env_key, label in (
+            ("OneDrive", "OneDrive"),
+            ("OneDriveConsumer", "OneDrive Pessoal"),
+            ("OneDriveCommercial", "OneDrive Corporativo"),
+        ):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                candidates.append((label, Path(raw).expanduser()))
+
+        candidates.append(("OneDrive", home / "OneDrive"))
+        try:
+            for extra in sorted(home.glob("OneDrive - *")):
+                candidates.append((extra.name, extra))
+        except OSError:
+            pass
+
+        for folder_name, label in (
+            ("Google Drive", "Google Drive"),
+            ("Meu Drive", "Google Drive"),
+            ("My Drive", "Google Drive"),
+            ("Dropbox", "Dropbox"),
+            ("Nextcloud", "Nextcloud"),
+        ):
+            candidates.append((label, home / folder_name))
+
+        suggestions: list[dict[str, str]] = []
+        seen_roots: set[str] = set()
+        for label, root in candidates:
+            try:
+                if not root.exists() or not root.is_dir():
+                    continue
+                resolved = str(root.resolve())
+            except OSError:
+                continue
+            if resolved in seen_roots:
+                continue
+            seen_roots.add(resolved)
+            suggestions.append({"label": label, "path": str(root / "Backups-CEML")})
+        return suggestions
+
     def get_secondary_backup_dir(self) -> Path | None:
         """Return configured secondary backup folder (`configuracoes.pasta_backup`) if set."""
         if not self.db_path.exists() or self.db_path.stat().st_size == 0:

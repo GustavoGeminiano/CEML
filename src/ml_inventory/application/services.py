@@ -57,10 +57,12 @@ from ml_inventory.domain.normalization import (
     SAO_PAULO_TZ,
     build_external_identifier_value,
     ensure_aware_sao_paulo,
+    format_color_label,
     format_iso_sao_paulo,
     normalize_code,
     normalize_whitespace,
     parse_portuguese_datetime_sao_paulo,
+    size_sort_key,
     strip_accents,
 )
 from ml_inventory.domain.rules import (
@@ -78,6 +80,46 @@ def _now_iso() -> str:
 
 
 CATALOG_API_LINK_SOURCE = "Catálogo API Mercado Livre"
+MANUAL_UNGROUP_MARKER = "Sem agrupamento automático"
+
+
+def _mark_manual_ungroup_obs(obs: str | None) -> str:
+    """Append manual-ungroup opt-out marker while preserving any SKU/source metadata."""
+    clean = normalize_whitespace(obs)
+    if not clean:
+        return MANUAL_UNGROUP_MARKER
+    if MANUAL_UNGROUP_MARKER in clean:
+        return clean
+    return f"{clean} · {MANUAL_UNGROUP_MARKER}"
+
+
+def _clear_manual_ungroup_obs(obs: str | None) -> str | None:
+    """Remove manual-ungroup opt-out marker when a piece is manually placed back into a group."""
+    clean = normalize_whitespace(obs)
+    if not clean or MANUAL_UNGROUP_MARKER not in clean:
+        return clean or None
+    parts = [
+        normalize_whitespace(part)
+        for part in clean.split("·")
+        if normalize_whitespace(part) and normalize_whitespace(part) != MANUAL_UNGROUP_MARKER
+    ]
+    joined = " · ".join(parts).strip()
+    return joined or None
+
+
+def _is_report_auto_group_eligible(prod: Product, observacoes: str | None) -> bool:
+    """Return True if an ungrouped REL- report legging is eligible for automatic grouping."""
+    return (
+        prod.ativo
+        and not prod.eh_kit
+        and not prod.fora_de_escopo
+        and prod.controla_estoque
+        and prod.grupo_id is None
+        and prod.codigo_interno.upper().startswith("REL-")
+        and MANUAL_UNGROUP_MARKER not in (observacoes or "")
+        and bool(normalize_whitespace(prod.cor))
+        and bool(normalize_whitespace(prod.tamanho))
+    )
 
 
 class InventoryService:
@@ -716,7 +758,28 @@ class InventoryService:
                 )
             }
             if current_ids != expected_product_ids:
-                raise ValidationError("O catálogo mudou. Confira a lista de peças e envie novamente.")
+                resolved_ids: set[int] = set()
+                for pid in expected_product_ids:
+                    row = conn.execute(
+                        """
+                        SELECT ativo, eh_kit, fora_de_escopo, controla_estoque
+                        FROM produtos WHERE id = ?;
+                        """,
+                        (pid,),
+                    ).fetchone()
+                    if (
+                        row is None
+                        or not row["ativo"]
+                        or row["eh_kit"]
+                        or row["fora_de_escopo"]
+                        or not row["controla_estoque"]
+                    ):
+                        resolved_ids = set()
+                        break
+                    principal_id, _, _, _ = self._stock_unit_info(conn, pid)
+                    resolved_ids.add(principal_id)
+                if resolved_ids != current_ids:
+                    raise ValidationError("O catálogo mudou. Confira a lista de peças e envie novamente.")
 
         backup_val = (
             str(pasta_backup).strip()
@@ -3200,6 +3263,16 @@ class InventoryService:
                     """,
                     (group_id, now, *unique_ids),
                 )
+                obs_rows = conn.execute(
+                    f"SELECT id, observacoes FROM produtos WHERE id IN ({placeholders});",
+                    tuple(unique_ids),
+                ).fetchall()
+                for row in obs_rows:
+                    if MANUAL_UNGROUP_MARKER in (row["observacoes"] or ""):
+                        conn.execute(
+                            "UPDATE produtos SET observacoes = ? WHERE id = ?;",
+                            (_clear_manual_ungroup_obs(row["observacoes"]), int(row["id"])),
+                        )
 
                 if estoque_inicial is not None:
                     if not conn.execute(
@@ -3285,9 +3358,18 @@ class InventoryService:
                     ).fetchone()
                 )
                 now = _now_iso()
+                obs_row = conn.execute(
+                    "SELECT observacoes FROM produtos WHERE id = ?;", (produto_id,)
+                ).fetchone()
+                raw_obs = obs_row["observacoes"] if obs_row is not None else None
+                new_obs = (
+                    _clear_manual_ungroup_obs(raw_obs)
+                    if MANUAL_UNGROUP_MARKER in (raw_obs or "")
+                    else raw_obs
+                )
                 conn.execute(
-                    "UPDATE produtos SET grupo_id = ?, ativo = ?, updated_at = ? WHERE id = ?;",
-                    (grupo_id, int(group.ativo), now, produto_id),
+                    "UPDATE produtos SET grupo_id = ?, ativo = ?, observacoes = ?, updated_at = ? WHERE id = ?;",
+                    (grupo_id, int(group.ativo), new_obs, now, produto_id),
                 )
                 return self._fetch_product_group(conn, grupo_id), (group_counted and new_counted)
         finally:
@@ -3315,11 +3397,17 @@ class InventoryService:
                     ).fetchone()
                 )
                 now = _now_iso()
+                obs_row = conn.execute(
+                    "SELECT observacoes FROM produtos WHERE id = ?;", (produto_id,)
+                ).fetchone()
+                marked_obs = _mark_manual_ungroup_obs(
+                    obs_row["observacoes"] if obs_row is not None else None
+                )
                 remaining = [mid for mid in member_ids if mid != produto_id]
                 if not remaining:
                     conn.execute(
-                        "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE id = ?;",
-                        (now, produto_id),
+                        "UPDATE produtos SET grupo_id = NULL, observacoes = ?, updated_at = ? WHERE id = ?;",
+                        (marked_obs, now, produto_id),
                     )
                     conn.execute("DELETE FROM grupos_produtos WHERE id = ?;", (grupo_id,))
                     return None, had_movements
@@ -3330,8 +3418,8 @@ class InventoryService:
                         (min(remaining), now, grupo_id),
                     )
                 conn.execute(
-                    "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE id = ?;",
-                    (now, produto_id),
+                    "UPDATE produtos SET grupo_id = NULL, observacoes = ?, updated_at = ? WHERE id = ?;",
+                    (marked_obs, now, produto_id),
                 )
                 return self._fetch_product_group(conn, grupo_id), had_movements
         finally:
@@ -3344,10 +3432,15 @@ class InventoryService:
             with transaction(conn):
                 group = self._fetch_product_group(conn, grupo_id)
                 now = _now_iso()
-                conn.execute(
-                    "UPDATE produtos SET grupo_id = NULL, updated_at = ? WHERE grupo_id = ?;",
-                    (now, grupo_id),
-                )
+                member_rows = conn.execute(
+                    "SELECT id, observacoes FROM produtos WHERE grupo_id = ?;",
+                    (grupo_id,),
+                ).fetchall()
+                for row in member_rows:
+                    conn.execute(
+                        "UPDATE produtos SET grupo_id = NULL, observacoes = ?, updated_at = ? WHERE id = ?;",
+                        (_mark_manual_ungroup_obs(row["observacoes"]), now, int(row["id"])),
+                    )
                 conn.execute("DELETE FROM grupos_produtos WHERE id = ?;", (grupo_id,))
                 return group.nome
         finally:
@@ -3371,6 +3464,320 @@ class InventoryService:
                 return self._fetch_product(conn, produto_id)
         finally:
             conn.close()
+
+    @staticmethod
+    def _group_modelo_bucket(modelo: str | None, nome: str | None) -> str:
+        clean_modelo = normalize_whitespace(modelo)
+        fold_modelo = strip_accents(clean_modelo).casefold()
+        fold_nome = strip_accents(normalize_whitespace(nome)).casefold()
+        if "legging" in fold_modelo or (fold_modelo in {"", "calca"} and "legging" in fold_nome):
+            return "Calça Legging"
+        if fold_modelo in {"", "calca"}:
+            return "Calça Legging"
+        return clean_modelo
+
+    def _build_variant_suggestions_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        include_inactive: bool,
+        auto_eligible_only: bool,
+        target_produto_ids: set[int] | None = None,
+    ) -> list[dict[str, object]]:
+        if not self._has_table(conn, "grupos_produtos"):
+            return []
+
+        active_clause = "" if include_inactive else "AND p.ativo = 1"
+        ungrouped_rows = conn.execute(
+            f"""
+            SELECT p.*, NULL AS grupo_nome
+            FROM produtos p
+            WHERE p.eh_kit = 0
+              AND p.controla_estoque = 1
+              AND p.fora_de_escopo = 0
+              AND p.grupo_id IS NULL
+              {active_clause}
+            ORDER BY p.ativo DESC, p.nome COLLATE NOCASE, p.id;
+            """
+        ).fetchall()
+        obs_by_pid = {int(r["id"]): r["observacoes"] for r in ungrouped_rows}
+        ungrouped = [self._row_to_product(r) for r in ungrouped_rows]
+        if auto_eligible_only:
+            ungrouped = [
+                p
+                for p in ungrouped
+                if _is_report_auto_group_eligible(p, obs_by_pid.get(p.id))
+            ]
+        if not ungrouped:
+            return []
+
+        groups_by_id, members_by_group, _ = self._load_groups_map(conn)
+        counted_pids = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT produto_id FROM movimentacoes WHERE tipo IN ('ABERTURA', 'AJUSTE_CONTAGEM');"
+            ).fetchall()
+        }
+
+        used_names = {
+            normalize_whitespace(grow["nome"]).casefold() for grow in groups_by_id.values()
+        }
+        existing_by_key: dict[tuple[str, str, str], tuple[int, str, bool]] = {}
+        existing_group_counted: dict[int, bool] = {}
+        for gid, grow in groups_by_id.items():
+            members_g = members_by_group.get(gid, [])
+            existing_group_counted[gid] = any(m.id in counted_pids for m in members_g)
+            variant_keys = {
+                (
+                    strip_accents(self._group_modelo_bucket(m.modelo, m.nome)).casefold(),
+                    strip_accents(normalize_whitespace(m.cor)).casefold(),
+                    normalize_whitespace(m.tamanho).upper(),
+                )
+                for m in members_g
+                if normalize_whitespace(m.cor) and normalize_whitespace(m.tamanho)
+            }
+            if len(variant_keys) == 1:
+                existing_by_key.setdefault(
+                    next(iter(variant_keys)),
+                    (gid, str(grow["nome"]), bool(grow["ativo"])),
+                )
+
+        buckets: dict[tuple[str, str, str], list[Product]] = defaultdict(list)
+        bucket_labels: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+        for prod in ungrouped:
+            raw_cor = normalize_whitespace(prod.cor)
+            raw_tam = normalize_whitespace(prod.tamanho).upper()
+            if not raw_cor or not raw_tam:
+                continue
+            modelo_label = self._group_modelo_bucket(prod.modelo, prod.nome)
+            key_tuple = (
+                strip_accents(modelo_label).casefold(),
+                strip_accents(raw_cor).casefold(),
+                raw_tam,
+            )
+            buckets[key_tuple].append(prod)
+            prev = bucket_labels.get(key_tuple)
+            cor_label = format_color_label(raw_cor)
+            if prev is None or (prev[1].isascii() and not cor_label.isascii()):
+                bucket_labels[key_tuple] = (modelo_label, cor_label, raw_tam)
+
+        suggestions: list[dict[str, object]] = []
+        for key_tuple, members in sorted(
+            buckets.items(),
+            key=lambda kv: (kv[0][1], size_sort_key(kv[0][2]), kv[0][0]),
+        ):
+            if target_produto_ids is not None and not any(
+                m.id in target_produto_ids for m in members
+            ):
+                continue
+
+            modelo_label, cor_label, size_label = bucket_labels[key_tuple]
+            existing_group = existing_by_key.get(key_tuple)
+            if existing_group is not None and target_produto_ids is not None:
+                members = [m for m in members if m.id in target_produto_ids]
+                if not members:
+                    continue
+
+            members_sorted = sorted(members, key=lambda p: (not p.ativo, p.id))
+            member_ids = [m.id for m in members_sorted]
+            counted_members = sum(1 for m in members_sorted if m.id in counted_pids)
+            all_optout = all(
+                MANUAL_UNGROUP_MARKER in (obs_by_pid.get(m.id) or "") for m in members_sorted
+            )
+
+            if existing_group is not None:
+                gid, gname, g_ativo = existing_group
+                suggestions.append(
+                    {
+                        "key": f"add:{gid}:{key_tuple[1]}:{size_label}",
+                        "action": "adicionar",
+                        "nome": gname,
+                        "existing_group_id": gid,
+                        "existing_group_nome": gname,
+                        "existing_group_ativo": g_ativo,
+                        "modelo": modelo_label,
+                        "cor": cor_label,
+                        "color_key": key_tuple[1],
+                        "tamanho": size_label,
+                        "members": members_sorted,
+                        "produto_ids": member_ids,
+                        "has_multiple_counts": (
+                            existing_group_counted.get(gid, False) and counted_members > 0
+                        )
+                        or counted_members > 1,
+                        "all_manually_ungrouped": all_optout,
+                    }
+                )
+            elif len(members_sorted) >= 2:
+                base_name = f"{modelo_label} {cor_label} {size_label}"
+                chosen_name = base_name
+                suffix = 2
+                while chosen_name.casefold() in used_names:
+                    chosen_name = f"{base_name} ({suffix})"
+                    suffix += 1
+                used_names.add(chosen_name.casefold())
+                suggestions.append(
+                    {
+                        "key": f"new:{key_tuple[0]}:{key_tuple[1]}:{size_label}",
+                        "action": "criar",
+                        "nome": chosen_name,
+                        "existing_group_id": None,
+                        "existing_group_nome": None,
+                        "existing_group_ativo": True,
+                        "modelo": modelo_label,
+                        "cor": cor_label,
+                        "color_key": key_tuple[1],
+                        "tamanho": size_label,
+                        "members": members_sorted,
+                        "produto_ids": member_ids,
+                        "has_multiple_counts": counted_members > 1,
+                        "all_manually_ungrouped": all_optout,
+                    }
+                )
+
+        suggestions.sort(
+            key=lambda s: (
+                str(s["color_key"]),
+                size_sort_key(str(s["tamanho"])),
+                str(s["nome"]).casefold(),
+            )
+        )
+        return suggestions
+
+    def suggest_product_groups(self) -> list[dict[str, object]]:
+        """Suggest unified product groups by `(modelo, cor, tamanho)` for ungrouped pieces."""
+        conn = self._connect()
+        try:
+            return self._build_variant_suggestions_in_conn(
+                conn,
+                include_inactive=True,
+                auto_eligible_only=False,
+            )
+        finally:
+            conn.close()
+
+    def _auto_group_report_products_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        target_produto_ids: set[int] | None = None,
+    ) -> dict[str, int]:
+        """Automatically create or extend `(modelo, cor, tamanho)` groups for REL- pieces when safe."""
+        suggestions = self._build_variant_suggestions_in_conn(
+            conn,
+            include_inactive=False,
+            auto_eligible_only=True,
+            target_produto_ids=target_produto_ids,
+        )
+        grupos_criados = 0
+        pecas_adicionadas = 0
+        pecas_unificadas = 0
+        ignorados_multiplas_contagens = 0
+        now = _now_iso()
+
+        for s in suggestions:
+            if s["has_multiple_counts"]:
+                ignorados_multiplas_contagens += 1
+                continue
+            member_ids = [int(pid) for pid in s["produto_ids"]]  # type: ignore[attr-defined]
+            placeholders = ",".join("?" for _ in member_ids)
+            if s["action"] == "adicionar":
+                gid = int(s["existing_group_id"])  # type: ignore[arg-type]
+                g_ativo = 1 if s["existing_group_ativo"] else 0
+                conn.execute(
+                    f"""
+                    UPDATE produtos SET grupo_id = ?, ativo = ?, updated_at = ?
+                    WHERE id IN ({placeholders});
+                    """,
+                    (gid, g_ativo, now, *member_ids),
+                )
+                pecas_adicionadas += len(member_ids)
+                pecas_unificadas += len(member_ids)
+            else:
+                principal_id = min(member_ids)
+                cur = conn.execute(
+                    """
+                    INSERT INTO grupos_produtos (
+                        nome, produto_principal_id, ativo, observacoes, created_at, updated_at
+                    ) VALUES (?, ?, 1, NULL, ?, ?);
+                    """,
+                    (str(s["nome"]), principal_id, now, now),
+                )
+                group_id = int(cur.lastrowid)
+                conn.execute(
+                    f"""
+                    UPDATE produtos SET grupo_id = ?, ativo = 1, updated_at = ?
+                    WHERE id IN ({placeholders});
+                    """,
+                    (group_id, now, *member_ids),
+                )
+                grupos_criados += 1
+                pecas_unificadas += len(member_ids)
+
+        return {
+            "grupos_criados": grupos_criados,
+            "pecas_adicionadas": pecas_adicionadas,
+            "pecas_unificadas": pecas_unificadas,
+            "ignorados_multiplas_contagens": ignorados_multiplas_contagens,
+        }
+
+    def auto_group_report_products(
+        self, *, target_produto_ids: set[int] | None = None
+    ) -> dict[str, int]:
+        """Automatically group ungrouped report leggings sharing `(modelo, cor, tamanho)` when safe."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                return self._auto_group_report_products_in_conn(
+                    conn, target_produto_ids=target_produto_ids
+                )
+        finally:
+            conn.close()
+
+    def apply_suggested_product_groups(
+        self,
+        *,
+        keys: Sequence[str] | None = None,
+        exclude_manual_optout: bool = False,
+    ) -> dict[str, int]:
+        """Apply all, pending, or selected suggested product groups."""
+        suggestions = self.suggest_product_groups()
+        if keys is not None:
+            wanted = {str(k).strip() for k in keys if str(k).strip()}
+            suggestions = [s for s in suggestions if s["key"] in wanted]
+        elif exclude_manual_optout:
+            suggestions = [s for s in suggestions if not s.get("all_manually_ungrouped")]
+
+        grupos_criados = 0
+        pecas_adicionadas = 0
+        pecas_unificadas = 0
+        avisos_multiplas_contagens = 0
+
+        for s in suggestions:
+            if s["action"] == "criar":
+                _, had_mult = self.create_product_group(
+                    nome=str(s["nome"]),
+                    produto_ids=list(s["produto_ids"]),  # type: ignore[arg-type]
+                )
+                grupos_criados += 1
+                pecas_unificadas += len(s["produto_ids"])  # type: ignore[arg-type]
+                if had_mult:
+                    avisos_multiplas_contagens += 1
+            else:
+                gid = int(s["existing_group_id"])  # type: ignore[arg-type]
+                for pid in s["produto_ids"]:  # type: ignore[attr-defined]
+                    _, had_mult = self.add_product_to_group(grupo_id=gid, produto_id=int(pid))
+                    pecas_adicionadas += 1
+                    pecas_unificadas += 1
+                    if had_mult:
+                        avisos_multiplas_contagens += 1
+
+        return {
+            "grupos_criados": grupos_criados,
+            "pecas_adicionadas": pecas_adicionadas,
+            "pecas_unificadas": pecas_unificadas,
+            "avisos_multiplas_contagens": avisos_multiplas_contagens,
+        }
 
     def list_stock_overview(
         self, query: str | None = None, *, include_inactive: bool = False, include_count_state: bool = False

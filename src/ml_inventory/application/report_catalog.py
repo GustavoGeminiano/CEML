@@ -51,15 +51,13 @@ def is_composite_title(title: str | None) -> bool:
     ))
 
 
-def _candidate(
-    sku: str | None, title: str | None, kind: Identifier, value: str | None, *,
-    listing: str | None = None, variation: str | None = None,
-    full_listings: tuple[str, ...] = (),
-) -> _Candidate | None:
-    sku = normalize_code(sku)
+def extract_single_calca_variant(
+    title: str | None, variation: str | None = None
+) -> tuple[str, str] | None:
+    """Extract `(color, size)` for a single non-composite Calça/Legging listing."""
     label = _fold(title)
     if (
-        not sku or sku in {"N/A", "-", "SEM SKU"} or not value or not title
+        not title
         or not re.match(r"^(?:calca\b|legging\b)", label)
         or is_composite_title(title)
     ):
@@ -75,8 +73,8 @@ def _candidate(
     if not re.fullmatch(r"PP|P|M|G|GG|XG|XGG", size.upper()):
         return None
     color = attrs.get("cor")
-    if not color and size_match:
-        tail = label[:size_match.start()].strip()
+    if not color:
+        tail = label[:size_match.start()].strip() if size_match else label
         tail = re.sub(r"\bpreta\b", "preto", tail)
         for option in _COLORS:
             match = re.search(rf"\b{re.escape(_fold(option))}\b", tail)
@@ -85,6 +83,21 @@ def _candidate(
                 break
     if not color:
         return None
+    return normalize_whitespace(color), size.upper()
+
+
+def _candidate(
+    sku: str | None, title: str | None, kind: Identifier, value: str | None, *,
+    listing: str | None = None, variation: str | None = None,
+    full_listings: tuple[str, ...] = (),
+) -> _Candidate | None:
+    sku = normalize_code(sku)
+    if not sku or sku in {"N/A", "-", "SEM SKU"} or not value or not title:
+        return None
+    variant = extract_single_calca_variant(title, variation)
+    if variant is None:
+        return None
+    color, size = variant
     return _Candidate(sku, title, color, size, kind, value, listing, variation, full_listings)
 
 
@@ -92,6 +105,8 @@ def register_report_products(
     conn: sqlite3.Connection,
     inventory: InventoryService,
     report: ParsedVendasBrReport | ParsedEstoqueFullReport,
+    *,
+    auto_group: bool = True,
 ) -> int:
     """Register single physical pieces with a consistent seller SKU and variant."""
     groups: dict[str, list[_Candidate]] = defaultdict(list)
@@ -137,6 +152,7 @@ def register_report_products(
             key, _ = _identity(candidate)
             identity_skus[key].add(sku)
     created = 0
+    created_ids: set[int] = set()
     for sku, candidates in sorted(groups.items()):
         if sku in ambiguous_skus or len({c.variant for c in candidates}) != 1:
             continue
@@ -187,6 +203,7 @@ def register_report_products(
                 cor=sample.color, tamanho=sample.size, observacoes=f"{REPORT_CATALOG_SOURCE} · SKU {sku}",
             )
             created += 1
+            created_ids.add(product.id)
 
         for key, (kind, kwargs) in by_key.items():
             if key not in links:
@@ -195,6 +212,8 @@ def register_report_products(
                     confirmado=True, observacoes=REPORT_CATALOG_SOURCE, **kwargs,
                 )
                 links[key] = conn.execute("SELECT * FROM vinculos_externos WHERE id = ?", (link.id,)).fetchone()
+    if auto_group and created_ids:
+        inventory._auto_group_report_products_in_conn(conn, target_produto_ids=created_ids)
     return created
 
 

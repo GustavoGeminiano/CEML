@@ -17,7 +17,7 @@
     {% endif %}
     <span class="badge badge-muted count-inactive-badge"{% if not inactive %} hidden{% endif %}>Inativa na contagem</span>
   </div>
-  <span class="muted">{{ p.modelo or "Modelo —" }} · {{ p.cor or "Cor —" }} · {{ p.tamanho or "Tamanho —" }}</span>
+  <span class="muted">{{ p.modelo or "Modelo —" }} · {{ (p.cor | fmt_color) if p.cor else "Cor —" }} · {{ p.tamanho or "Tamanho —" }}</span>
 </div>
 {% endmacro %}
 {% macro count_row_form(entry, inactive=false) %}
@@ -27,6 +27,9 @@
       data-produto-id="{{ p.id }}"
       data-sort-index="{{ entry.sort_index }}"
       data-saved-value="{{ entry.count_state.quantity if entry.count_state.quantity is not none else '' }}"
+      data-filter-text="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}"
+      data-cor="{{ (p.cor or '')|lower }}"
+      data-tamanho="{{ (p.tamanho or '')|upper }}"
       action="/contagem/linha/{{ p.id }}"
       method="post"
       {% if selected_produto_id == p.id %}id="peca-selecionada"{% endif %}>
@@ -70,6 +73,77 @@
   {% endif %}
 </section>
 
+{% if pending_group_suggestions and pending_group_suggestions.suggestions %}
+<section class="alert alert-info" id="contagem-sugestoes-grupos" role="status">
+  <div class="section-head">
+    <div>
+      <strong>Agrupamento disponível:</strong>
+      {{ pending_group_suggestions.suggestions|length }} grupo(s) de calças com mesma cor e tamanho
+      ({{ pending_group_suggestions.total_members }} anúncio(s)).
+      {% if pending_group_suggestions.has_multiple_counts %}
+      <span class="muted">Inclui grupo(s) com mais de uma peça já contada — revise o saldo após unir.</span>
+      {% endif %}
+    </div>
+    <div class="toolbar-actions">
+      <form method="post" action="/grupos/sugestoes/aplicar">
+        <input type="hidden" name="mode" value="pending">
+        <input type="hidden" name="redirect_to" value="/contagem">
+        <button type="submit" class="btn btn-sm btn-primary">Agrupar agora</button>
+      </form>
+      <a href="/grupos" class="btn btn-sm">Revisar em Grupos</a>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if stock_items %}
+<section class="card" id="contagem-filtros">
+  <div class="search-bar mb-0">
+    <div class="search-input-wrap">
+      <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input type="search" id="contagem-busca" placeholder="Buscar peça por nome, cor ou tamanho…" aria-label="Filtrar peças na contagem">
+    </div>
+    {% if abertura_em and matrix.color_rows %}
+    <div class="segmented-group" role="radiogroup" aria-label="Modo de contagem">
+      <label class="seg-option">
+        <input type="radio" name="contagem_visao" value="lista" checked>
+        <span>Lista</span>
+      </label>
+      <label class="seg-option">
+        <input type="radio" name="contagem_visao" value="grade">
+        <span>Grade (Cor × Tamanho)</span>
+      </label>
+    </div>
+    {% endif %}
+  </div>
+  {% if facets.colors or facets.sizes %}
+  <div class="filter-facets mt-2">
+    {% if facets.colors %}
+    <div class="filter-chips-bar" aria-label="Filtrar por cor">
+      <span class="filter-chips-label">Cor:</span>
+      <button type="button" class="filter-chip active" data-contagem-cor="">Todas</button>
+      {% for c in facets.colors %}
+      <button type="button" class="filter-chip" data-contagem-cor="{{ c|lower }}">{{ c }}</button>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if facets.sizes %}
+    <div class="filter-chips-bar" aria-label="Filtrar por tamanho">
+      <span class="filter-chips-label">Tamanho:</span>
+      <button type="button" class="filter-chip active" data-contagem-tam="">Todos</button>
+      {% for s in facets.sizes %}
+      <button type="button" class="filter-chip" data-contagem-tam="{{ s|upper }}">{{ s }}</button>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
 <section class="card">
   {% if not stock_items and not inactive_items %}
   <p class="mb-0"><a href="/importacao">Importe Vendas BR ou Full</a> para cadastrar peças a partir dos relatórios.</p>
@@ -93,7 +167,11 @@
     {% for entry in stock_items %}
     {% set p = entry.product %}
     {% set draft = opening_draft.get("rows", {}).get(p.id|string, ("", "0")) %}
-    <div class="count-row">
+    <div class="count-row"
+         data-filter-row
+         data-filter-text="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}"
+         data-cor="{{ (p.cor or '')|lower }}"
+         data-tamanho="{{ (p.tamanho or '')|upper }}">
       <input type="hidden" name="abertura_produto_id" value="{{ p.id }}">
       {{ quantity("abertura_fisico", p, draft[0]) }}
       {{ piece(p, false, entry.get("group_members", [])|length) }}
@@ -112,6 +190,7 @@
       </div>
     </div>
     {% endfor %}
+    <p class="muted mb-0" id="contagem-filtro-vazio" hidden>Nenhuma peça encontrada com esse filtro.</p>
     <button type="submit" class="btn btn-primary mt-3"{% if not stock_items %} disabled{% endif %}>Salvar abertura inicial</button>
   </form>
   <details class="inline-disclosure count-inactive-group" id="produtos-inativos-grupo"{% if not inactive_items %} hidden{% endif %}>
@@ -150,6 +229,86 @@
     {{ count_row_form(entry, false) }}
     {% endfor %}
   </div>
+  {% if matrix.color_rows %}
+  <div id="contagem-grade" hidden>
+    <div class="matrix-wrap">
+      <table class="matrix-table">
+        <thead>
+          <tr>
+            <th>Cor</th>
+            {% for size in matrix.sizes %}
+            <th class="num">{{ size }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in matrix.color_rows %}
+          <tr class="matrix-row" data-cor="{{ row.color_key }}">
+            <th scope="row" class="matrix-color-head">{{ row.color }}</th>
+            {% for size in matrix.sizes %}
+            {% set cell_items = row.cells.get(size, []) %}
+            <td class="matrix-cell">
+              {% if cell_items %}
+                {% for entry in cell_items %}
+                {% set p = entry.product %}
+                <div class="matrix-count-cell"
+                     data-grid-produto-id="{{ p.id }}"
+                     data-filter-text="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}"
+                     data-cor="{{ (p.cor or '')|lower }}"
+                     data-tamanho="{{ (p.tamanho or '')|upper }}">
+                  {% if cell_items|length > 1 %}
+                  <div class="matrix-chip-title">{{ p.nome }}</div>
+                  {% endif %}
+                  <div class="count-stepper count-stepper-compact">
+                    <button class="btn" type="button" data-grid-step="-1" aria-label="Diminuir {{ p.nome }}">−</button>
+                    <input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="10"
+                           placeholder="N/A"
+                           value="{{ entry.count_state.quantity if entry.count_state.quantity is not none else '' }}"
+                           data-grid-input
+                           aria-label="Quantidade em grade de {{ p.nome }}">
+                    <button class="btn" type="button" data-grid-step="1" aria-label="Aumentar {{ p.nome }}">+</button>
+                  </div>
+                  <span class="matrix-grid-meta" data-grid-meta></span>
+                </div>
+                {% endfor %}
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if matrix.unclassified %}
+    <div class="mt-3" id="contagem-grade-outros">
+      <h3>Outras peças sem cor ou tamanho definidos</h3>
+      {% for entry in matrix.unclassified %}
+      {% set p = entry.product %}
+      <div class="matrix-count-cell mb-2"
+           data-grid-produto-id="{{ p.id }}"
+           data-filter-text="{{ (p.nome ~ ' ' ~ (p.modelo or '') ~ ' ' ~ (p.cor or '') ~ ' ' ~ (p.tamanho or '') ~ ' ' ~ p.codigo_interno)|lower }}"
+           data-cor="{{ (p.cor or '')|lower }}"
+           data-tamanho="{{ (p.tamanho or '')|upper }}">
+        <div class="count-piece-heading"><strong>{{ p.nome }}</strong></div>
+        <div class="count-stepper count-stepper-compact">
+          <button class="btn" type="button" data-grid-step="-1" aria-label="Diminuir {{ p.nome }}">−</button>
+          <input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="10"
+                 placeholder="N/A"
+                 value="{{ entry.count_state.quantity if entry.count_state.quantity is not none else '' }}"
+                 data-grid-input
+                 aria-label="Quantidade de {{ p.nome }}">
+          <button class="btn" type="button" data-grid-step="1" aria-label="Aumentar {{ p.nome }}">+</button>
+        </div>
+        <span class="matrix-grid-meta" data-grid-meta></span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+  <p class="muted mb-0" id="contagem-filtro-vazio" hidden>Nenhuma peça encontrada com esse filtro.</p>
   <p class="muted mb-0" id="contagem-ativos-vazio"{% if stock_items %} hidden{% endif %}>Nenhuma peça ativa na contagem. Use "Voltar para contagem" em Produtos inativos se precisar reativar alguma peça.</p>
   <details class="inline-disclosure count-inactive-group" id="produtos-inativos-grupo"{% if not inactive_items %} hidden{% endif %}>
     <summary>

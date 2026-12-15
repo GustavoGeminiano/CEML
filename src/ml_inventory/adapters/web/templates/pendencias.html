@@ -4,7 +4,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Fila de pendências</h1>
-      <p class="subtitle">Resolva anúncios novos, kits, confirmações de despacho, devoluções ambíguas e alertas de estoque negativo sem reenviar arquivos.</p>
+      <p class="subtitle">Itens agrupados por anúncio e variação — vincular uma vez resolve todas as vendas daquele anúncio.</p>
     </div>
     {% if status_filter == "ABERTA" %}
     <div class="toolbar-actions">
@@ -25,66 +25,171 @@
   </div>
 </section>
 
-{% if pendencias %}
-  {% for p in pendencias %}
+{% if status_filter == "ABERTA" %}
+  {% if pend_summary.calca_groups > 0 or pend_summary.fora_calcas_groups > 0 or pend_summary.historical_notices_count > 0 %}
   <section class="card">
-    <div class="section-head mb-2">
-      <div class="inline-form">
-        <span class="badge {% if p.status == 'ABERTA' %}badge-warn{% elif p.status == 'RESOLVIDA' %}badge-ok{% else %}badge-muted{% endif %}">
-          {{ p.status }}
-        </span>
-        <span class="badge badge-info">{{ p.tipo | fmt_pendencia_tipo }}</span>
-        {% if p.origem_relatorio %}
-        <span class="badge badge-muted">{{ p.origem_relatorio }}</span>
+    <h2>Limpeza rápida (1 clique)</h2>
+    <p class="subtitle mb-2">Resolva em lote sem precisar editar item por item.</p>
+    <div class="pendencia-quick-actions">
+      {% if pend_summary.calca_groups > 0 %}
+      <form method="post" action="/pendencias/auto-vincular-calcas">
+        <button type="submit" class="btn btn-primary">
+          Auto-vincular calças pendentes ({{ pend_summary.calca_groups }} variação(ões) · {{ pend_summary.calca_rows }} venda(s))
+        </button>
+      </form>
+      {% endif %}
+      {% if pend_summary.fora_calcas_groups > 0 %}
+      <form method="post" action="/pendencias/lote/fora-de-escopo">
+        <input type="hidden" name="categoria" value="fora_calcas">
+        <button type="submit" class="btn">
+          Marcar outros produtos (biquínis, regatas…) fora de escopo ({{ pend_summary.fora_calcas_groups }} var. · {{ pend_summary.fora_calcas_rows }} vendas)
+        </button>
+      </form>
+      {% endif %}
+      {% if pend_summary.historical_notices_count > 0 %}
+      <form method="post" action="/pendencias/lote/ignorar-historicos">
+        <button type="submit" class="btn">
+          Arquivar avisos históricos antigos ({{ pend_summary.historical_notices_count }})
+        </button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="filter-chips-bar" aria-label="Filtrar pendências por tipo">
+      <a href="/pendencias?status=ABERTA&categoria=todas" class="filter-chip {% if categoria_filter == 'todas' %}active{% endif %}">
+        Tudo para decidir ({{ pend_summary.actionable_badge_count }})
+      </a>
+      {% if pend_summary.calca_groups > 0 or categoria_filter == 'calca' %}
+      <a href="/pendencias?status=ABERTA&categoria=calca" class="filter-chip {% if categoria_filter == 'calca' %}active{% endif %}">
+        Calças ({{ pend_summary.calca_groups }})
+      </a>
+      {% endif %}
+      {% if pend_summary.kit_groups > 0 or categoria_filter == 'kit_conjunto' %}
+      <a href="/pendencias?status=ABERTA&categoria=kit_conjunto" class="filter-chip {% if categoria_filter == 'kit_conjunto' %}active{% endif %}">
+        Kits / Conjuntos ({{ pend_summary.kit_groups }})
+      </a>
+      {% endif %}
+      {% if pend_summary.fora_calcas_groups > 0 or categoria_filter == 'fora_calcas' %}
+      <a href="/pendencias?status=ABERTA&categoria=fora_calcas" class="filter-chip {% if categoria_filter == 'fora_calcas' %}active{% endif %}">
+        Outros produtos ({{ pend_summary.fora_calcas_groups }})
+      </a>
+      {% endif %}
+      {% if pend_summary.full_groups > 0 or categoria_filter == 'full' %}
+      <a href="/pendencias?status=ABERTA&categoria=full" class="filter-chip {% if categoria_filter == 'full' %}active{% endif %}">
+        Estoque Full ({{ pend_summary.full_groups }})
+      </a>
+      {% endif %}
+      {% if pend_summary.actionable_other_count > 0 or categoria_filter == 'operacional' %}
+      <a href="/pendencias?status=ABERTA&categoria=operacional" class="filter-chip {% if categoria_filter == 'operacional' %}active{% endif %}">
+        Despacho / Devolução ({{ pend_summary.actionable_other_count }})
+      </a>
+      {% endif %}
+    </div>
+  </section>
+
+  {% if link_groups %}
+    {% for g in link_groups %}
+    <section class="card">
+      <div class="section-head mb-2">
+        <div class="inline-form">
+          <span class="badge badge-warn">ABERTA</span>
+          {% if g.category == "calca" %}
+          <span class="badge badge-info">Calça Legging</span>
+          {% elif g.category == "kit_conjunto" %}
+          <span class="badge badge-info">Kit / Conjunto</span>
+          {% elif g.category == "full" %}
+          <span class="badge badge-info">Estoque Full</span>
+          {% else %}
+          <span class="badge badge-muted">Outro produto</span>
+          {% endif %}
+          {% if g.count > 1 %}
+          <span class="badge badge-ok">{{ g.count }} vendas agrupadas</span>
+          {% endif %}
+          <strong>{{ g.titulo_anuncio_bruto or g.descricao }}</strong>
+        </div>
+        {% if g.latest_date %}
+        <span class="muted">Última: {{ g.latest_date | fmt_dt }}</span>
         {% endif %}
-        <strong>Pendência #{{ p.id }}</strong>
       </div>
-      <span class="muted">Criada em {{ p.created_at | fmt_dt }}</span>
-    </div>
 
-    <p class="mb-2"><strong>Descrição:</strong> {{ p.descricao }}</p>
+      <div class="muted pendencia-group-meta mb-2">
+        {% if g.numero_venda %}<span>Pedido: <strong>{{ g.numero_venda }}</strong> · </span>{% endif %}
+        {% if g.total_units %}<span>Unidades: <strong>{{ g.total_units }}</strong> · </span>{% endif %}
+        {% if g.canais %}<span>Canal: <strong>{{ g.canais | join(", ") }}</strong> · </span>{% endif %}
+        {% if g.anuncio_id %}<span>Anúncio: <code>{{ g.anuncio_id }}</code> · </span>{% endif %}
+        {% if g.variacao_bruta or g.variacao_normalizada %}<span>Variação: <code>{{ g.variacao_bruta or g.variacao_normalizada }}</code> · </span>{% endif %}
+        {% if g.sku_bruto %}<span>SKU: <code>{{ g.sku_bruto }}</code> · </span>{% endif %}
+        {% if g.codigo_ml_bruto %}<span>Código ML: <code>{{ g.codigo_ml_bruto }}</code></span>{% endif %}
+      </div>
 
-    <div class="muted mb-2">
-      {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
-      {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
-      {% if p.canal %}<span>Canal: <strong>{{ p.canal }}</strong> · </span>{% endif %}
-      {% if p.anuncio_id %}<span>Anúncio: <code>{{ p.anuncio_id }}</code> · </span>{% endif %}
-      {% if p.variacao_bruta or p.variacao_normalizada %}<span>Variação: <code>{{ p.variacao_bruta or p.variacao_normalizada }}</code> · </span>{% endif %}
-      {% if p.sku_bruto %}<span>SKU: <code>{{ p.sku_bruto }}</code> · </span>{% endif %}
-      {% if p.codigo_ml_bruto %}<span>Código ML: <code>{{ p.codigo_ml_bruto }}</code> · </span>{% endif %}
-      {% if p.titulo_anuncio_bruto %}<span>Título: {{ p.titulo_anuncio_bruto }} · </span>{% endif %}
-      {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a> · </span>{% endif %}
-      {% if p.status_ml_bruto %}<span>Status ML: <em>{{ p.status_ml_bruto }}</em></span>{% endif %}
-    </div>
-
-    {% if p.status == "ABERTA" %}
-      {% if p.tipo == "VINCULO_PRODUTO" %}
-      <form method="post" action="/pendencias/{{ p.id }}/vincular" class="grid-3 align-end">
+      <form method="post" action="/pendencias/{{ g.representative_id }}/vincular" class="grid-3 align-end">
         <div class="form-group mb-0">
-          <label for="prod_{{ p.id }}">Vincular à peça ou kit do catálogo</label>
-          <select id="prod_{{ p.id }}" name="produto_id">
+          <label for="prod_{{ g.representative_id }}">Vincular à peça ou kit do catálogo</label>
+          <select id="prod_{{ g.representative_id }}" name="produto_id">
             <option value="">— Selecione uma peça ou kit —</option>
             {% for opt in catalog_options %}
-            <option value="{{ opt.id }}">
-              {{ opt.nome }} ({{ opt.codigo_interno }}){% if opt.eh_kit %} [KIT]{% endif %}
+            {% set vc = opt.codigo_interno | visible_code %}
+            <option value="{{ opt.id }}" {% if g.suggested_product_id == opt.id %}selected{% endif %}>
+              {{ opt.nome }}{% if vc %} ({{ vc }}){% endif %}{% if opt.eh_kit %} [KIT]{% endif %}
             </option>
             {% endfor %}
           </select>
         </div>
         <div class="form-group mb-0">
-          <label for="fator_{{ p.id }}">Fator de quantidade (ex.: 2 para kit de 2)</label>
-          <input type="number" id="fator_{{ p.id }}" name="fator_quantidade" value="1" min="1">
+          <label for="fator_{{ g.representative_id }}">Fator de quantidade (ex.: 2 para kit de 2)</label>
+          <input type="number" id="fator_{{ g.representative_id }}" name="fator_quantidade" value="1" min="1">
         </div>
         <div class="inline-form">
           <button type="submit" name="acao" value="vincular" class="btn btn-primary">Vincular e reaplicar</button>
           <button type="submit" name="acao" value="fora_de_escopo" class="btn">Fora de escopo</button>
         </div>
       </form>
-      <div class="inline-form mt-2">
+
+      <div class="inline-form mt-2" style="justify-content: space-between; width: 100%;">
         <a href="/cadastros#novo-produto" class="muted">Precisa cadastrar uma peça nova ou kit antes? Ir para Cadastros</a>
+        {% if g.anuncio_id and g.listing_group_count > 1 %}
+        <form method="post" action="/pendencias/lote/fora-de-escopo">
+          <input type="hidden" name="anuncio_id" value="{{ g.anuncio_id }}">
+          <button type="submit" class="btn btn-sm">
+            Marcar anúncio {{ g.anuncio_id }} inteiro fora de escopo ({{ g.listing_group_count }} var. · {{ g.listing_total_rows }} vendas)
+          </button>
+        </form>
+        {% endif %}
+      </div>
+    </section>
+    {% endfor %}
+  {% endif %}
+
+  {% if actionable_other %}
+    {% for p in actionable_other %}
+    <section class="card">
+      <div class="section-head mb-2">
+        <div class="inline-form">
+          <span class="badge badge-warn">{{ p.status }}</span>
+          <span class="badge badge-info">{{ p.tipo | fmt_pendencia_tipo }}</span>
+          {% if p.origem_relatorio %}
+          <span class="badge badge-muted">{{ p.origem_relatorio }}</span>
+          {% endif %}
+          <strong>Pendência #{{ p.id }}</strong>
+        </div>
+        <span class="muted">Criada em {{ p.created_at | fmt_dt }}</span>
       </div>
 
-      {% elif p.tipo == "CONFIRMACAO_DESPACHO" %}
+      <p class="mb-2"><strong>Descrição:</strong> {{ p.descricao }}</p>
+
+      <div class="muted mb-2">
+        {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
+        {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
+        {% if p.canal %}<span>Canal: <strong>{{ p.canal }}</strong> · </span>{% endif %}
+        {% if p.data_venda %}<span>Venda em: {{ p.data_venda | fmt_dt }} · </span>{% endif %}
+        {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a> · </span>{% endif %}
+        {% if p.status_ml_bruto %}<span>Status ML: <em>{{ p.status_ml_bruto }}</em></span>{% endif %}
+      </div>
+
+      {% if p.tipo == "CONFIRMACAO_DESPACHO" %}
       <form method="post" action="/pendencias/{{ p.id }}/despacho" class="grid-3 align-end">
         <div class="form-group mb-0">
           <label for="dt_desp_{{ p.id }}">Data/hora do despacho</label>
@@ -136,12 +241,75 @@
         <input type="text" name="motivo" placeholder="Motivo opcional para ignorar" class="compact-input-lg">
         <button type="submit" class="btn btn-sm">Ignorar pendência</button>
       </form>
-    {% endif %}
+    </section>
+    {% endfor %}
+  {% endif %}
+
+  {% if not link_groups and not actionable_other %}
+  <section class="card">
+    <p class="muted mb-0">Nenhuma pendência acionável neste filtro.</p>
   </section>
-  {% endfor %}
+  {% endif %}
+
+  {% if historical_notices %}
+  <details class="card disclosure" id="pendencias-historicas" data-disclosure>
+    <summary>Avisos históricos anteriores à abertura ({{ historical_notices|length }}) — não alteram seu estoque atual</summary>
+    <div class="disclosure-body">
+      <div class="inline-form mb-3">
+        <form method="post" action="/pendencias/lote/ignorar-historicos">
+          <button type="submit" class="btn btn-sm btn-primary">Arquivar todos os avisos históricos ({{ historical_notices|length }})</button>
+        </form>
+      </div>
+      {% for p in historical_notices[:50] %}
+      <div class="pt-2 mb-2">
+        <strong>#{{ p.id }}</strong> · Pedido <strong>{{ p.numero_venda or "—" }}</strong>
+        {% if p.data_venda %} · {{ p.data_venda | fmt_dt }}{% endif %}
+        <div class="muted">{{ p.descricao }}</div>
+      </div>
+      {% endfor %}
+      {% if historical_notices|length > 50 %}
+      <p class="muted mb-0">Mostrando 50 de {{ historical_notices|length }} avisos antigos.</p>
+      {% endif %}
+    </div>
+  </details>
+  {% endif %}
+
 {% else %}
-<section class="card">
-  <p class="muted mb-0">Nenhuma pendência encontrada neste filtro.</p>
-</section>
+  {% if pendencias %}
+    {% if pendencias_truncated %}
+    <div class="alert alert-info">Exibindo os 200 registros mais recentes de {{ pendencias_total_items }}.</div>
+    {% endif %}
+    {% for p in pendencias %}
+    <section class="card">
+      <div class="section-head mb-2">
+        <div class="inline-form">
+          <span class="badge {% if p.status == 'RESOLVIDA' %}badge-ok{% else %}badge-muted{% endif %}">
+            {{ p.status }}
+          </span>
+          <span class="badge badge-info">{{ p.tipo | fmt_pendencia_tipo }}</span>
+          {% if p.origem_relatorio %}
+          <span class="badge badge-muted">{{ p.origem_relatorio }}</span>
+          {% endif %}
+          <strong>Pendência #{{ p.id }}</strong>
+        </div>
+        <span class="muted">Criada em {{ p.created_at | fmt_dt }}</span>
+      </div>
+      <p class="mb-2"><strong>Descrição:</strong> {{ p.descricao }}</p>
+      <div class="muted mb-0">
+        {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
+        {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
+        {% if p.anuncio_id %}<span>Anúncio: <code>{{ p.anuncio_id }}</code> · </span>{% endif %}
+        {% if p.variacao_bruta or p.variacao_normalizada %}<span>Variação: <code>{{ p.variacao_bruta or p.variacao_normalizada }}</code> · </span>{% endif %}
+        {% if p.sku_bruto %}<span>SKU: <code>{{ p.sku_bruto }}</code> · </span>{% endif %}
+        {% if p.codigo_ml_bruto %}<span>Código ML: <code>{{ p.codigo_ml_bruto }}</code> · </span>{% endif %}
+        {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a></span>{% endif %}
+      </div>
+    </section>
+    {% endfor %}
+  {% else %}
+    <section class="card">
+      <p class="muted mb-0">Nenhuma pendência encontrada neste filtro.</p>
+    </section>
+  {% endif %}
 {% endif %}
 {% endblock %}

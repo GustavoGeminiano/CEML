@@ -1,15 +1,38 @@
 const activeList = document.getElementById("contagem-ativos-lista");
 const activeEmpty = document.getElementById("contagem-ativos-vazio");
+const filterEmpty = document.getElementById("contagem-filtro-vazio");
+const gridContainer = document.getElementById("contagem-grade");
 const inactiveGroup = document.getElementById("produtos-inativos-grupo");
 const inactiveList = document.getElementById("produtos-inativos-lista");
 const inactiveCount = document.getElementById("produtos-inativos-qtd");
 const batchBar = document.getElementById("contagem-lote-barra");
 const batchStatus = document.getElementById("contagem-lote-status");
 const batchButton = document.getElementById("salvar-todas-contagens");
+const searchInput = document.getElementById("contagem-busca");
 
 const rowControllers = [];
 const rowById = new Map();
+const gridById = new Map();
 let batchBusy = false;
+let activeColorFilter = "";
+let activeSizeFilter = "";
+let currentCountView = "lista";
+
+function foldText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function stepInputValue(input, step) {
+  if (!input || input.disabled) return;
+  if (!input.value && step < 0) return;
+  const count = /^-?\d+$/.test(input.value) ? Number(input.value) : 0;
+  input.value = Math.min(2147483647, Math.max(0, count + step));
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
 
 function insertOrdered(container, row) {
   if (!container) return;
@@ -34,6 +57,7 @@ function syncContainers() {
     inactiveGroup.hidden = count === 0;
     if (count === 0) inactiveGroup.open = false;
   }
+  applyCountFilters();
 }
 
 function formatBatchSummary(saved, conflicts, errors) {
@@ -78,16 +102,30 @@ function refreshBatchBar(keepStatusMessage = false) {
   }
 }
 
+document.querySelectorAll("[data-grid-produto-id]").forEach((cell) => {
+  const pid = String(cell.dataset.gridProdutoId || "");
+  const gridInput = cell.querySelector("[data-grid-input]");
+  const gridMeta = cell.querySelector("[data-grid-meta]");
+  const gridButtons = [...cell.querySelectorAll("[data-grid-step]")];
+  if (!pid || !gridInput) return;
+
+  gridButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      stepInputValue(gridInput, Number(btn.dataset.gridStep));
+    });
+  });
+
+  gridById.set(pid, { cell, input: gridInput, meta: gridMeta, buttons: gridButtons });
+});
+
 document.querySelectorAll(".count-stepper").forEach((stepper) => {
+  if (stepper.closest("[data-grid-produto-id]")) return;
   const input = stepper.querySelector("input");
   stepper.querySelectorAll("[data-count-step]").forEach((button) => {
     button.addEventListener("click", () => {
-      if (input.disabled || button.disabled) return;
-      const step = Number(button.dataset.countStep);
-      if (!input.value && step < 0) return;
-      const count = /^-?\d+$/.test(input.value) ? Number(input.value) : 0;
-      input.value = Math.min(2147483647, Math.max(0, count + step));
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+      if (button.disabled) return;
+      stepInputValue(input, Number(button.dataset.countStep));
     });
   });
 });
@@ -101,6 +139,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
   const badge = form.querySelector(".count-inactive-badge");
   const pieceName = form.querySelector(".count-piece strong")?.textContent?.trim() || "peça";
   const produtoId = form.dataset.produtoId;
+  const gridRef = produtoId ? gridById.get(String(produtoId)) : null;
 
   let pendingPayload = null;
   let busy = false;
@@ -111,12 +150,29 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     !isInactive() &&
     (Boolean(pendingPayload) || input.value.trim() !== (form.dataset.savedValue ?? ""));
 
+  const syncGridVisuals = (metaText = null, isError = false) => {
+    if (!gridRef) return;
+    const inactive = isInactive();
+    const lockCount = busy || batchBusy || inactive || Boolean(pendingPayload);
+    gridRef.cell.classList.toggle("matrix-count-cell-inactive", inactive);
+    if (gridRef.input.value !== input.value) {
+      gridRef.input.value = input.value;
+    }
+    gridRef.input.disabled = lockCount;
+    gridRef.buttons.forEach((btn) => { btn.disabled = lockCount; });
+    if (metaText !== null && gridRef.meta) {
+      gridRef.meta.textContent = metaText;
+      gridRef.meta.classList.toggle("count-error", Boolean(isError));
+    }
+  };
+
   const syncDisabled = () => {
     const lockCount = busy || batchBusy || isInactive() || Boolean(pendingPayload);
     input.disabled = lockCount;
     stepButtons.forEach((btn) => { btn.disabled = lockCount; });
     if (save) save.disabled = busy || batchBusy || isInactive();
     if (toggleBtn) toggleBtn.disabled = busy || batchBusy;
+    syncGridVisuals();
   };
 
   const setBusy = (flag) => {
@@ -142,6 +198,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     }
     insertOrdered(inactive ? inactiveList : activeList, form);
     syncContainers();
+    syncGridVisuals(inactive ? "Inativa" : "");
   };
 
   const applySaveResult = (ok, state, statusCode) => {
@@ -155,8 +212,11 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     }
     if (statusCode === 409) {
       feedback.textContent = `Saldo mudou para ${state.quantity ?? "N/A"}. Confira antes de salvar novamente.`;
+      syncGridVisuals(`Conflito (${state.quantity ?? "N/A"})`, true);
     } else {
-      feedback.textContent = ok ? "Contagem salva." : (state.message || "Não foi possível salvar.");
+      const msg = ok ? "Contagem salva." : (state.message || "Não foi possível salvar.");
+      feedback.textContent = msg;
+      syncGridVisuals(ok ? "Salvo" : msg, !ok);
     }
     feedback.classList.toggle("count-error", !ok);
   };
@@ -170,8 +230,10 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
       form.dataset.savedValue = committed;
       if (item.status === "ok") input.value = committed;
     }
-    feedback.textContent = item.message || (item.status === "ok" ? "Contagem salva." : "Erro ao salvar.");
+    const msg = item.message || (item.status === "ok" ? "Contagem salva." : "Erro ao salvar.");
+    feedback.textContent = msg;
     feedback.classList.toggle("count-error", item.status !== "ok");
+    syncGridVisuals(item.status === "ok" ? "Salvo" : msg, item.status !== "ok");
   };
 
   if (toggleBtn) {
@@ -185,14 +247,28 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     if (input.value.trim() === (form.dataset.savedValue ?? "") && !pendingPayload) {
       feedback.textContent = "";
       feedback.classList.remove("count-error");
+      syncGridVisuals("", false);
     } else {
       feedback.textContent = "Alteração pendente.";
       feedback.classList.remove("count-error");
+      syncGridVisuals("Alterado", false);
     }
     refreshBatchBar();
   };
   input.addEventListener("input", handleInputChange);
   input.addEventListener("change", handleInputChange);
+
+  if (gridRef) {
+    const pushGridToRow = () => {
+      if (input.disabled) return;
+      if (input.value !== gridRef.input.value) {
+        input.value = gridRef.input.value;
+      }
+      handleInputChange();
+    };
+    gridRef.input.addEventListener("input", pushGridToRow);
+    gridRef.input.addEventListener("change", pushGridToRow);
+  }
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -242,6 +318,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     if (!pendingPayload && !/^\d+$/.test(input.value.trim())) {
       feedback.textContent = "Informe uma quantidade inteira a partir de zero.";
       feedback.classList.add("count-error");
+      syncGridVisuals("Número inválido", true);
       return;
     }
     pendingPayload ??= {
@@ -252,6 +329,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     setBusy(true);
     feedback.textContent = "Salvando…";
     feedback.classList.remove("count-error");
+    syncGridVisuals("Salvando…", false);
     refreshBatchBar(true);
     try {
       const response = await fetch(form.action, {
@@ -264,6 +342,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     } catch {
       feedback.textContent = "Sem confirmação. Clique em Salvar para reenviar a mesma contagem.";
       feedback.classList.add("count-error");
+      syncGridVisuals("Sem confirmação", true);
     } finally {
       setBusy(false);
       refreshBatchBar();
@@ -281,6 +360,7 @@ document.querySelectorAll("[data-count-row]").forEach((form) => {
     hasPending: () => Boolean(pendingPayload),
     setBusy,
     syncDisabled,
+    syncGridVisuals,
     prepareBatchItem: () => {
       pendingPayload ??= {
         quantidade: input.value.trim(),
@@ -323,6 +403,7 @@ if (batchButton && batchBar) {
     for (const ctrl of invalidRows) {
       ctrl.feedback.textContent = "Informe uma quantidade inteira a partir de zero.";
       ctrl.feedback.classList.add("count-error");
+      ctrl.syncGridVisuals("Número inválido", true);
     }
 
     if (validRows.length === 0) {
@@ -340,6 +421,7 @@ if (batchButton && batchBar) {
       ctrl.setBusy(true);
       ctrl.feedback.textContent = "Salvando…";
       ctrl.feedback.classList.remove("count-error");
+      ctrl.syncGridVisuals("Salvando…", false);
       return ctrl.prepareBatchItem();
     });
     if (batchStatus) {
@@ -366,8 +448,10 @@ if (batchButton && batchBar) {
       if (!response.ok) {
         validRows.forEach((ctrl) => {
           ctrl.clearPending();
-          ctrl.feedback.textContent = data.message || "Não foi possível salvar as alterações.";
+          const errMsg = data.message || "Não foi possível salvar as alterações.";
+          ctrl.feedback.textContent = errMsg;
           ctrl.feedback.classList.add("count-error");
+          ctrl.syncGridVisuals(errMsg, true);
         });
         if (batchStatus) {
           batchStatus.textContent = data.message || "Não foi possível salvar as alterações.";
@@ -401,6 +485,7 @@ if (batchButton && batchBar) {
       validRows.forEach((ctrl) => {
         ctrl.feedback.textContent = "Sem confirmação. Clique em Salvar para reenviar.";
         ctrl.feedback.classList.add("count-error");
+        ctrl.syncGridVisuals("Sem confirmação", true);
       });
       if (batchStatus) {
         batchStatus.textContent = "Sem confirmação ao enviar em lote. Clique novamente para reenviar com segurança.";
@@ -415,6 +500,100 @@ if (batchButton && batchBar) {
     }
   });
 }
+
+function matchesFilter(el) {
+  const q = foldText(searchInput?.value || "");
+  const cor = foldText(el.dataset.cor || "");
+  const tam = String(el.dataset.tamanho || "").trim().toUpperCase();
+  const hay = foldText(el.dataset.filterText || el.textContent);
+  if (q && !hay.includes(q)) return false;
+  if (activeColorFilter && cor !== activeColorFilter) return false;
+  if (activeSizeFilter && tam !== activeSizeFilter) return false;
+  return true;
+}
+
+function applyCountFilters() {
+  let visibleCount = 0;
+  let totalCount = 0;
+
+  if (activeList) {
+    const activeForms = [...activeList.querySelectorAll("form[data-count-row]")];
+    totalCount = activeForms.length;
+    activeForms.forEach((row) => {
+      const visible = matchesFilter(row);
+      row.hidden = !visible;
+      if (visible) visibleCount += 1;
+    });
+  } else {
+    const openingRows = [...document.querySelectorAll("#abertura [data-filter-row]")];
+    totalCount = openingRows.length;
+    openingRows.forEach((row) => {
+      const visible = matchesFilter(row);
+      row.hidden = !visible;
+      if (visible) visibleCount += 1;
+    });
+  }
+
+  if (gridContainer) {
+    gridContainer.querySelectorAll("[data-grid-produto-id]").forEach((cell) => {
+      const pid = String(cell.dataset.gridProdutoId || "");
+      const ctrl = rowById.get(pid);
+      const isInactive = Boolean(ctrl && ctrl.isInactive());
+      const visible = !isInactive && matchesFilter(cell);
+      cell.hidden = !visible;
+    });
+    gridContainer.querySelectorAll(".matrix-row").forEach((tr) => {
+      const hasVisible = [...tr.querySelectorAll("[data-grid-produto-id]")].some((c) => !c.hidden);
+      tr.hidden = !hasVisible;
+    });
+    const outrosWrap = document.getElementById("contagem-grade-outros");
+    if (outrosWrap) {
+      const hasOutros = [...outrosWrap.querySelectorAll("[data-grid-produto-id]")].some((c) => !c.hidden);
+      outrosWrap.hidden = !hasOutros;
+    }
+  }
+
+  if (activeList) activeList.hidden = currentCountView === "grade" && Boolean(gridContainer);
+  if (gridContainer) gridContainer.hidden = currentCountView !== "grade";
+
+  if (filterEmpty) {
+    filterEmpty.hidden = !(totalCount > 0 && visibleCount === 0);
+  }
+}
+
+if (searchInput) {
+  searchInput.addEventListener("input", applyCountFilters);
+  searchInput.addEventListener("search", applyCountFilters);
+}
+
+document.querySelectorAll("[data-contagem-cor]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeColorFilter = foldText(btn.dataset.contagemCor || "");
+    document.querySelectorAll("[data-contagem-cor]").forEach((other) => {
+      other.classList.toggle("active", other === btn);
+    });
+    applyCountFilters();
+  });
+});
+
+document.querySelectorAll("[data-contagem-tam]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeSizeFilter = String(btn.dataset.contagemTam || "").trim().toUpperCase();
+    document.querySelectorAll("[data-contagem-tam]").forEach((other) => {
+      other.classList.toggle("active", other === btn);
+    });
+    applyCountFilters();
+  });
+});
+
+document.querySelectorAll('input[name="contagem_visao"]').forEach((radio) => {
+  radio.addEventListener("change", () => {
+    if (radio.checked) {
+      currentCountView = radio.value;
+      applyCountFilters();
+    }
+  });
+});
 
 syncContainers();
 refreshBatchBar();

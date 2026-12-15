@@ -1,4 +1,99 @@
-{% if rows %}
+{% if visao == "grade" %}
+  {% if matrix.color_rows %}
+  <div class="matrix-wrap">
+    <table class="matrix-table">
+      <thead>
+        <tr>
+          <th>Cor</th>
+          {% for size in matrix.sizes %}
+          <th class="num">{{ size }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in matrix.color_rows %}
+        <tr>
+          <th scope="row" class="matrix-color-head">{{ row.color }}</th>
+          {% for size in matrix.sizes %}
+          {% set cell_items = row.cells.get(size, []) %}
+          <td class="matrix-cell">
+            {% if cell_items %}
+              {% for item in cell_items %}
+              {% set prod = item.product %}
+              {% set bal = item.balance %}
+              {% set has_count = item.count_state.quantity is not none %}
+              <a href="/produtos/{{ prod.id }}"
+                 class="matrix-chip{% if has_count and bal.disponivel <= 0 %} matrix-chip-low{% endif %}{% if bal.alerta_estoque_negativo %} matrix-chip-alert{% endif %}"
+                 title="{{ prod.nome }}">
+                {% if cell_items|length > 1 %}
+                <span class="matrix-chip-title">{{ prod.nome }}</span>
+                {% endif %}
+                <span class="matrix-chip-nums">
+                  <span>Casa: <strong>{{ bal.disponivel if has_count else "N/A" }}</strong></span>
+                  <span>Full: <strong>{{ item.full_aptas_venda if item.full_aptas_venda is not none else "—" }}</strong></span>
+                </span>
+                {% if item.group_members %}
+                <span class="matrix-chip-meta">Grupo · {{ item.group_members|length }} anúncios</span>
+                {% endif %}
+              </a>
+              {% endfor %}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if matrix.unclassified %}
+  <div class="mt-3">
+    <h3>Outras peças sem cor ou tamanho definidos ({{ matrix.unclassified|length }})</h3>
+    <div class="table-wrap">
+      <table class="responsive-table">
+        <thead>
+          <tr>
+            <th>Peça</th>
+            <th class="num">Em Casa (Disponível)</th>
+            <th class="num">No Full</th>
+            <th>Detalhes</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in matrix.unclassified %}
+          {% set prod = item.product %}
+          {% set bal = item.balance %}
+          <tr>
+            <td class="cell-primary" data-label="Peça">
+              <a href="/produtos/{{ prod.id }}"><strong>{{ prod.nome }}</strong></a>
+            </td>
+            <td class="num" data-label="Em Casa (Disponível)">
+              {{ bal.disponivel if item.count_state.quantity is not none else "N/A" }}
+            </td>
+            <td class="num" data-label="No Full">
+              {{ item.full_aptas_venda if item.full_aptas_venda is not none else "—" }}
+            </td>
+            <td data-label="Detalhes">
+              <a href="/produtos/{{ prod.id }}" class="btn btn-sm">Abrir</a>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if not matrix.color_rows and not matrix.unclassified %}
+  <div class="alert alert-info mb-0">
+    Nenhuma peça encontrada{% if query %} para “<strong>{{ query }}</strong>”{% endif %}.
+    <a href="/cadastros">Ver ou cadastrar peças</a>.
+  </div>
+  {% endif %}
+{% elif rows %}
 <div class="table-wrap">
   <table class="responsive-table">
     <thead>
@@ -15,6 +110,7 @@
       {% for item in rows %}
       {% set prod = item.product %}
       {% set bal = item.balance %}
+      {% set vc = prod.codigo_interno | visible_code %}
       <tr class="{% if bal.alerta_estoque_negativo %}row-alert{% endif %}">
         <td class="cell-primary" data-label="Peça">
           <a href="/produtos/{{ prod.id }}"><strong>{{ prod.nome }}</strong></a>
@@ -22,9 +118,9 @@
           <span class="badge badge-info">Grupo · {{ item.group_members|length }} anúncios</span>
           {% endif %}
           <div class="muted">
-            {% if prod.cor %}{{ prod.cor }}{% endif %}
+            {% if prod.cor %}{{ prod.cor | fmt_color }}{% endif %}
             {% if prod.tamanho %}{% if prod.cor %} · {% endif %}{{ prod.tamanho }}{% endif %}
-            {% if prod.cor or prod.tamanho %} · {% endif %}{{ prod.codigo_interno }}
+            {% if vc %}{% if prod.cor or prod.tamanho %} · {% endif %}{{ vc }}{% endif %}
           </div>
         </td>
 

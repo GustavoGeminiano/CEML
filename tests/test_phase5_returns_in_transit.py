@@ -585,12 +585,19 @@ def test_web_ui_returns_htmx_detail_xlsx_and_backup_validation(tmp_path: Path) -
     assert "Devoluções em Trânsito" in home.text
     assert f'hx-get="/estoque/{preto_m_id}/devolucoes"' in home.text
 
-    # 2. HTMX panel shows "Já chegou", "Chegou certo", "Chegou com avaria" without raw codes
+    # 2. HTMX panel shows compact split "Já chegou" -> Qty / Certo / Avariado without extra inputs/help text
     panel = client.get(f"/estoque/{preto_m_id}/devolucoes")
     assert panel.status_code == 200
     assert "Já chegou" in panel.text
+    assert "return-arrival-split" in panel.text
+    assert ">Certo<" in panel.text
+    assert ">Avariado<" in panel.text
+    assert 'name="quantidade"' in panel.text
     assert "Chegou certo" in panel.text
     assert "Chegou com avaria" in panel.text
+    assert "Chegou certo soma no Disponível em Casa" not in panel.text
+    assert 'name="ocorrido_em"' not in panel.text
+    assert 'name="motivo"' not in panel.text
     assert "ORD-WEB-RET" in panel.text
     assert "(VENDA_OK)" not in panel.text
     assert "(AVARIADA)" not in panel.text
@@ -605,11 +612,11 @@ def test_web_ui_returns_htmx_detail_xlsx_and_backup_validation(tmp_path: Path) -
     assert "Escolha se a peça chegou certa ou chegou com avaria." in bad.text
     assert "<!DOCTYPE html>" not in bad.text
 
-    # 4. Confirm 1 as Chegou certo via HTMX -> OOB swap updates stock table (+1 disponivel)
+    # 4. Confirm 1 as Chegou certo via HTMX (omitting ocorrido_em and motivo) -> OOB swap updates stock table
     ok_resp = client.post(
         f"/estoque/{preto_m_id}/devolucoes/{item.id}/receber",
         headers={"HX-Request": "true"},
-        data={"quantidade": "1", "tipo_retorno": "VENDA_OK", "ocorrido_em": "2026-12-09T11:00"},
+        data={"quantidade": "1", "tipo_retorno": "VENDA_OK"},
     )
     assert ok_resp.status_code == 200
     assert 'hx-swap-oob="innerHTML"' in ok_resp.text
@@ -628,11 +635,17 @@ def test_web_ui_returns_htmx_detail_xlsx_and_backup_validation(tmp_path: Path) -
     ret_col = headers.index("Devoluções em Trânsito") + 1
     assert ws.cell(row=5, column=ret_col).value == 1
 
-    # 6. Product detail page renders returns in transit & "Já chegou"
+    # 6. Product detail page renders compact split return controls without date/obs/help clutter
     detail = client.get(f"/produtos/{preto_m_id}")
     assert detail.status_code == 200
     assert "Devoluções em trânsito (em casa)" in detail.text
     assert "Já chegou" in detail.text
+    assert "return-arrival-split" in detail.text
+    assert ">Certo<" in detail.text
+    assert ">Avariado<" in detail.text
+    assert "Chegou certo soma no Disponível em Casa" not in detail.text
+    assert 'name="ocorrido_em"' not in detail.text
+    assert 'name="motivo"' not in detail.text
 
     # 7. Backup restore validation compares devolucoes_em_transito before closing
     bkp = BackupService(db_path, primary_backup_dir=backup_dir)

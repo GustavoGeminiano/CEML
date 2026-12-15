@@ -18,41 +18,68 @@
 
   <hr class="sheet-divider">
 
-  <details class="inline-disclosure" id="chart-options" data-disclosure><summary>Filtrar período e produtos · {{ start }} a {{ end }}</summary><div class="disclosure-body">
   <form method="get" action="/graficos" id="chart-filters" data-today="{{ today }}">
-    <div class="chart-filter-grid">
-      <div class="form-group mb-0">
+    <div class="chart-shortcuts-bar">
+      <div class="inline-form">
+        <span class="filter-chips-label">Período rápido:</span>
+        {% for days, label in [(7, "7 dias"), (30, "30 dias"), (90, "90 dias"), (365, "12 meses")] %}
+        <button class="btn btn-sm chart-shortcut" type="button" data-days="{{ days }}">{{ label }}</button>
+        {% endfor %}
+      </div>
+      <div class="chart-date-inputs">
         <label for="chart-start">De</label>
         <input id="chart-start" type="date" name="start" value="{{ start }}" required>
-      </div>
-      <div class="form-group mb-0">
         <label for="chart-end">Até</label>
         <input id="chart-end" type="date" name="end" value="{{ end }}" required>
-      </div>
-      <div class="form-group mb-0 chart-filter-products">
-        <label for="chart-products">Produtos</label>
-        <select id="chart-products" name="product_ids" multiple size="4">
-          {% for product in chart_data.products %}
-          <option value="{{ product.id }}"{% if product.id in selected_ids %} selected{% endif %}>{{ product.name }} · {{ product.code }}</option>
-          {% endfor %}
-        </select>
-        <small class="muted">{{ selected_ids | length }} selecionado(s). Sem seleção, inclui todos.</small>
+        <button class="btn btn-primary btn-sm" type="submit">Aplicar</button>
       </div>
     </div>
 
-    <div class="chart-actions">
-      <div class="inline-form">
-        {% for days in [7, 30, 90] %}
-        <button class="btn btn-sm chart-shortcut" type="button" data-days="{{ days }}">{{ days }} dias</button>
-        {% endfor %}
-        <button class="btn btn-sm" id="chart-all" type="button">Todos os produtos</button>
+    <details class="inline-disclosure" id="chart-options" data-disclosure {% if selected_ids %}open{% endif %}>
+      <summary>
+        Filtrar por peças
+        {% if selected_ids %}
+        · {{ selected_ids | length }} selecionada(s)
+        {% else %}
+        · Todas as peças
+        {% endif %}
+      </summary>
+      <div class="disclosure-body">
+        <div class="group-picker-header">
+          <div class="form-group mb-0" style="flex: 1 1 240px;">
+            <label for="chart-product-search">Filtrar peça por nome, cor ou tamanho…</label>
+            <input id="chart-product-search" type="search" placeholder="Digite nome, cor ou tamanho…">
+          </div>
+          <span class="badge badge-info" id="chart-selected-count">
+            {{ selected_ids | length ~ " selecionada(s)" if selected_ids else "Todas as peças" }}
+          </span>
+        </div>
+
+        <div class="chart-product-picker mt-2" id="chart-products-list">
+          {% for product in chart_data.products %}
+          {% set vc = product.code | visible_code %}
+          <label class="chart-product-item" data-product-filter="{{ (product.name ~ ' ' ~ product.code)|lower }}">
+            <input type="checkbox" name="product_ids" value="{{ product.id }}"{% if product.id in selected_ids %} checked{% endif %}>
+            <span>
+              <strong>{{ product.name }}</strong>
+              {% if vc %}<span class="muted"> · {{ vc }}</span>{% endif %}
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+
+        <div class="chart-actions mt-2">
+          <div class="inline-form">
+            <button class="btn btn-sm" id="chart-select-visible" type="button">Selecionar visíveis</button>
+            <button class="btn btn-sm" id="chart-all" type="button">Todos os produtos</button>
+          </div>
+          <div class="inline-form">
+            <button class="btn btn-primary" type="submit">Aplicar filtro de peças</button>
+          </div>
+        </div>
       </div>
-      <div class="inline-form">
-        <button class="btn btn-primary" type="submit">Aplicar</button>
-      </div>
-    </div>
+    </details>
   </form>
-  </div></details>
 </section>
 
 {% if chart_data.points %}
@@ -125,9 +152,10 @@
       </thead>
       <tbody id="chart-ranking">
         {% for product in chart_data.ranking %}
+        {% set vc = product.code | visible_code %}
         <tr data-units="{{ product.units }}" data-gross="{{ product.gross_cents if product.gross_cents is not none else -1 }}">
           <td class="cell-primary" data-label="Produto">
-            <strong>{{ product.name }}</strong> <span class="muted">· {{ product.code }}</span>
+            <strong>{{ product.name }}</strong>{% if vc %} <span class="muted">· {{ vc }}</span>{% endif %}
             <meter class="chart-ranking-bar" min="0" max="1" value="0" aria-hidden="true" hidden></meter>
           </td>
           <td class="num" data-label="Unidades"><strong>{{ product.units }}</strong></td>

@@ -58,6 +58,105 @@
   </div></details>
 </section>
 
+{% if pending_group_suggestions and pending_group_suggestions.suggestions %}
+<section class="alert alert-info" id="estoque-sugestoes-grupos" role="status">
+  <div class="section-head">
+    <div>
+      <strong>Agrupamento disponível:</strong>
+      {{ pending_group_suggestions.suggestions|length }} grupo(s) de calças com mesma cor e tamanho
+      ({{ pending_group_suggestions.total_members }} anúncio(s)).
+      {% if pending_group_suggestions.has_multiple_counts %}
+      <span class="muted">Inclui grupo(s) com mais de uma peça já contada — revise o saldo após unir.</span>
+      {% endif %}
+    </div>
+    <div class="toolbar-actions">
+      <form method="post" action="/grupos/sugestoes/aplicar">
+        <input type="hidden" name="mode" value="pending">
+        <input type="hidden" name="redirect_to" value="/estoque">
+        <button type="submit" class="btn btn-sm btn-primary">Agrupar agora</button>
+      </form>
+      <a href="/grupos" class="btn btn-sm">Revisar em Grupos</a>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if today_summary %}
+<section class="today-actions-grid" aria-label="O que fazer hoje">
+  <article class="today-action-card">
+    <span class="today-action-label">Abastecer Full</span>
+    <strong class="today-action-value">
+      {% if today_summary.enviar_full_units > 0 %}
+        Enviar {{ today_summary.enviar_full_units }} peça(s)
+      {% else %}
+        Full coberto hoje
+      {% endif %}
+    </strong>
+    <span class="muted">
+      {% if today_summary.enviar_full_skus > 0 %}
+        {{ today_summary.enviar_full_skus }} peça(s)/grupo(s) com sugestão de envio
+        {% if today_summary.risco_full_count %}
+        · <span class="badge badge-danger">{{ today_summary.risco_full_count }} com risco de acabar</span>
+        {% endif %}
+      {% else %}
+        Nenhuma peça precisando de envio imediato.
+      {% endif %}
+    </span>
+    <div class="today-action-foot">
+      <a href="/reposicao" class="btn btn-sm btn-primary">Ver plano</a>
+    </div>
+  </article>
+
+  <article class="today-action-card">
+    <span class="today-action-label">Repor com fornecedor</span>
+    <strong class="today-action-value">
+      {% if today_summary.comprar_units > 0 %}
+        Comprar {{ today_summary.comprar_units }} peça(s)
+      {% else %}
+        Sem compras urgentes
+      {% endif %}
+    </strong>
+    <span class="muted">
+      {% if today_summary.comprar_skus > 0 %}
+        {{ today_summary.comprar_skus }} peça(s)/grupo(s) considerando Casa + Full + trânsito.
+      {% else %}
+        Estoque da rede suficiente no prazo atual.
+      {% endif %}
+    </span>
+    <div class="today-action-foot">
+      <a href="/reposicao#comprar-fornecedor" class="btn btn-sm">Ver compras</a>
+    </div>
+  </article>
+
+  <article class="today-action-card">
+    <span class="today-action-label">Conferir hoje</span>
+    <strong class="today-action-value">
+      {% if today_summary.devolucoes_transito > 0 %}
+        {{ today_summary.devolucoes_transito }} devolução(ões)
+      {% elif today_summary.actionable_pendencias > 0 %}
+        {{ today_summary.actionable_pendencias }} pendência(s)
+      {% elif today_summary.uncounted_count > 0 %}
+        {{ today_summary.uncounted_count }} sem contagem
+      {% else %}
+        Tudo em dia
+      {% endif %}
+    </strong>
+    <span class="muted">
+      {{ today_summary.devolucoes_transito }} devolução(ões) chegando ·
+      {{ today_summary.actionable_pendencias }} decisão(ões) pendente(s) ·
+      {{ today_summary.uncounted_count }} em N/A
+    </span>
+    <div class="today-action-foot">
+      {% if today_summary.actionable_pendencias > 0 %}
+      <a href="/pendencias" class="btn btn-sm">Abrir pendências</a>
+      {% else %}
+      <a href="/contagem" class="btn btn-sm">Conferir estoque</a>
+      {% endif %}
+    </div>
+  </article>
+</section>
+{% endif %}
+
 {% if ml_status.last_sync_status == 'erro' and ml_status.last_sync_error %}
 <div class="alert alert-error" role="alert">
   <strong>Erro na última sincronização do Mercado Livre:</strong> {{ ml_status.last_sync_error }}
@@ -115,27 +214,80 @@
 <div id="devolucoes-painel"></div>
 
 <section class="card">
-  <form method="get" action="/estoque" class="search-bar">
-    <div class="search-input-wrap">
-      <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="8"></circle>
-        <path d="m21 21-4.3-4.3"></path>
-      </svg>
-      <input
-        type="text"
-        name="q"
-        value="{{ query }}"
-        placeholder="Buscar calça por modelo, cor, tamanho ou código…"
-        aria-label="Buscar peça por modelo, cor ou tamanho"
-        hx-get="/estoque/tabela"
-        hx-trigger="input changed delay:200ms, search"
-        hx-target="#estoque-tabela-container"
-        hx-include="this"
-      >
+  <form method="get" action="/estoque" id="estoque-filtros">
+    <div class="search-bar">
+      <div class="search-input-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input
+          type="text"
+          name="q"
+          value="{{ query }}"
+          placeholder="Buscar calça por modelo, cor, tamanho ou código…"
+          aria-label="Buscar peça por modelo, cor ou tamanho"
+          hx-get="/estoque/tabela"
+          hx-trigger="input changed delay:200ms, search"
+          hx-target="#estoque-tabela-container"
+          hx-include="#estoque-filtros"
+        >
+      </div>
+      <div class="segmented-group" role="radiogroup" aria-label="Formato de visualização">
+        <label class="seg-option">
+          <input type="radio" name="visao" value="lista" {% if visao != 'grade' %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>Lista</span>
+        </label>
+        <label class="seg-option">
+          <input type="radio" name="visao" value="grade" {% if visao == 'grade' %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>Grade (Cor × Tamanho)</span>
+        </label>
+      </div>
+      <button type="submit" class="btn">Buscar</button>
+      {% if query or cor or tamanho %}
+      <a href="/estoque" class="btn">Limpar</a>
+      {% endif %}
     </div>
-    <button type="submit" class="btn">Buscar</button>
-    {% if query %}
-    <a href="/estoque" class="btn">Limpar</a>
+
+    {% if facets.colors or facets.sizes %}
+    <div class="filter-facets mt-2">
+      {% if facets.colors %}
+      <div class="filter-chips-bar" role="radiogroup" aria-label="Filtrar por cor">
+        <span class="filter-chips-label">Cor:</span>
+        <label class="filter-chip-option">
+          <input type="radio" name="cor" value="" {% if not cor %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>Todas</span>
+        </label>
+        {% for c in facets.colors %}
+        <label class="filter-chip-option">
+          <input type="radio" name="cor" value="{{ c }}" {% if cor|lower == c|lower %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>{{ c }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if facets.sizes %}
+      <div class="filter-chips-bar" role="radiogroup" aria-label="Filtrar por tamanho">
+        <span class="filter-chips-label">Tamanho:</span>
+        <label class="filter-chip-option">
+          <input type="radio" name="tamanho" value="" {% if not tamanho %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>Todos</span>
+        </label>
+        {% for s in facets.sizes %}
+        <label class="filter-chip-option">
+          <input type="radio" name="tamanho" value="{{ s }}" {% if tamanho|upper == s|upper %}checked{% endif %}
+                 hx-get="/estoque/tabela" hx-trigger="change" hx-target="#estoque-tabela-container" hx-include="#estoque-filtros">
+          <span>{{ s }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
     {% endif %}
   </form>
 

@@ -21,10 +21,23 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         assert css.status_code == 200
         assert "--yellow-ml: #FFE600" in css.text
         assert ".page-stage::before" in css.text
+        assert ".sales-chart .chart-tooltip" in css.text
+        assert ".sales-chart .chart-tooltip[hidden]" in css.text
+        assert ".topbar-nav" in css.text
+        assert ".matrix-table" in css.text
+        assert ".return-arrival-split" in css.text
+        assert ".return-arrival-form" in css.text
 
         charts_js = client.get("/static/sales-charts.js")
         assert charts_js.status_code == 200
         assert "chart-area" in charts_js.text
+        assert "chart-tooltip" in charts_js.text
+        assert "chart-hit" in charts_js.text
+        assert "chart-guide" in charts_js.text
+
+        quick_js = client.get("/static/quick-import.js")
+        assert quick_js.status_code == 200
+        assert "quick-import-dropzone" in quick_js.text
 
         routes = [
             "/estoque",
