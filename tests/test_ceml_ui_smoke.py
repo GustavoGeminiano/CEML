@@ -30,6 +30,7 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         assert ".fin-period-stepper" in css.text
         assert ".drawer-footer" in css.text
         assert ".drawer-version" in css.text
+        assert ".drawer-shutdown-btn" in css.text
 
         charts_js = client.get("/static/sales-charts.js")
         assert charts_js.status_code == 200
@@ -67,6 +68,7 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
             assert 'class="drawer-footer"' in resp.text
             assert 'class="drawer-version"' in resp.text
             assert 'href="/atualizacoes"' in resp.text
+            assert 'action="/encerrar"' in resp.text
             assert '<meta name="theme-color" content="#FFE600">' in resp.text
             assert 'href="#conteudo-principal"' in resp.text
             assert 'class="page-stage"' in resp.text

@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import sys
+import threading
 import urllib.error
 from pathlib import Path
 
@@ -410,3 +411,37 @@ def test_atualizacoes_web_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert "Atualizando o CEML" in resp_ok.text
         assert "http://" not in resp_ok.text and "https://" not in resp_ok.text
         assert shutdown_called is False  # only scheduled via detached timer
+
+
+def test_encerrar_route_and_spec_hardening(tmp_path: Path) -> None:
+    db_path = tmp_path / "shutdown_web.db"
+    backup_dir = tmp_path / "backups"
+    migrate_database(db_path, backup_dir=backup_dir)
+
+    # Without shutdown_callback (manual terminal run), redirects cleanly with warning
+    app_dev = create_app(db_path, primary_backup_dir=backup_dir, run_startup_tasks=False)
+    with TestClient(app_dev, base_url="http://127.0.0.1:8765") as client:
+        resp = client.post("/encerrar", follow_redirects=False)
+        assert resp.status_code == 303
+        assert "/estoque" in resp.headers["location"]
+
+    # With shutdown_callback (launcher / .exe run), renders encerrado page and fires callback
+    done_ev = threading.Event()
+    app_exe = create_app(
+        db_path,
+        primary_backup_dir=backup_dir,
+        run_startup_tasks=False,
+        shutdown_callback=done_ev.set,
+    )
+    with TestClient(app_exe, base_url="http://127.0.0.1:8765") as client:
+        resp = client.post("/encerrar")
+        assert resp.status_code == 200
+        assert "Programa encerrado" in resp.text
+        assert "http://" not in resp.text and "https://" not in resp.text
+    assert done_ev.wait(timeout=2.0)
+
+    spec_text = (Path(__file__).resolve().parents[1] / "ControleEstoqueML.spec").read_text(
+        encoding="utf-8"
+    )
+    assert "upx=False" in spec_text
+    assert "VSVersionInfo" in spec_text

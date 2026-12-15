@@ -531,6 +531,28 @@ label {
   color: var(--text-muted);
 }
 
+.drawer-shutdown-form {
+  margin: 0;
+}
+
+.drawer-shutdown-btn {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+
+.drawer-shutdown-btn:hover {
+  background: var(--red-50);
+  color: var(--red-700);
+}
+
+.drawer-shutdown-btn:hover .drawer-icon {
+  color: var(--red-700);
+}
+
 /* =========================================================
    Page Stage: Yellow-to-Gray Fade + Floating White Sheets
    ========================================================= */

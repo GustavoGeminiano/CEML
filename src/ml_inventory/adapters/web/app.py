@@ -3639,4 +3639,29 @@ def create_app(
             updating_in_progress=True,
         )
 
+    @app.post("/encerrar")
+    def encerrar_aplicativo(request: Request) -> Response:
+        shutdown_cb = app.state.shutdown_callback
+        if shutdown_cb is None:
+            return _redirect_with_msg(
+                "/estoque",
+                warn="Este servidor foi iniciado manualmente no terminal; feche-o por lá.",
+            )
+        inv, _, _ = _services()
+        timer = threading.Timer(0.4, shutdown_cb)
+        timer.daemon = True
+        timer.start()
+        return templates.TemplateResponse(
+            request,
+            "encerrado.html",
+            {
+                **_base_ctx(
+                    request,
+                    inv,
+                    active_nav="",
+                    page_title="Programa encerrado",
+                ),
+            },
+        )
+
     return app

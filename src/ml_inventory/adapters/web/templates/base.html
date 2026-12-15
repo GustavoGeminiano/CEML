@@ -186,6 +186,14 @@
         </span>
         <span class="drawer-update-cta">Verificar</span>
       </a>
+      <form method="post" action="/encerrar" class="drawer-shutdown-form">
+        <button type="submit" class="drawer-link drawer-shutdown-btn">
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>
+            <span>Fechar programa</span>
+          </span>
+        </button>
+      </form>
       <div class="drawer-version" aria-label="Versão instalada">
         <span>Versão</span>
         <strong translate="no">v{{ app_version }}</strong>
