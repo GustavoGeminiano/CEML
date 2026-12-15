@@ -168,6 +168,18 @@ def test_finance_invalid_month_post_redirects_cleanly_and_renders_formula(tmp_pa
 
         page_resp = client.get("/financeiro?month=2026-02")
         assert page_resp.status_code == 200
+        assert "fin-period-stepper-month" in page_resp.text
+        assert "fin-period-stepper-year" in page_resp.text
+        assert ">Fevereiro<" in page_resp.text
+        assert ">2026<" in page_resp.text
+        assert 'type="hidden" name="month" value="2026-02"' in page_resp.text
+        assert 'aria-label="Mês anterior"' in page_resp.text
+        assert 'aria-label="Próximo mês"' in page_resp.text
+        assert 'aria-label="Ano anterior"' in page_resp.text
+        assert 'aria-label="Próximo ano"' in page_resp.text
+        assert 'id="fin-competencia" type="month"' not in page_resp.text
+        assert 'type="month" name="month"' not in page_resp.text
+        assert ">Competência</label>" not in page_resp.text
         assert "Vendas − reembolsos + créditos − custo das peças vendidas − taxas e demais despesas = resultado estimado" in page_resp.text
         assert 'name="product" value="1"' in page_resp.text
         assert "http://" not in page_resp.text and "https://" not in page_resp.text

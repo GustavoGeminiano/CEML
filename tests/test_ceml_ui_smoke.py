@@ -27,6 +27,7 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         assert ".matrix-table" in css.text
         assert ".return-arrival-split" in css.text
         assert ".return-arrival-form" in css.text
+        assert ".fin-period-stepper" in css.text
 
         charts_js = client.get("/static/sales-charts.js")
         assert charts_js.status_code == 200

@@ -11,9 +11,18 @@
       <h1 class="page-title">Financeiro</h1>
       <p class="subtitle">Custo das peças, gastos do mês e resultado gerencial estimado separado do caixa.</p>
     </div>
-    <form method="get" action="/financeiro" class="inline-form">
-      <label for="fin-competencia" class="filter-group-label mb-0">Competência</label>
-      <input id="fin-competencia" type="month" name="month" required value="{{ month }}" class="compact-input-md">
+    <form method="get" action="/financeiro" class="inline-form fin-period-form" id="fin-period-form">
+      <input id="fin-competencia" type="hidden" name="month" value="{{ month }}">
+      <div class="fin-period-stepper fin-period-stepper-month" data-fin-stepper="month" data-value="{{ selected_month }}" role="group" aria-label="Selecionar mês">
+        <button type="button" class="fin-period-arrow" data-fin-step="-1" aria-label="Mês anterior">‹</button>
+        <span class="fin-period-value" data-fin-label>{{ selected_month_name }}</span>
+        <button type="button" class="fin-period-arrow" data-fin-step="1" aria-label="Próximo mês">›</button>
+      </div>
+      <div class="fin-period-stepper fin-period-stepper-year" data-fin-stepper="year" data-value="{{ selected_year }}" role="group" aria-label="Selecionar ano">
+        <button type="button" class="fin-period-arrow" data-fin-step="-1" aria-label="Ano anterior">‹</button>
+        <span class="fin-period-value" data-fin-label>{{ selected_year }}</span>
+        <button type="button" class="fin-period-arrow" data-fin-step="1" aria-label="Próximo ano">›</button>
+      </div>
       <button type="submit" class="btn btn-primary">Consultar</button>
     </form>
   </div>
@@ -439,10 +448,53 @@
 <script>
   (function () {
     const selectAll = document.getElementById("fin-select-all");
-    if (!selectAll) return;
-    selectAll.addEventListener("change", function () {
-      document.querySelectorAll(".finance-piece-check").forEach(function (box) {
-        box.checked = selectAll.checked;
+    if (selectAll) {
+      selectAll.addEventListener("change", function () {
+        document.querySelectorAll(".finance-piece-check").forEach(function (box) {
+          box.checked = selectAll.checked;
+        });
+      });
+    }
+
+    const periodForm = document.getElementById("fin-period-form");
+    const hiddenInput = document.getElementById("fin-competencia");
+    if (!periodForm || !hiddenInput) return;
+
+    const MONTH_NAMES = [
+      "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+      "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+    ];
+    const monthStepper = periodForm.querySelector('[data-fin-stepper="month"]');
+    const yearStepper = periodForm.querySelector('[data-fin-stepper="year"]');
+    if (!monthStepper || !yearStepper) return;
+
+    let currentMonth = parseInt(monthStepper.dataset.value || "1", 10);
+    let currentYear = parseInt(yearStepper.dataset.value || "2026", 10);
+    const monthLabel = monthStepper.querySelector("[data-fin-label]");
+    const yearLabel = yearStepper.querySelector("[data-fin-label]");
+
+    function syncPeriod() {
+      const mm = String(currentMonth).padStart(2, "0");
+      hiddenInput.value = String(currentYear) + "-" + mm;
+      monthStepper.dataset.value = String(currentMonth);
+      yearStepper.dataset.value = String(currentYear);
+      if (monthLabel) monthLabel.textContent = MONTH_NAMES[currentMonth - 1];
+      if (yearLabel) yearLabel.textContent = String(currentYear);
+    }
+
+    monthStepper.querySelectorAll("[data-fin-step]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const delta = parseInt(btn.dataset.finStep || "0", 10);
+        currentMonth = ((currentMonth - 1 + delta + 12) % 12) + 1;
+        syncPeriod();
+      });
+    });
+
+    yearStepper.querySelectorAll("[data-fin-step]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const delta = parseInt(btn.dataset.finStep || "0", 10);
+        currentYear = Math.min(2100, Math.max(2000, currentYear + delta));
+        syncPeriod();
       });
     });
   })();

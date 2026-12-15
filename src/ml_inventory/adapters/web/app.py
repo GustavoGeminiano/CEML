@@ -613,6 +613,11 @@ def create_app(
     from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
     from ml_inventory.application import finance
 
+    _PT_MONTH_NAMES = (
+        "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+        "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+    )
+
     @app.get("/financeiro", response_class=HTMLResponse)
     def financeiro(request: Request, month: str | None = None):
         today = datetime.now(SAO_PAULO_TZ).date()
@@ -624,7 +629,15 @@ def create_app(
         except (ValueError, OverflowError):
             ctx.update(error_title="Competência inválida", error_message="Escolha um mês válido.", back_url="/financeiro")
             return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
-        ctx.update(today=today.isoformat(), token=secrets.token_hex(12))
+        selected_year = int(month[:4])
+        selected_month = int(month[5:7])
+        ctx.update(
+            today=today.isoformat(),
+            token=secrets.token_hex(12),
+            selected_year=selected_year,
+            selected_month=selected_month,
+            selected_month_name=_PT_MONTH_NAMES[selected_month - 1],
+        )
         return templates.TemplateResponse(request, "financeiro.html", ctx)
 
     @app.post("/financeiro/{action}")

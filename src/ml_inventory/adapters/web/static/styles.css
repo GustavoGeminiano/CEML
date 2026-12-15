@@ -2613,3 +2613,98 @@ label.chart-product-item,
     max-width: 100%;
   }
 }
+
+/* =========================================================
+   Financeiro: Seletores de Mês e Ano com setas
+   ========================================================= */
+.fin-period-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fin-period-form .btn {
+  height: 44px;
+  min-height: 44px;
+  min-width: 112px;
+  box-sizing: border-box;
+}
+
+.fin-period-stepper {
+  display: inline-grid;
+  grid-template-columns: 34px minmax(0, 1fr) 34px;
+  align-items: center;
+  height: 44px;
+  min-height: 44px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.fin-period-stepper-month {
+  width: 164px;
+}
+
+.fin-period-stepper-year {
+  width: 120px;
+}
+
+.fin-period-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.fin-period-arrow:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.fin-period-arrow:active {
+  background: var(--gray-100);
+}
+
+.fin-period-value {
+  text-align: center;
+  font-weight: 700;
+  font-size: 0.96rem;
+  color: var(--text);
+  white-space: nowrap;
+  user-select: none;
+  padding: 0 2px;
+}
+
+@media (max-width: 768px) {
+  .fin-period-form {
+    width: 100%;
+  }
+
+  .fin-period-stepper-month {
+    flex: 1 1 150px;
+    width: auto;
+  }
+
+  .fin-period-stepper-year {
+    flex: 0 0 116px;
+    width: auto;
+  }
+
+  .fin-period-form .btn {
+    flex: 1 1 100%;
+  }
+}
