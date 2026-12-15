@@ -560,7 +560,11 @@ def create_app(
                     enviar_list, comprar_list = split_replenishment_lists(plan)
                     enviar_full_units = sum(item.enviar_hoje for item in enviar_list)
                     enviar_full_skus = len(enviar_list)
-                    risco_full_count = sum(1 for item in enviar_list if item.risco_ruptura_antes_chegada)
+                    risco_full_count = sum(
+                        1
+                        for item in enviar_list
+                        if item.risco_ruptura_antes_chegada and item.necessidade_full > 0
+                    )
                     comprar_units = sum(item.sugestao_compra for item in comprar_list)
                     comprar_skus = len(comprar_list)
                 except InventoryError:
@@ -1549,11 +1553,10 @@ def create_app(
         enviar_full_items, comprar_casa_items = split_replenishment_lists(plan)
         enviar_ids = {item.produto_id for item in enviar_full_items}
         comprar_ids = {item.produto_id for item in comprar_casa_items}
-        action_ids = enviar_ids | comprar_ids
         reposicao_acao_items = sorted(
-            (item for item in plan.itens if item.produto_id in action_ids),
+            (item for item in plan.itens if item.necessidade_full > 0 or item.sugestao_compra > 0),
             key=lambda item: (
-                not item.risco_ruptura_antes_chegada,
+                not (item.risco_ruptura_antes_chegada and item.necessidade_full > 0),
                 -item.enviar_hoje,
                 -item.sugestao_compra,
                 -item.necessidade_full,
@@ -1561,7 +1564,7 @@ def create_app(
             ),
         )
         reposicao_cobertos_items = sorted(
-            (item for item in plan.itens if item.produto_id not in action_ids),
+            (item for item in plan.itens if item.necessidade_full == 0 and item.sugestao_compra == 0),
             key=lambda item: item.nome.casefold(),
         )
         cobertos_full_items = [item for item in plan.itens if item.produto_id not in enviar_ids]
@@ -1609,7 +1612,11 @@ def create_app(
             "reposicao_acao_items": reposicao_acao_items,
             "reposicao_cobertos_items": reposicao_cobertos_items,
             "total_enviar_hoje": sum(item.enviar_hoje for item in enviar_full_items),
-            "risco_count": sum(1 for item in enviar_full_items if item.risco_ruptura_antes_chegada),
+            "risco_count": sum(
+                1
+                for item in reposicao_acao_items
+                if item.risco_ruptura_antes_chegada and item.necessidade_full > 0
+            ),
             "total_sugestao_compra": sum(item.sugestao_compra for item in comprar_casa_items),
             "panel_error_msg": panel_error_msg,
         }

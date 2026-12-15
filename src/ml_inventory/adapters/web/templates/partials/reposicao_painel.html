@@ -62,7 +62,8 @@
 
 {% macro render_reposicao_row(item) %}
 {% set vc = item.codigo_interno | visible_code %}
-<tr class="{% if item.risco_ruptura_antes_chegada %}row-alert{% endif %}">
+{% set show_risk_alert = item.risco_ruptura_antes_chegada and item.necessidade_full > 0 %}
+<tr class="{% if show_risk_alert %}row-alert{% endif %}">
   <td class="cell-primary" data-label="Peça">
     <a href="/produtos/{{ item.produto_id }}"><strong>{{ item.nome }}</strong></a>
     <div class="muted">
@@ -70,8 +71,10 @@
       {% if item.tamanho %}{% if item.cor %} · {% endif %}{{ item.tamanho }}{% endif %}
       {% if vc %}{% if item.cor or item.tamanho %} · {% endif %}{{ vc }}{% endif %}
     </div>
-    {% if item.risco_ruptura_antes_chegada %}
+    {% if show_risk_alert %}
     <span class="badge badge-danger">Risco de faltar antes da chegada</span>
+    {% elif item.full_aptas == 0 and item.transito_full_reconciliado > 0 %}
+    <span class="badge badge-info">Aguardando entrada no Full</span>
     {% endif %}
     {% if item.divergencia_transito_full %}
     <span class="badge badge-warn">Divergência de trânsito</span>

@@ -631,3 +631,82 @@ def test_reposicao_config_update_persists_and_validates(tmp_path: Path) -> None:
     )
     assert bad_cfg.status_code == 400
     assert inv.get_replenishment_config().reserva_minima_casa == 2
+
+
+def test_reposicao_hides_red_risk_when_covered_by_full_transit(tmp_path: Path) -> None:
+    db_path = tmp_path / "transit_covered.db"
+    backup_dir = tmp_path / "backups"
+    migrate_database(db_path, backup_dir=backup_dir)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+
+    marsala = inv.register_product(
+        codigo_interno="CALCA-MARSALA-M",
+        nome="Calça Legging Marsala M",
+        modelo="Legging",
+        cor="MARSALA",
+        tamanho="M",
+    )
+    inv.add_external_link(
+        tipo_identificador=TipoIdentificadorExterno.CODIGO_ML,
+        produto_id=marsala.id,
+        valor="MLC-MARSALA-M",
+    )
+
+    now = datetime.now(SAO_PAULO_TZ).replace(hour=10, minute=0, second=0, microsecond=0)
+    open_dt = now - timedelta(days=20)
+    inv.record_opening(abertura_em=open_dt.isoformat(), physical_counts=[(marsala.id, 3)])
+
+    for day_offset in range(14, 0, -1):
+        sale_dt = now - timedelta(days=day_offset)
+        imp.confirm_parsed_report(
+            ParsedEstoqueFullReport(
+                nome_arquivo=f"full_hist_{day_offset}.xlsx",
+                arquivo_hash=f"hash_m_hist_{day_offset}",
+                referencia_em=sale_dt.replace(hour=9).isoformat(),
+                total_linhas_lidas=1,
+                entries=(FullPositionEntry(codigo_ml="MLC-MARSALA-M", aptas_venda=4),),
+            ),
+            abrangencia=AbrangenciaLoteFull.COMPLETO,
+        )
+    sale_dt = now - timedelta(days=10)
+    inv.sync_order_item(
+        OrderItemInput(
+            numero_venda="V-MARSALA-10",
+            chave_item_externa="K-MARSALA-10",
+            data_venda=sale_dt.replace(hour=14).isoformat(),
+            canal=CanalLogistico.FULL,
+            quantidade_pedida=1,
+            estado_alvo=EstadoEstoqueItem.ENTREGUE,
+            produto_id=marsala.id,
+            data_evento_efetivo=sale_dt.replace(hour=14).isoformat(),
+        )
+    )
+
+    imp.confirm_parsed_report(
+        ParsedEstoqueFullReport(
+            nome_arquivo="full_transit.xlsx",
+            arquivo_hash="hash_m_transit",
+            referencia_em=now.isoformat(),
+            total_linhas_lidas=1,
+            entries=(FullPositionEntry(codigo_ml="MLC-MARSALA-M", aptas_venda=0, entrada_pendente=8),),
+        ),
+        abrangencia=AbrangenciaLoteFull.COMPLETO,
+    )
+
+    plan = ReplenishmentService(db_path).generate_plan()
+    item = next(it for it in plan.itens if it.produto_id == marsala.id)
+    assert item.risco_ruptura_antes_chegada is True
+    assert item.necessidade_full == 0
+    assert item.sugestao_compra == 0
+
+    app = create_app(db_path, primary_backup_dir=backup_dir, run_startup_tasks=False)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    resp = client.get("/reposicao/painel")
+    assert resp.status_code == 200
+    assert "Nenhuma reposição ou compra necessária neste horizonte." in resp.text
+    assert "Ver peças sem reposição sugerida (1)" in resp.text
+    assert "Calça Legging Marsala M" in resp.text
+    assert "Aguardando entrada no Full" in resp.text
+    assert "Risco de faltar antes da chegada" not in resp.text
+    assert "row-alert" not in resp.text
