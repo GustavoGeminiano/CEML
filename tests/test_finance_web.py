@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime
 
 from fastapi.testclient import TestClient
 
@@ -6,6 +7,7 @@ from ml_inventory.adapters.sqlite.connection import connect_sqlite
 from ml_inventory.adapters.sqlite.migrations import migrate_database
 from ml_inventory.adapters.web.app import create_app
 from ml_inventory.application.finance import page
+from ml_inventory.domain.normalization import SAO_PAULO_TZ
 
 
 def test_finance_upgrade_recurring_cash_and_close(tmp_path):
@@ -183,3 +185,20 @@ def test_finance_invalid_month_post_redirects_cleanly_and_renders_formula(tmp_pa
         assert "Vendas − reembolsos + créditos − custo das peças vendidas − taxas e demais despesas = resultado estimado" in page_resp.text
         assert 'name="product" value="1"' in page_resp.text
         assert "http://" not in page_resp.text and "https://" not in page_resp.text
+
+        now_sp = datetime.now(SAO_PAULO_TZ)
+        pt_months = [
+            "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+            "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+        ]
+        expected_month_code = now_sp.strftime("%Y-%m")
+        expected_month_name = pt_months[now_sp.month - 1]
+        default_resp = client.get("/financeiro")
+        assert default_resp.status_code == 200
+        assert f'type="hidden" name="month" value="{expected_month_code}"' in default_resp.text
+        assert f'data-fin-stepper="month" data-value="{now_sp.month}"' in default_resp.text
+        assert f'data-fin-stepper="year" data-value="{now_sp.year}"' in default_resp.text
+        assert f">{expected_month_name}<" in default_resp.text
+        assert f">{now_sp.year}<" in default_resp.text
+        assert "syncPeriod();" in default_resp.text
+        assert "http://" not in default_resp.text and "https://" not in default_resp.text
