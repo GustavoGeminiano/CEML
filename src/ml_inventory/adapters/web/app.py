@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager, closing, suppress
@@ -13,7 +14,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Callable, Generic, TypeVar
 from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -55,6 +56,8 @@ from ml_inventory.application.replenishment import (
     ReplenishmentService,
     split_replenishment_lists,
 )
+from ml_inventory import __version__
+from ml_inventory.application import updater as updater_svc
 from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
     AbrangenciaLoteFull,
@@ -295,6 +298,7 @@ def create_app(
     run_startup_tasks: bool = True,
     modo_base: str | ModoBase | None = None,
     ml_http_transport: HttpTransport | None = None,
+    shutdown_callback: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Create and configure the local FastAPI application for a SQLite database."""
     db_path_obj = Path(db_path)
@@ -450,6 +454,9 @@ def create_app(
     app.state.db_path = db_path_obj
     app.state.primary_backup_dir = backup_dir_obj
     app.state.ml_config_path = ml_config_path
+    app.state.shutdown_callback = shutdown_callback
+    app.state.last_update_check = None
+    app.state.update_applying = False
     app.state.preview_store = _StagedPreviewStore[
         tuple[ParsedVendasBrReport | ParsedEstoqueFullReport, AbrangenciaLoteFull, bool]
     ]()
@@ -489,6 +496,7 @@ def create_app(
         return {
             "request": request,
             "active_nav": active_nav,
+            "app_version": __version__,
             "report_slots": report_files.list_slots() if active_nav == "importar" else [],
             "page_title": page_title,
             "open_pendencias_count": open_count,
@@ -3467,6 +3475,168 @@ def create_app(
         return _redirect_with_msg(
             "/integracoes/mercadolivre",
             ok="Conta do Mercado Livre desconectada.",
+        )
+
+    def _render_atualizacoes(
+        request: Request,
+        *,
+        ok_msg: str | None = None,
+        warn_msg: str | None = None,
+        error_msg: str | None = None,
+        updating_in_progress: bool = False,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        inv, _, _ = _services()
+        can_apply, cannot_reason = updater_svc.can_self_update()
+        last_check = app.state.last_update_check
+        target_ver = (
+            last_check.latest_version
+            if updating_in_progress and last_check is not None
+            else None
+        )
+        return templates.TemplateResponse(
+            request,
+            "atualizacoes.html",
+            {
+                **_base_ctx(
+                    request,
+                    inv,
+                    active_nav="atualizacoes",
+                    page_title="Atualizações",
+                    ok_msg=ok_msg,
+                    warn_msg=warn_msg,
+                    error_msg=error_msg,
+                ),
+                "update_repo": updater_svc.DEFAULT_UPDATE_REPO,
+                "last_check": last_check,
+                "can_apply_automatically": can_apply,
+                "cannot_apply_reason": cannot_reason,
+                "updating_in_progress": updating_in_progress,
+                "updating_target_version": target_ver,
+            },
+            status_code=status_code,
+        )
+
+    @app.get("/atualizacoes", response_class=HTMLResponse)
+    def atualizacoes_page(request: Request) -> HTMLResponse:
+        return _render_atualizacoes(request)
+
+    @app.get("/atualizacoes/status")
+    def atualizacoes_status() -> JSONResponse:
+        can_apply, cannot_reason = updater_svc.can_self_update()
+        last_check = app.state.last_update_check
+        return JSONResponse(
+            {
+                "status": "ok",
+                "app_version": __version__,
+                "repo": updater_svc.DEFAULT_UPDATE_REPO,
+                "can_apply_automatically": can_apply,
+                "cannot_apply_reason": cannot_reason,
+                "updating": bool(app.state.update_applying),
+                "last_check": last_check.to_status_dict() if last_check is not None else None,
+            }
+        )
+
+    @app.post("/atualizacoes/verificar")
+    async def atualizacoes_verificar() -> Response:
+        try:
+            check = await run_in_threadpool(
+                updater_svc.check_for_update,
+                __version__,
+                repo=updater_svc.DEFAULT_UPDATE_REPO,
+            )
+        except updater_svc.UpdateError as exc:
+            return _redirect_with_msg("/atualizacoes", err=str(exc))
+
+        app.state.last_update_check = check
+        if check.update_available:
+            if not check.has_windows_assets:
+                return _redirect_with_msg(
+                    "/atualizacoes",
+                    warn=f"Nova versão {check.tag_name} encontrada, mas os arquivos do Windows ainda estão sendo publicados. Aguarde alguns minutos e verifique novamente.",
+                )
+            return _redirect_with_msg(
+                "/atualizacoes",
+                ok=f"Nova versão disponível: {check.tag_name}!",
+            )
+        return _redirect_with_msg(
+            "/atualizacoes",
+            ok=f"Seu CEML já está na versão mais recente (v{__version__}).",
+        )
+
+    @app.post("/atualizacoes/aplicar")
+    async def atualizacoes_aplicar(request: Request) -> Response:
+        if app.state.update_applying:
+            return _render_atualizacoes(
+                request,
+                warn_msg="A atualização já está em andamento. Aguarde o reinício automático do aplicativo.",
+                updating_in_progress=True,
+            )
+
+        can_apply, cannot_reason = updater_svc.can_self_update()
+        if not can_apply:
+            return _redirect_with_msg(
+                "/atualizacoes",
+                err=cannot_reason or "Auto-atualização indisponível neste ambiente.",
+            )
+
+        try:
+            check = await run_in_threadpool(
+                updater_svc.check_for_update,
+                __version__,
+                repo=updater_svc.DEFAULT_UPDATE_REPO,
+            )
+        except updater_svc.UpdateError as exc:
+            return _redirect_with_msg("/atualizacoes", err=str(exc))
+
+        app.state.last_update_check = check
+        if not check.update_available:
+            return _redirect_with_msg(
+                "/atualizacoes",
+                ok=f"Seu CEML já está na versão mais recente (v{__version__}).",
+            )
+
+        _, _, backup_svc = _services()
+        try:
+            await run_in_threadpool(
+                backup_svc.run_backup,
+                kind="manual",
+                rotate=True,
+                verify_restore=False,
+            )
+        except (InventoryError, OSError) as exc:
+            return _redirect_with_msg(
+                "/atualizacoes",
+                err=f"Falha ao salvar backup antes da atualização: {exc}",
+            )
+
+        try:
+            new_exe = await run_in_threadpool(updater_svc.download_and_verify_exe, check)
+        except (updater_svc.UpdateError, OSError) as exc:
+            return _redirect_with_msg("/atualizacoes", err=str(exc))
+
+        app.state.update_applying = True
+        try:
+            updater_svc.schedule_windows_self_update(
+                new_exe,
+                launch_args=sys.argv[1:],
+                shutdown_callback=app.state.shutdown_callback,
+            )
+        except (OSError, ValueError) as exc:
+            app.state.update_applying = False
+            try:
+                Path(new_exe).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _redirect_with_msg(
+                "/atualizacoes",
+                err=f"Falha ao iniciar o processo de troca do executável: {exc}",
+            )
+
+        return _render_atualizacoes(
+            request,
+            ok_msg=f"Backup de segurança salvo e versão {check.tag_name} verificada! Reiniciando o CEML automaticamente...",
+            updating_in_progress=True,
         )
 
     return app

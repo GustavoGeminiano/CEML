@@ -23,6 +23,7 @@ from typing import Callable, Sequence
 import uvicorn
 
 from ml_inventory.adapters.web.app import create_app
+from ml_inventory.application.updater import cleanup_old_executable
 from ml_inventory.adapters.web.paths import normalize_modo_base, resolve_data_dir, resolve_db_path
 from ml_inventory.application.report_batch import run_report_batch
 from ml_inventory.domain.enums import AbrangenciaLoteFull, ModoBase
@@ -267,11 +268,20 @@ def launch_app(
         actual_port = int(sock.getsockname()[1])
         url = f"http://{host}:{actual_port}/"
 
+        shutdown = stop_event if stop_event is not None else threading.Event()
+        server_ref: list[uvicorn.Server] = []
+
+        def _request_shutdown() -> None:
+            for srv in server_ref:
+                srv.should_exit = True
+            shutdown.set()
+
         app = create_app(
             resolved_db,
             primary_backup_dir=primary_backup_dir,
             run_startup_tasks=True,
             modo_base=effective_modo,
+            shutdown_callback=_request_shutdown,
         )
         config = uvicorn.Config(
             app=app,
@@ -282,6 +292,7 @@ def launch_app(
             headers=[(INSTANCE_HEADER, instance_id)],
         )
         server = uvicorn.Server(config)
+        server_ref.append(server)
         server_errors: list[BaseException] = []
 
         def _run_server() -> None:
@@ -312,7 +323,6 @@ def launch_app(
         logger.info("Servidor Controle de Estoque pronto em %s (db=%s)", url, resolved_db)
 
         if block:
-            shutdown = stop_event if stop_event is not None else threading.Event()
             if threading.current_thread() is threading.main_thread():
                 def request_shutdown(_signum, _frame):
                     shutdown.set()
@@ -380,6 +390,7 @@ def _show_fatal_error(message: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    cleanup_old_executable()
     parser = argparse.ArgumentParser(
         prog="controle-estoque",
         description="Inicia a interface local do Controle de Estoque (127.0.0.1:8765).",

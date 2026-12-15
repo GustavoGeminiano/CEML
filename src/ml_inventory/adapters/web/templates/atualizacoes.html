@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Atualizações do sistema</h1>
+      <p class="subtitle">Consulte e instale novas versões do CEML publicadas no repositório oficial.</p>
+    </div>
+    <div class="toolbar-actions">
+      <form method="post" action="/atualizacoes/verificar">
+        <button type="submit" class="btn btn-primary">Verificar atualizações agora</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<section class="status-strip">
+  <div class="status-pill">
+    <span class="label">Versão instalada</span>
+    <span class="value">v{{ app_version }}</span>
+  </div>
+  <div class="status-pill">
+    <span class="label">Repositório GitHub</span>
+    <span class="value break-all">{{ update_repo }}</span>
+  </div>
+  <div class="status-pill">
+    <span class="label">Última verificação</span>
+    <span class="value">
+      {% if last_check %}
+        {{ last_check.checked_at | fmt_dt }}
+        <span class="badge {% if last_check.update_available %}badge-warn{% else %}badge-ok{% endif %}">
+          {{ last_check.tag_name }}
+        </span>
+      {% else %}
+        Ainda não verificada nesta sessão
+      {% endif %}
+    </span>
+  </div>
+</section>
+
+{% if updating_in_progress %}
+<section class="card card-warning" id="update-progress-card">
+  <h2>Atualizando o CEML… não feche esta aba</h2>
+  <p id="update-progress-text" class="subtitle mb-2">
+    O backup de segurança foi salvo e o aplicativo está reiniciando com a nova versão{{ " (v" ~ updating_target_version ~ ")" if updating_target_version else "" }}.
+    Assim que o novo executável responder, esta página será recarregada automaticamente.
+  </p>
+  <div id="update-progress-fallback" class="alert alert-warning" hidden>
+    <strong>O aplicativo demorou mais que o esperado para voltar.</strong>
+    Se a janela não recarregar sozinha, abra novamente o arquivo <code>ControleEstoqueML.exe</code>.
+  </div>
+</section>
+<script>
+(function () {
+  var previousVersion = {{ app_version | tojson }};
+  var sawDisconnect = false;
+  var startedAt = Date.now();
+  var textEl = document.getElementById("update-progress-text");
+  var fallbackEl = document.getElementById("update-progress-fallback");
+  var timer = null;
+
+  function pollStatus() {
+    if (Date.now() - startedAt >= 90000) {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (fallbackEl) {
+        fallbackEl.hidden = false;
+      }
+      return;
+    }
+
+    fetch("/atualizacoes/status", { cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok) {
+          sawDisconnect = true;
+          return null;
+        }
+        return resp.json();
+      })
+      .then(function (data) {
+        if (!data) {
+          return;
+        }
+        if (data.app_version && data.app_version !== previousVersion) {
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+          window.location.href =
+            "/atualizacoes?ok=" +
+            encodeURIComponent("CEML atualizado com sucesso para v" + data.app_version + "!");
+          return;
+        }
+        if (sawDisconnect && !data.updating) {
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+          window.location.href =
+            "/atualizacoes?warn=" +
+            encodeURIComponent(
+              "O CEML reiniciou na mesma versão (v" +
+                data.app_version +
+                "). Se o antivírus bloqueou a troca, tente novamente."
+            );
+          return;
+        }
+        if (sawDisconnect && textEl) {
+          textEl.textContent = "Reconectando ao novo aplicativo...";
+        }
+      })
+      .catch(function () {
+        sawDisconnect = true;
+        if (textEl) {
+          textEl.textContent = "Trocando o executável e reiniciando o servidor local...";
+        }
+      });
+  }
+
+  timer = setInterval(pollStatus, 1200);
+})();
+</script>
+{% endif %}
+
+{% if last_check %}
+<section class="card {% if last_check.update_available %}card-warning{% else %}card-success{% endif %}">
+  {% if last_check.update_available %}
+    <div class="page-header mb-2">
+      <div>
+        <h2>Nova versão disponível: {{ last_check.release_name }} <span class="badge badge-warn">{{ last_check.tag_name }}</span></h2>
+        <p class="subtitle">
+          {% if last_check.published_at %}
+            Publicada em {{ last_check.published_at | fmt_dt }}
+          {% endif %}
+          {% if last_check.exe_size_bytes %}
+            {% if last_check.published_at %} · {% endif %}
+            Instalador: {{ "%.1f" | format(last_check.exe_size_bytes / 1048576) }} MB
+          {% endif %}
+        </p>
+      </div>
+      {% if can_apply_automatically and last_check.has_windows_assets and not updating_in_progress %}
+      <div class="toolbar-actions">
+        <form method="post" action="/atualizacoes/aplicar">
+          <button type="submit" class="btn btn-primary">Baixar e atualizar agora</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if can_apply_automatically and last_check.has_windows_assets %}
+      <p class="subtitle mb-2">
+        Ao clicar em <strong>Baixar e atualizar agora</strong>, o CEML salva automaticamente uma cópia de segurança (backup) do seu estoque antes de baixar e reiniciar com a nova versão.
+      </p>
+    {% elif not can_apply_automatically %}
+      <div class="alert alert-warning">
+        <strong>Auto-atualização indisponível aqui:</strong> {{ cannot_apply_reason }}
+      </div>
+    {% else %}
+      <div class="alert alert-warning">
+        <strong>Arquivos do Windows ainda não disponíveis:</strong> o executável (.exe) e o arquivo .sha256 desta versão ainda estão sendo gerados no GitHub. Aguarde alguns minutos e clique em verificar novamente.
+      </div>
+    {% endif %}
+
+    {% if last_check.release_notes %}
+      <h3 class="mt-2">Novidades desta versão</h3>
+      <div class="card" style="white-space: pre-wrap; margin-top: 0.5rem;">{{ last_check.release_notes }}</div>
+    {% endif %}
+  {% else %}
+    <h2>Seu aplicativo está atualizado</h2>
+    <p class="subtitle">
+      Você já está usando a versão mais recente (<strong>v{{ app_version }}</strong>, última release verificada: <strong>{{ last_check.tag_name }}</strong>).
+    </p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
