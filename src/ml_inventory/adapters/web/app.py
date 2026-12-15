@@ -1587,6 +1587,7 @@ def create_app(
         pend_summary = ImportService(db_path_obj).get_open_pendencias_summary()
         vinculo_pendencias_count = int(pend_summary["unique_link_groups"])
         vinculo_pendencias_rows = int(pend_summary["total_vinculo_rows"])
+        vinculo_full_groups = int(pend_summary.get("full_groups", 0))
 
         report_dates = inv.get_last_report_dates()
         full_info = report_dates.get("estoque_full")
@@ -1614,6 +1615,7 @@ def create_app(
             "abertura_em": cfg_app.get("abertura_em"),
             "vinculo_pendencias_count": vinculo_pendencias_count,
             "vinculo_pendencias_rows": vinculo_pendencias_rows,
+            "vinculo_full_groups": vinculo_full_groups,
             "full_alert_kind": full_alert_kind,
             "full_ref_dt": full_ref_dt,
             "full_age_days": full_age_days,

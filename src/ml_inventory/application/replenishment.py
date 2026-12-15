@@ -123,6 +123,7 @@ class ReplenishmentItemPlan:
     explicacao_compra: str
     explicacao_resumo: str
     alvo_casa_compra: int = 0
+    dias_sem_venda_pre_corte: int | None = None
 
 
     @property
@@ -131,6 +132,8 @@ class ReplenishmentItemPlan:
 
     @property
     def frase_envio(self) -> str:
+        if self.base_previsao == "SEM_VENDAS_RECENTES":
+            return "Sem vendas nos últimos 90+ dias; revisar antes de enviar ao Full."
         if self.base_previsao == "SEM_HISTORICO":
             return "Ainda falta histórico de vendas para estimar o envio."
         return (
@@ -140,10 +143,19 @@ class ReplenishmentItemPlan:
 
     @property
     def frase_compra(self) -> str:
+        if self.base_previsao == "SEM_VENDAS_RECENTES":
+            return "Sem vendas nos últimos 90+ dias; revisar antes de repor."
         if self.base_previsao == "SEM_HISTORICO" and not self.sugestao_compra:
             return "Ainda falta histórico de vendas para estimar a compra."
+        if self.falta_para_completar_full > 0 and self.sugestao_compra > 0:
+            casa_part = max(0, self.sugestao_compra - self.falta_para_completar_full)
+            return (
+                f"Comprar {self.sugestao_compra}: {casa_part} para vendas de Casa "
+                f"(meta {self.alvo_casa_compra}) + {self.falta_para_completar_full} "
+                f"para completar o envio ao Full."
+            )
         compra_echelon = max(0, self.alvo_echelon_compra - self.estoque_echelon)
-        if self.sugestao_compra > compra_echelon:
+        if self.sugestao_compra > compra_echelon or self.alvo_casa_compra > 0:
             return (
                 f"Em Casa, a meta é {self.alvo_casa_compra} peça(s) (hoje: {self.casa_disponivel} em Casa "
                 f"e {self.compras_em_caminho} a caminho); o estoque do Full não atende vendas de Casa."
@@ -210,6 +222,41 @@ class ReplenishmentService:
     def _connect(self) -> sqlite3.Connection:
         return connect_sqlite(self.db_path)
 
+    def _compute_sales_observed_until(
+        self, conn: sqlite3.Connection, opening_date: date | None
+    ) -> date | None:
+        vendas_cov = conn.execute(
+            """
+            SELECT MAX(periodo_fim) AS max_fim, MAX(data_referencia) AS max_ref
+            FROM importacoes
+            WHERE tipo = 'VENDAS_BR' AND status = 'CONFIRMADA';
+            """
+        ).fetchone()
+        max_ped_row = conn.execute(
+            "SELECT MAX(data_venda) AS max_venda FROM pedidos;"
+        ).fetchone()
+        max_pedido_date = (
+            ensure_aware_sao_paulo(max_ped_row["max_venda"]).date()
+            if max_ped_row is not None and max_ped_row["max_venda"]
+            else None
+        )
+        sales_dates: list[date] = []
+        if vendas_cov is not None:
+            for col in ("max_fim", "max_ref"):
+                if vendas_cov[col]:
+                    sales_dates.append(ensure_aware_sao_paulo(vendas_cov[col]).date())
+        if sales_dates:
+            if max_pedido_date is not None:
+                sales_dates.append(max_pedido_date)
+            return max(sales_dates)
+        if (
+            max_pedido_date is not None
+            and opening_date is not None
+            and max_pedido_date < opening_date
+        ):
+            return max_pedido_date
+        return None
+
     def load_backtest_series(
         self, *, start_date: date, end_date: date
     ) -> tuple[SkuForecastInput, ...]:
@@ -223,17 +270,36 @@ class ReplenishmentService:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("BEGIN;")
+            _, _, member_to_principal = self.inventory._load_groups_map(conn)
+
+            def _canon(pid: int) -> int:
+                return member_to_principal.get(pid, pid)
+
+            opening = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
+            opening_date = (
+                ensure_aware_sao_paulo(opening["abertura_em"]).date()
+                if opening is not None and opening["abertura_em"]
+                else None
+            )
+            sales_observed_until = self._compute_sales_observed_until(conn, opening_date)
+
             availability = self._build_daily_availability_in_conn(
                 conn, start_date=start_date, end_date=end_date
             )
             demand = self._extract_daily_demand_in_conn(
                 conn, start_date=start_date, end_date=end_date
             )
-            sales = {(row.produto_id, row.data, row.canal): row for row in demand}
-            full_products = {row.produto_id for row in demand if row.canal == CanalLogistico.FULL}
+            sales_agg: dict[tuple[int, date, CanalLogistico], list[int]] = defaultdict(lambda: [0, 0])
+            for row in demand:
+                cpid = _canon(row.produto_id)
+                bucket = sales_agg[(cpid, row.data, row.canal)]
+                bucket[0] += row.demanda_liquida
+                bucket[1] += row.demanda_pre_corte
+
+            full_products = {_canon(row.produto_id) for row in demand if row.canal == CanalLogistico.FULL}
             full_products.update(
                 {
-                    row["produto_id"]
+                    _canon(int(row["produto_id"]))
                     for row in conn.execute(
                         """
                         SELECT DISTINCT produto_id FROM vinculos_externos
@@ -248,17 +314,21 @@ class ReplenishmentService:
                 product = self.inventory._fetch_product(conn, product_id)
                 points = []
                 for day in days:
-                    casa = sales.get((product_id, day.data, CanalLogistico.CASA))
-                    full = sales.get((product_id, day.data, CanalLogistico.FULL))
+                    st_casa = day.status_casa
+                    st_full = day.status_full
+                    if sales_observed_until is not None and day.data > sales_observed_until:
+                        st_casa = StatusDisponibilidade.DESCONHECIDO
+                        st_full = StatusDisponibilidade.DESCONHECIDO
+                    casa = sales_agg.get((product_id, day.data, CanalLogistico.CASA))
+                    full = sales_agg.get((product_id, day.data, CanalLogistico.FULL))
                     points.append(
                         DailyDemandPoint(
                             data=day.data,
-                            demanda_casa=casa.demanda_liquida if casa else 0,
-                            demanda_full=full.demanda_liquida if full else 0,
-                            status_casa=day.status_casa,
-                            status_full=day.status_full,
-                            demanda_pre_corte=(casa.demanda_pre_corte if casa else 0)
-                            + (full.demanda_pre_corte if full else 0),
+                            demanda_casa=casa[0] if casa else 0,
+                            demanda_full=full[0] if full else 0,
+                            status_casa=st_casa,
+                            status_full=st_full,
+                            demanda_pre_corte=(casa[1] if casa else 0) + (full[1] if full else 0),
                         )
                     )
                 inputs.append(
@@ -541,27 +611,43 @@ class ReplenishmentService:
         end_date: date,
         produto_id: int | None = None,
     ) -> dict[int, list[DailyAvailabilityRow]]:
+        _, members_by_group, member_to_principal = self.inventory._load_groups_map(conn)
+
+        def _canon(pid: int) -> int:
+            return member_to_principal.get(pid, pid)
+
         if produto_id is not None:
             prod_rows = conn.execute(
                 """
-                SELECT id FROM produtos
+                SELECT id, grupo_id FROM produtos
                 WHERE id = ? AND eh_kit = 0 AND controla_estoque = 1 AND fora_de_escopo = 0;
                 """,
                 (produto_id,),
             ).fetchall()
+            if not prod_rows:
+                return {}
+            pids = [produto_id]
+            pid_set = {produto_id}
+            gid = prod_rows[0]["grupo_id"]
+            if gid is not None and int(gid) in members_by_group:
+                query_pids = sorted({m.id for m in members_by_group[int(gid)]} | pid_set)
+                raw_to_unit = {mid: produto_id for mid in query_pids}
+            else:
+                query_pids = [produto_id]
+                raw_to_unit = {produto_id: produto_id}
         else:
-            prod_rows = conn.execute(
-                """
-                SELECT id FROM produtos
-                WHERE eh_kit = 0 AND controla_estoque = 1 AND fora_de_escopo = 0 AND ativo = 1
-                ORDER BY id;
-                """
-            ).fetchall()
-
-        pids = [int(r["id"]) for r in prod_rows]
-        if not pids:
-            return {}
-        pid_set = set(pids)
+            tracked_units = self.inventory._list_stock_unit_products_in_conn(
+                conn, include_inactive=False, include_kits=False
+            )
+            pids = [p.id for p in tracked_units]
+            if not pids:
+                return {}
+            pid_set = set(pids)
+            raw_to_unit = {pid: pid for pid in pids}
+            for raw_pid, principal_pid in member_to_principal.items():
+                if principal_pid in pid_set:
+                    raw_to_unit[raw_pid] = principal_pid
+            query_pids = sorted(raw_to_unit.keys())
 
         cfg = conn.execute("SELECT abertura_em FROM configuracoes WHERE id = 1;").fetchone()
         abertura_date = (
@@ -570,7 +656,7 @@ class ReplenishmentService:
             else None
         )
 
-        # Load persisted snapshots
+        # Load persisted snapshots keyed by stock unit
         snap_map: dict[tuple[date, int], sqlite3.Row] = {}
         if self.inventory._has_table(conn, "historico_saldos_diarios"):
             for sr in conn.execute(
@@ -584,33 +670,35 @@ class ReplenishmentService:
                 if pid in pid_set:
                     snap_map[(date.fromisoformat(sr["data_referencia"]), pid)] = sr
 
-        # Precompute movements per (pid, date) for fast cumulative Casa physical reconstruction
+        # Precompute movements aggregated per stock unit and date
         mov_deltas: dict[int, dict[date, list[int]]] = defaultdict(
             lambda: defaultdict(lambda: [0, 0])
         )
         first_movement: dict[int, date] = {}
         base_fisico: dict[int, int] = defaultdict(int)
         base_indisp: dict[int, int] = defaultdict(int)
-        placeholders = ",".join("?" for _ in pids)
+        placeholders = ",".join("?" for _ in query_pids)
         for mr in conn.execute(
             f"""
             SELECT produto_id, delta_fisico, delta_indisponivel, ocorrido_em
             FROM movimentacoes
             WHERE produto_id IN ({placeholders});
             """,
-            tuple(pids),
+            tuple(query_pids),
         ).fetchall():
-            pid = int(mr["produto_id"])
+            unit_pid = raw_to_unit.get(int(mr["produto_id"]))
+            if unit_pid is None:
+                continue
             ev_d = ensure_aware_sao_paulo(mr["ocorrido_em"]).date()
-            first_movement[pid] = min(ev_d, first_movement.get(pid, ev_d))
+            first_movement[unit_pid] = min(ev_d, first_movement.get(unit_pid, ev_d))
             df = int(mr["delta_fisico"])
             di = int(mr["delta_indisponivel"])
             if ev_d < start_date:
-                base_fisico[pid] += df
-                base_indisp[pid] += di
+                base_fisico[unit_pid] += df
+                base_indisp[unit_pid] += di
             elif ev_d <= end_date:
-                mov_deltas[pid][ev_d][0] += df
-                mov_deltas[pid][ev_d][1] += di
+                mov_deltas[unit_pid][ev_d][0] += df
+                mov_deltas[unit_pid][ev_d][1] += di
 
         # Precompute daily reserved intervals for CASA post-cutoff orders
         # Reservation active on day D if sale_date <= D < end_res_date (or still RESERVADO)
@@ -644,25 +732,49 @@ class ReplenishmentService:
                 continue
 
             for comp_pid, qty in self.inventory._expand_order_item_row(conn, orow):
-                if comp_pid not in pid_set:
+                unit_pid = raw_to_unit.get(comp_pid)
+                if unit_pid is None:
                     continue
                 if sale_d < start_date:
                     if end_res_d is None or end_res_d >= start_date:
-                        base_res[comp_pid] += qty
+                        base_res[unit_pid] += qty
                 else:
-                    res_events[comp_pid][sale_d] += qty
+                    res_events[unit_pid][sale_d] += qty
                 if end_res_d is not None and start_date <= end_res_d <= end_date:
-                    res_events[comp_pid][end_res_d] -= qty
+                    res_events[unit_pid][end_res_d] -= qty
 
-        # Precompute Full lots grouped by local São Paulo date
+        # Precompute Full lots grouped by local São Paulo date and consolidated per stock unit
         lot_dates: set[date] = set()
         for lr in conn.execute("SELECT referencia_em FROM lotes_posicoes_full;").fetchall():
             ld = ensure_aware_sao_paulo(lr["referencia_em"]).date()
             if start_date <= ld <= end_date:
                 lot_dates.add(ld)
-        full_by_day: dict[date, dict[int, tuple[int, int, StatusDisponibilidade]]] = {
-            ld: self.inventory._compute_full_positions_for_day(conn, ld) for ld in sorted(lot_dates)
-        }
+        full_by_day: dict[date, dict[int, tuple[int, int, StatusDisponibilidade]]] = {}
+        for ld in sorted(lot_dates):
+            raw_full = self.inventory._compute_full_positions_for_day(conn, ld)
+            merged_day: dict[int, list[int | bool]] = {}
+            for raw_pid, (aptas, a_cam, st) in raw_full.items():
+                unit_pid = raw_to_unit.get(raw_pid)
+                if unit_pid is None:
+                    continue
+                slot = merged_day.get(unit_pid)
+                is_avail = st == StatusDisponibilidade.DISPONIVEL or aptas > 0
+                if slot is None:
+                    merged_day[unit_pid] = [aptas, a_cam, is_avail]
+                else:
+                    slot[0] = int(slot[0]) + aptas
+                    slot[1] = int(slot[1]) + a_cam
+                    slot[2] = bool(slot[2]) or is_avail
+            full_by_day[ld] = {
+                unit_pid: (
+                    int(vals[0]),
+                    int(vals[1]),
+                    StatusDisponibilidade.DISPONIVEL
+                    if bool(vals[2]) or int(vals[0]) > 0
+                    else StatusDisponibilidade.RUPTURA_CONFIRMADA,
+                )
+                for unit_pid, vals in merged_day.items()
+            }
 
         total_days = (end_date - start_date).days + 1
         all_dates = [start_date + timedelta(days=i) for i in range(total_days)]
@@ -866,38 +978,13 @@ class ReplenishmentService:
                 opening_date = ensure_aware_sao_paulo(opening["abertura_em"]).date()
                 earliest = min(earliest, max(window_start, opening_date))
 
-            vendas_cov = conn.execute(
-                """
-                SELECT MAX(periodo_fim) AS max_fim, MAX(data_referencia) AS max_ref
-                FROM importacoes
-                WHERE tipo = 'VENDAS_BR' AND status = 'CONFIRMADA';
-                """
-            ).fetchone()
-            max_ped_row = conn.execute(
-                "SELECT MAX(data_venda) AS max_venda FROM pedidos;"
-            ).fetchone()
-            max_pedido_date = (
-                ensure_aware_sao_paulo(max_ped_row["max_venda"]).date()
-                if max_ped_row is not None and max_ped_row["max_venda"]
-                else None
-            )
-            sales_dates: list[date] = []
-            if vendas_cov is not None:
-                for col in ("max_fim", "max_ref"):
-                    if vendas_cov[col]:
-                        sales_dates.append(ensure_aware_sao_paulo(vendas_cov[col]).date())
-            if sales_dates:
-                if max_pedido_date is not None:
-                    sales_dates.append(max_pedido_date)
-                sales_observed_until: date | None = max(sales_dates)
-            elif (
-                max_pedido_date is not None
-                and opening_date is not None
-                and max_pedido_date < opening_date
-            ):
-                sales_observed_until = max_pedido_date
-            else:
-                sales_observed_until = None
+            sales_observed_until = self._compute_sales_observed_until(conn, opening_date)
+            pre_cutoff_candidates = [ref_date]
+            if opening_date is not None:
+                pre_cutoff_candidates.append(opening_date - timedelta(days=1))
+            if sales_observed_until is not None:
+                pre_cutoff_candidates.append(sales_observed_until)
+            pre_cutoff_end = min(pre_cutoff_candidates)
 
             skus_with_full_sales: set[int] = set()
             for dr in demand_rows:
@@ -1035,7 +1122,9 @@ class ReplenishmentService:
                 )
 
             summaries, profile = forecast_catalog_demand(
-                sku_inputs, reference_date=ref_date
+                sku_inputs,
+                reference_date=ref_date,
+                pre_cutoff_end=pre_cutoff_end,
             )
 
             plan_items: list[ReplenishmentItemPlan] = []
@@ -1074,6 +1163,7 @@ class ReplenishmentService:
                 )
                 arrivals_by_day: dict[int, float] = defaultdict(float)
                 if l_full == 0:
+                    last_zero_day = 0
                     projected_full_arrival = float(full_aptas + transito_full)
                     dias_ate_zerar = None
                     alerta_ruptura = False
@@ -1093,6 +1183,7 @@ class ReplenishmentService:
                             entrada_reconciliada
                         )
 
+                    last_zero_day = 0
                     stock_sim = float(full_aptas)
                     dias_ate_zerar = 0 if full_aptas == 0 and any(lead_full_rates) else None
                     for day_t in range(1, l_full + 1):
@@ -1101,8 +1192,10 @@ class ReplenishmentService:
                         if stock_sim <= 1e-9 and dem_t > 0 and dias_ate_zerar is None:
                             dias_ate_zerar = day_t - 1
                         stock_sim = max(0.0, stock_sim - dem_t)
-                        if stock_sim <= 1e-9 and dem_t > 0 and dias_ate_zerar is None:
-                            dias_ate_zerar = day_t
+                        if stock_sim <= 1e-9:
+                            last_zero_day = day_t
+                            if dem_t > 0 and dias_ate_zerar is None:
+                                dias_ate_zerar = day_t
                     alerta_ruptura = dias_ate_zerar is not None and dias_ate_zerar < l_full
                     projected_full_arrival = stock_sim
 
@@ -1118,12 +1211,36 @@ class ReplenishmentService:
                     profile=profile,
                 )
 
-                necessidade_full = max(0, alvo_full_pos - estoque_full_chegada)
-                disp_envio_casa = max(0, casa_livre - effective_cfg.reserva_minima_casa)
-                enviar_hoje = min(necessidade_full, disp_envio_casa)
-                falta_para_completar_full = max(0, necessidade_full - enviar_hoje)
+                if summary.base_previsao == "SEM_VENDAS_RECENTES":
+                    necessidade_full = 0
+                    enviar_hoje = 0
+                    falta_para_completar_full = 0
+                    alerta_ruptura = False
+                else:
+                    if last_zero_day < l_full:
+                        win_days = (l_full - last_zero_day) + post_arrival_days
+                        estoque_apos_t0 = math.floor(
+                            projected_full_arrival + sum(lead_full_rates[last_zero_day:]) + 1e-9
+                        )
+                        alvo_full_janela, _, metodo_win = forecast_horizon_quantile(
+                            summary,
+                            channel="FULL",
+                            start_date=ref_date + timedelta(days=last_zero_day),
+                            horizon_days=win_days,
+                            nivel_seguranca=effective_cfg.nivel_seguranca_padrao,
+                            profile=profile,
+                        )
+                        necessidade_full = max(0, alvo_full_janela - estoque_apos_t0)
+                        if metodo_win == "BOOTSTRAP_BLOCOS_7":
+                            metodo_full = metodo_win
+                    else:
+                        necessidade_full = max(0, alvo_full_pos - estoque_full_chegada)
 
-                # Echelon supplier purchase + Casa-channel own floor
+                    disp_envio_casa = max(0, casa_livre - effective_cfg.reserva_minima_casa)
+                    enviar_hoje = min(necessidade_full, disp_envio_casa)
+                    falta_para_completar_full = max(0, necessidade_full - enviar_hoje)
+
+                # Two-channel purchase: Casa lost-sales over L_forn + Casa target + pending Full shortfall
                 compras_caminho = compras_map.get(prod.id, 0)
                 estoque_echelon = casa_disponivel + compras_caminho + full_aptas + transito_full
                 alvo_compra_dem, exp_compra_dem, metodo_compra = forecast_horizon_quantile(
@@ -1135,17 +1252,38 @@ class ReplenishmentService:
                     profile=profile,
                 )
                 alvo_echelon = alvo_compra_dem
+
+                l_forn = effective_cfg.lead_time_fornecedor_dias
+                post_compra_days = max(horizonte_dias, effective_cfg.ciclo_compra_dias)
+                casa_pos_envio = max(0, casa_disponivel - enviar_hoje)
+                if l_forn == 0:
+                    estoque_casa_chegada = casa_pos_envio
+                else:
+                    lead_casa_rates = build_horizon_daily_rates(
+                        summary.taxa_diaria_casa,
+                        start_date=ref_date,
+                        horizon_days=l_forn,
+                        profile=profile,
+                        perfil_medio_recente=summary.perfil_medio_recente,
+                    )
+                    stock_casa_sim = float(casa_pos_envio)
+                    for day_t in range(1, l_forn + 1):
+                        stock_casa_sim = max(0.0, stock_casa_sim - lead_casa_rates[day_t - 1])
+                    estoque_casa_chegada = math.floor(stock_casa_sim + 1e-9)
+
                 alvo_casa_compra, _, _ = forecast_horizon_quantile(
                     summary,
                     channel="CASA",
-                    start_date=ref_date,
-                    horizon_days=h_compra,
+                    start_date=ref_date + timedelta(days=l_forn),
+                    horizon_days=post_compra_days,
                     nivel_seguranca=effective_cfg.nivel_seguranca_padrao,
                     profile=profile,
                 )
-                compra_echelon = max(0, alvo_echelon - estoque_echelon)
-                compra_canal_casa = max(0, alvo_casa_compra - (casa_disponivel + compras_caminho))
-                sugestao_compra = max(compra_echelon, compra_canal_casa)
+                if summary.base_previsao == "SEM_VENDAS_RECENTES":
+                    sugestao_compra = 0
+                else:
+                    necessidade_liquida_casa = alvo_casa_compra - estoque_casa_chegada - compras_caminho
+                    sugestao_compra = max(0, necessidade_liquida_casa + falta_para_completar_full)
 
                 metodo_protecao = (
                     metodo_compra
@@ -1231,6 +1369,7 @@ class ReplenishmentService:
                         explicacao_compra=exp_compra,
                         explicacao_resumo=exp_resumo,
                         alvo_casa_compra=alvo_casa_compra,
+                        dias_sem_venda_pre_corte=summary.dias_sem_venda_pre_corte,
                     )
                 )
 
@@ -1274,7 +1413,12 @@ def _build_portuguese_explanations(
     alvo_casa_compra: int = 0,
 ) -> tuple[str, str, str, str]:
     """Generate simple, jargon-free Brazilian Portuguese explanations per piece."""
-    if summary.base_previsao == "SEM_HISTORICO":
+    if summary.base_previsao == "SEM_VENDAS_RECENTES":
+        exp_demanda = (
+            f"{prod.nome}: sem vendas registradas nos últimos {summary.dias_sem_venda_pre_corte or 90} dias "
+            f"(revisar antes de repor)."
+        )
+    elif summary.base_previsao == "SEM_HISTORICO":
         exp_demanda = (
             f"{prod.nome}: ainda sem histórico de vendas disponível para estimar o giro diário."
         )
@@ -1305,7 +1449,9 @@ def _build_portuguese_explanations(
         full_parts.append(
             f"Risco de faltar no Full em {dias_ate_zerar} dia(s), antes da chegada em {l_full} dias."
         )
-    if necessidade_full > 0:
+    if summary.base_previsao == "SEM_VENDAS_RECENTES":
+        full_parts.append("Sem vendas nos últimos 90+ dias; revisar antes de enviar ao Full.")
+    elif necessidade_full > 0:
         full_parts.append(
             f"Na chegada ({l_full}d), sobram cerca de {estoque_full_chegada}. "
             f"para cobrir mais {post_arrival_days} dia(s) (alvo {alvo_full_pos}), faltam {necessidade_full}. "
@@ -1321,27 +1467,31 @@ def _build_portuguese_explanations(
         )
     exp_full = " ".join(full_parts)
 
-    compra_echelon = max(0, alvo_echelon - estoque_echelon)
-    if sugestao_compra > compra_echelon:
+    if summary.base_previsao == "SEM_VENDAS_RECENTES":
+        exp_compra = (
+            f"Sem vendas nos últimos {summary.dias_sem_venda_pre_corte or 90} dias; revisar antes de repor."
+        )
+    elif falta_para_completar_full > 0 and sugestao_compra > 0:
+        casa_part = max(0, sugestao_compra - falta_para_completar_full)
+        exp_compra = (
+            f"Comprar {sugestao_compra}: {casa_part} para vendas de Casa (meta {alvo_casa_compra}) "
+            f"+ {falta_para_completar_full} que faltam para completar o envio ao Full."
+        )
+    elif sugestao_compra > 0:
         exp_compra = (
             f"Canal Casa ({h_compra} dias): {casa_disponivel} em Casa + {compras_caminho} comprada(s) "
             f"a caminho. Para cobrir a meta de {alvo_casa_compra} peça(s) das vendas de Casa, sugerimos comprar "
             f"{sugestao_compra} (o saldo atual no Full de {full_aptas} aptas + {transito_full} em trânsito não atende vendas de Casa)."
         )
-    elif sugestao_compra > 0:
-        exp_compra = (
-            f"Loja inteira ({h_compra} dias): {casa_disponivel} de saldo em Casa + {compras_caminho} comprada(s) "
-            f"a caminho + {full_aptas} no Full + {transito_full} em trânsito para o Full = {estoque_echelon} peça(s). "
-            f"Para o alvo de {alvo_echelon} peça(s), sugerimos comprar {sugestao_compra}."
-        )
     else:
         exp_compra = (
-            f"Loja inteira ({h_compra} dias): {estoque_echelon} peça(s) entre Casa ({casa_disponivel}), "
-            f"compras a caminho ({compras_caminho}), Full ({full_aptas}) e trânsito Full ({transito_full}) "
-            f"já cobrem o alvo de {alvo_echelon}."
+            f"Canal Casa e Full ({h_compra} dias): {casa_disponivel} em Casa + {compras_caminho} a caminho "
+            f"e {full_aptas} no Full (+{transito_full} em trânsito) já cobrem a meta de Casa ({alvo_casa_compra})."
         )
 
-    if summary.base_previsao == "SEM_HISTORICO":
+    if summary.base_previsao == "SEM_VENDAS_RECENTES":
+        exp_resumo = f"Sem vendas nos últimos {summary.dias_sem_venda_pre_corte or 90} dias; revisar antes de repor."
+    elif summary.base_previsao == "SEM_HISTORICO":
         exp_resumo = "Histórico insuficiente para estimar vendas."
     else:
         exp_resumo = f"Vende cerca de {_fmt_rate(summary.taxa_diaria_ajustada * 7)} peças por semana."

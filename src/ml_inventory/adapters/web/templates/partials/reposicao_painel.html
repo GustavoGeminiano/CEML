@@ -12,7 +12,7 @@
 
 {% if vinculo_pendencias_count %}
 <div class="alert alert-info" role="alert">
-  <strong>Pendências de vínculo em aberto ({{ vinculo_pendencias_count }}{% if vinculo_pendencias_rows and vinculo_pendencias_rows > vinculo_pendencias_count %} · {{ vinculo_pendencias_rows }} vendas{% endif %}):</strong>
+  <strong>Pendências de vínculo em aberto ({{ vinculo_pendencias_count }}{% if vinculo_pendencias_rows and vinculo_pendencias_rows > vinculo_pendencias_count %} · {{ vinculo_pendencias_rows }} vendas{% endif %}{% if vinculo_full_groups %} · {{ vinculo_full_groups }} no Full{% endif %}):</strong>
   vendas ou posições do Full sem vínculo com o catálogo não entram no cálculo até você resolver em
   <a href="/pendencias">Pendências</a>.
 </div>
@@ -70,8 +70,11 @@
       {% if item.cor %}{{ item.cor | fmt_color }}{% endif %}
       {% if item.tamanho %}{% if item.cor %} · {% endif %}{{ item.tamanho }}{% endif %}
       {% if vc %}{% if item.cor or item.tamanho %} · {% endif %}{{ vc }}{% endif %}
+      {% if item.taxa_diaria_total > 0 %} · ~{{ ("%.1f" | format(item.taxa_diaria_total * 7)) | replace(".", ",") }} pç/sem{% endif %}
     </div>
-    {% if show_risk_alert %}
+    {% if item.base_previsao == "SEM_VENDAS_RECENTES" %}
+    <span class="badge badge-warn">Revisar antes de repor</span>
+    {% elif show_risk_alert %}
     <span class="badge badge-danger">Risco de faltar antes da chegada</span>
     {% elif item.full_aptas == 0 and item.transito_full_reconciliado > 0 %}
     <span class="badge badge-info">Aguardando entrada no Full</span>
@@ -89,6 +92,9 @@
   <td class="num" data-label="Sugestão de Casa" title="{{ item.frase_compra }}">
     {% if item.sugestao_compra > 0 %}
     <span class="stock-main-num">{{ item.sugestao_compra }}</span>
+    {% if item.falta_para_completar_full > 0 %}
+    <div class="muted">Inclui {{ item.falta_para_completar_full }} p/ Full</div>
+    {% endif %}
     {% else %}
     <span class="muted">0</span>
     {% endif %}

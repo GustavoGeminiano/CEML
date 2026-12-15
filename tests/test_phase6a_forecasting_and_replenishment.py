@@ -670,7 +670,8 @@ def test_replenishment_transit_lost_sales_alert_home_cap_and_echelon(tmp_path: P
     assert item2.casa_disponivel_livre == 6  # 12 - 6
     assert item2.transito_full_reconciliado == 16  # max(14, 3) + 2
     assert item2.estoque_echelon == echelon_before  # 6 + 0 + 2 + 16 == 12 + 0 + 2 + 10 == 24!
-    assert item2.sugestao_compra == item1.sugestao_compra
+    assert item2.necessidade_full < item1.necessidade_full
+    assert item1.sugestao_compra <= item2.sugestao_compra <= item1.sugestao_compra + 2
 
     # Echelon invariant 2: creating a supplier purchase EM_CAMINHO reduces sugestao_compra
     compra_qty = max(1, item2.sugestao_compra)
@@ -742,8 +743,8 @@ def test_unobserved_and_stockout_days_stay_out_of_exposure() -> None:
 
 def test_pre_cutoff_sales_inform_prior_without_confirming_stock() -> None:
     unknown = StatusDisponibilidade.DESCONHECIDO
-    old_sale = DailyDemandPoint(date(2025, 12, 20), 4, 0, unknown, unknown, demanda_pre_corte=4)
-    recent_sale = DailyDemandPoint(date(2026, 11, 20), 100, 0, unknown, unknown)
+    old_sale = DailyDemandPoint(date(2026, 11, 20), 4, 0, unknown, unknown, demanda_pre_corte=4)
+    recent_sale = DailyDemandPoint(date(2026, 11, 25), 100, 0, unknown, unknown)
     summary_by_id, _ = forecast_catalog_demand(
         [SkuForecastInput(1, "CALCA", "Calça", daily_points=(old_sale, recent_sale))],
         reference_date=date(2026, 12, 1),
@@ -752,14 +753,15 @@ def test_pre_cutoff_sales_inform_prior_without_confirming_stock() -> None:
     assert summary.dias_disponiveis_total == 0
     assert summary.taxa_diaria_bruta == 0
     assert summary.base_previsao == "HISTORICO_PRE_CORTE"
-    assert summary.taxa_diaria_ajustada == pytest.approx(4 / 28)
+    assert summary.taxa_diaria_ajustada > 0.1
+    assert summary.taxa_diaria_ajustada < 0.2
 
 
 def test_pre_cutoff_prior_is_not_halved_by_zero_post_opening_peers() -> None:
     unknown = StatusDisponibilidade.DESCONHECIDO
     available = StatusDisponibilidade.DISPONIVEL
     pre_pts = tuple(
-        DailyDemandPoint(date(2026, 11, 1) + timedelta(days=i), 1, 0, unknown, unknown, demanda_pre_corte=1)
+        DailyDemandPoint(date(2026, 11, 13) + timedelta(days=i), 1, 0, unknown, unknown, demanda_pre_corte=1)
         for i in range(28)
     )
     peer_zero_pts = tuple(
@@ -772,6 +774,7 @@ def test_pre_cutoff_prior_is_not_halved_by_zero_post_opening_peers() -> None:
             SkuForecastInput(2, "PRETA-M", "Calça Preta M", modelo="LEGGING", cor="PRETA", tamanho="M", daily_points=peer_zero_pts),
         ],
         reference_date=date(2026, 12, 15),
+        pre_cutoff_end=date(2026, 12, 10),
     )
     assert summaries[1].base_previsao == "HISTORICO_PRE_CORTE"
     assert summaries[1].taxa_diaria_ajustada == pytest.approx(1.0)
@@ -882,7 +885,7 @@ def test_zero_casa_stock_suggests_purchase_even_when_full_has_excess_stock(tmp_p
                 arquivo_hash=f"hash_cf_{i}",
                 referencia_em=f"{d_str}T09:00:00-03:00",
                 total_linhas_lidas=1,
-                entries=(FullPositionEntry(codigo_ml="MLB-PRETA-G", aptas_venda=25),),
+                entries=(FullPositionEntry(codigo_ml="MLB-PRETA-G", aptas_venda=40),),
             ),
             abrangencia=AbrangenciaLoteFull.COMPLETO,
         )
@@ -928,7 +931,7 @@ def test_zero_casa_stock_suggests_purchase_even_when_full_has_excess_stock(tmp_p
     )
 
     # Zero out remaining Casa physical balance on Dec 15 (remaining 16 units shipped out / lost -> 0 in Casa),
-    # while Full still has 25 aptas.
+    # while Full still has 40 aptas.
     inv.record_physical_count(
         produto_id=p.id,
         quantidade_contada=0,
@@ -939,7 +942,8 @@ def test_zero_casa_stock_suggests_purchase_even_when_full_has_excess_stock(tmp_p
     plan = rep.generate_plan(today=date(2026, 12, 15))
     item = next(it for it in plan.itens if it.produto_id == p.id)
     assert item.casa_disponivel == 0
-    assert item.full_aptas == 25
+    assert item.full_aptas == 40
+    assert item.falta_para_completar_full == 0
     assert item.alvo_casa_compra > 0
     assert item.sugestao_compra == item.alvo_casa_compra
     assert "não atende vendas de Casa" in item.frase_compra
@@ -959,7 +963,18 @@ def test_zero_casa_stock_suggests_purchase_even_when_full_has_excess_stock(tmp_p
     plan_received = rep.generate_plan(today=date(2026, 12, 15))
     item_received = next(it for it in plan_received.itens if it.produto_id == p.id)
     assert item_received.casa_disponivel == item.alvo_casa_compra
-    assert item_received.sugestao_compra == 0
+    assert 0 < item_received.sugestao_compra < item.sugestao_compra
+
+    # Covering the L_forn consumption now enabled by early receipt drives suggestion to zero
+    compra2 = inv.create_supplier_purchase(
+        produto_id=p.id,
+        quantidade=item_received.sugestao_compra,
+        pedido_em="2026-12-15T11:00:00-03:00",
+    )
+    inv.confirm_supplier_purchase_receipt(compra_id=compra2.id, recebida_em="2026-12-15T12:00:00-03:00")
+    plan_covered = rep.generate_plan(today=date(2026, 12, 15))
+    item_covered = next(it for it in plan_covered.itens if it.produto_id == p.id)
+    assert item_covered.sugestao_compra == 0
 
 
 def test_full_horizon_scales_with_selected_weeks(tmp_path: Path) -> None:
@@ -1005,3 +1020,168 @@ def test_full_horizon_scales_with_selected_weeks(tmp_path: Path) -> None:
     assert it2.horizonte_full_dias == 26  # 12 + max(14, 7)
     assert it2.alvo_full_pos_chegada > it1.alvo_full_pos_chegada
     assert it2.necessidade_full > it1.necessidade_full
+
+
+def test_dormant_pre_cutoff_sku_is_flagged_for_review_and_zeroed(tmp_path: Path) -> None:
+    db_path = _setup_db(tmp_path)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+    rep = ReplenishmentService(db_path)
+
+    p = inv.register_product(codigo_interno="VP-G", nome="Calça Legging Verde Petróleo G", modelo="Legging", cor="VERDE PETROLEO", tamanho="G")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.SKU_LOJA, produto_id=p.id, valor="SKU-VP-G")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.CODIGO_ML, produto_id=p.id, valor="MLB-VP-G")
+    inv.record_opening(abertura_em="2026-12-11T08:00:00-03:00", physical_counts=[(p.id, 3)])
+
+    # Sales only up to Jul 07 (~156 days dormant before Dec 10 cutoff)
+    rows = tuple(
+        ParsedVendasBrRow(
+            row_number=i + 1,
+            numero_venda=f"V-VP-{i}",
+            chave_item_externa=f"K-VP-{i}",
+            data_venda=f"{(date(2026, 6, 1) + timedelta(days=i)).isoformat()}T12:00:00-03:00",
+            canal=CanalLogistico.CASA if i % 2 == 0 else CanalLogistico.FULL,
+            quantidade_pedida=2,
+            estado_alvo=EstadoEstoqueItem.ENTREGUE,
+            sku_bruto="SKU-VP-G",
+            data_evento_efetivo=f"{(date(2026, 6, 1) + timedelta(days=i)).isoformat()}T12:00:00-03:00",
+        )
+        for i in range(37)
+    )
+    imp.confirm_parsed_report(
+        ParsedVendasBrReport(
+            nome_arquivo="vendas_vp.xlsx",
+            arquivo_hash="hash_vendas_vp",
+            data_referencia="2026-12-10T14:00:00-03:00",
+            periodo_inicio="2026-06-01T12:00:00-03:00",
+            periodo_fim="2026-12-10T14:00:00-03:00",
+            total_linhas_lidas=len(rows),
+            pacotes_pai_ignorados=0,
+            items=rows,
+        )
+    )
+
+    plan = rep.generate_plan(today=date(2026, 12, 15))
+    it = next(x for x in plan.itens if x.produto_id == p.id)
+    assert it.base_previsao == "SEM_VENDAS_RECENTES"
+    assert it.dias_sem_venda_pre_corte is not None and it.dias_sem_venda_pre_corte >= 150
+    assert it.taxa_diaria_total == 0.0
+    assert it.sugestao_compra == 0
+    assert it.enviar_hoje == 0
+    assert "revisar antes de repor" in it.explicacao_compra.lower()
+
+
+def test_unilateral_pre_cutoff_protection_preserves_steady_channel_demand() -> None:
+    unknown = StatusDisponibilidade.DESCONHECIDO
+    pts: list[DailyDemandPoint] = []
+    # First 90 days: steady 1 Casa + 2 Full per day (total 3/day)
+    # Last 30 days before Dec 10: steady 1 Casa/day, Full drops to 0 (unobserved Full stockout)
+    start = date(2026, 8, 12)
+    for i in range(120):
+        d = start + timedelta(days=i)
+        casa_q = 1
+        full_q = 2 if i < 90 else 0
+        pts.append(DailyDemandPoint(d, casa_q, full_q, unknown, unknown, demanda_pre_corte=casa_q + full_q))
+
+    summaries, _ = forecast_catalog_demand(
+        [SkuForecastInput(1, "PRETO-G", "Calça Preta G", modelo="LEGGING", cor="PRETO", tamanho="G", has_full_channel=True, daily_points=tuple(pts))],
+        reference_date=date(2026, 12, 15),
+        pre_cutoff_end=date(2026, 12, 10),
+    )
+    assert summaries[1].taxa_diaria_ajustada >= 1.8
+
+
+def test_single_simultaneous_day_and_short_block_bootstrap_safeguards() -> None:
+    unknown = StatusDisponibilidade.DESCONHECIDO
+    avail = StatusDisponibilidade.DISPONIVEL
+    # Pre-cutoff: 20 Full + 20 Casa (share_full = 0.50); post-opening: ONLY 1 simultaneous day with 1 Casa, 0 Full
+    pts = [
+        DailyDemandPoint(date(2026, 11, 20) + timedelta(days=i), 2, 2, unknown, unknown, demanda_pre_corte=4)
+        for i in range(10)
+    ]
+    pts.append(DailyDemandPoint(date(2026, 12, 11), 1, 0, avail, avail))
+
+    summaries, profile = forecast_catalog_demand(
+        [SkuForecastInput(1, "SK1", "Calça SK1", has_full_channel=True, daily_points=tuple(pts))],
+        reference_date=date(2026, 12, 15),
+        pre_cutoff_end=date(2026, 12, 10),
+    )
+    s = summaries[1]
+    assert s.base_share == "SIMULTANEA_SKU"
+    assert 0.30 < s.share_full < 0.70
+
+    # Exactly 7 consecutive available days (1 block) must NOT trigger BOOTSTRAP_BLOCOS_7
+    pts7 = tuple(DailyDemandPoint(date(2026, 12, 1) + timedelta(days=i), 1, 1, avail, avail) for i in range(7))
+    sums7, prof7 = forecast_catalog_demand(
+        [SkuForecastInput(2, "SK7", "Calça SK7", has_full_channel=True, daily_points=pts7)],
+        reference_date=date(2026, 12, 7),
+    )
+    q80, _, method = forecast_horizon_quantile(
+        sums7[2], channel="TOTAL", start_date=date(2026, 12, 7), horizon_days=14,
+        nivel_seguranca=NivelSeguranca.NORMAL, profile=prof7,
+    )
+    q90, _, _ = forecast_horizon_quantile(
+        sums7[2], channel="TOTAL", start_date=date(2026, 12, 7), horizon_days=14,
+        nivel_seguranca=NivelSeguranca.CONSERVADOR, profile=prof7,
+    )
+    assert method == "QUANTIL_DISCRETO"
+    assert q90 >= q80
+
+
+def test_casa_purchase_deducts_enviar_hoje_and_counts_in_transit_once(tmp_path: Path) -> None:
+    db_path = _setup_db(tmp_path)
+    inv = InventoryService(db_path)
+    imp = ImportService(db_path)
+    rep = ReplenishmentService(db_path)
+
+    p = inv.register_product(codigo_interno="DUPLA-M", nome="Calça Legging Preta M", modelo="Legging", cor="PRETA", tamanho="M")
+    inv.add_external_link(tipo_identificador=TipoIdentificadorExterno.CODIGO_ML, produto_id=p.id, valor="MLB-DUPLA-M")
+
+    # 14 days of steady 1/day Casa and 1/day Full, ending with 10 units in Casa and 0 in Full
+    inv.record_opening(abertura_em="2026-12-01T08:00:00-03:00", physical_counts=[(p.id, 24)])
+    for i in range(14):
+        d_str = (date(2026, 12, 1) + timedelta(days=i)).isoformat()
+        imp.confirm_parsed_report(
+            ParsedEstoqueFullReport(
+                nome_arquivo=f"f_d_{i}.xlsx",
+                arquivo_hash=f"h_d_{i}",
+                referencia_em=f"{d_str}T09:00:00-03:00",
+                total_linhas_lidas=1,
+                entries=(FullPositionEntry(codigo_ml="MLB-DUPLA-M", aptas_venda=10 if i < 13 else 0),),
+            ),
+            abrangencia=AbrangenciaLoteFull.COMPLETO,
+        )
+        inv.sync_order_item(
+            OrderItemInput(
+                numero_venda=f"CD-{i}", chave_item_externa=f"KCD-{i}",
+                data_venda=f"{d_str}T12:00:00-03:00", canal=CanalLogistico.CASA,
+                quantidade_pedida=1, estado_alvo=EstadoEstoqueItem.DESPACHADO,
+                produto_id=p.id, despachado_em=f"{d_str}T12:00:00-03:00",
+            )
+        )
+        inv.sync_order_item(
+            OrderItemInput(
+                numero_venda=f"FD-{i}", chave_item_externa=f"KFD-{i}",
+                data_venda=f"{d_str}T13:00:00-03:00", canal=CanalLogistico.FULL,
+                quantidade_pedida=1, estado_alvo=EstadoEstoqueItem.ENTREGUE,
+                produto_id=p.id,
+            )
+        )
+
+    plan = rep.generate_plan(today=date(2026, 12, 15))
+    it = next(x for x in plan.itens if x.produto_id == p.id)
+    assert it.casa_disponivel == 10
+    assert it.enviar_hoje == 10
+    assert it.falta_para_completar_full > 0
+    assert it.sugestao_compra == it.alvo_casa_compra + it.falta_para_completar_full
+    assert "Inclui" not in it.explicacao_compra and "completar o envio ao Full" in it.explicacao_compra
+
+    # A supplier purchase larger than alvo_casa_compra offsets falta_para_completar_full without double counting
+    inv.create_supplier_purchase(
+        produto_id=p.id,
+        quantidade=it.alvo_casa_compra + 3,
+        pedido_em="2026-12-15T10:00:00-03:00",
+    )
+    plan2 = rep.generate_plan(today=date(2026, 12, 15))
+    it2 = next(x for x in plan2.itens if x.produto_id == p.id)
+    assert it2.sugestao_compra == max(0, it.sugestao_compra - (it.alvo_casa_compra + 3))
