@@ -165,6 +165,23 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         else []
     )
     has_fvb = bool(fvb_rows)
+    package_totals = {
+        row["pacote_id"]: int(row["total_centavos"])
+        for row in fvb_rows
+        if row["chave_financeira"].startswith("pkg:") and row["total_centavos"] is not None
+    }
+    packages_with_revenue = {
+        row["pacote_id"] for row in fvb_rows
+        if row["chave_financeira"].startswith("pkg:") and row["receita_informada"]
+    }
+    packages_with_units = {
+        row["pacote_id"] for row in fvb_rows
+        if row["chave_financeira"].startswith("pkg:") and row["unidades"] > 0
+    }
+    package_components = defaultdict(int)
+    report_adjustment = 0
+    missing_report_revenue = 0
+    totals["discounts"] = 0
 
     for entry in cursor.execute(
         """
@@ -183,8 +200,6 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             elif kind in _OUTFLOWS:
                 totals["payments"] += amount_cents
         if entry["accrual"]:
-            if has_fvb and entry["category"] == "Vendas BR" and str(entry["origin"]).startswith("ML:"):
-                continue
             if kind in _OUTFLOWS:
                 totals[_OUTFLOWS[kind]] += amount_cents
                 if amount_cents == 0 and not entry["origin"].startswith(("ML:", "item:")):
@@ -229,7 +244,6 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         cr = int(frow["cancelamentos_reembolsos_centavos"])
         tot = frow["total_centavos"]
         calc_tot = rp + ac + tv + re_env + te + db + cr
-        eff_tot = int(tot) if tot is not None else calc_tot
         canal_key = "FULL" if frow["canal"] == "FULL" else "CASA"
         units_val = int(frow["unidades"])
 
@@ -251,17 +265,20 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         if is_canc:
             cancelled_count += 1
             cancelled_revenue += max(0, rp)
-            if eff_tot < 0:
-                totals["fees"] += abs(eff_tot)
-            elif eff_tot > 0:
-                totals["credits"] += eff_tot
-            continue
+        else:
+            if rp > 0 or units_val > 0:
+                has_sales = True
+            if not frow["receita_informada"] and frow["pacote_id"] not in packages_with_revenue:
+                missing_report_revenue += 1
+            totals["revenue"] += rp
+            by_channel[canal_key]["revenue"] += rp
+            if ckey.startswith("pkg:") or frow["pacote_id"] not in packages_with_units:
+                by_channel[canal_key]["units"] += units_val
 
-        if rp > 0 or units_val > 0:
-            has_sales = True
-        totals["revenue"] += max(0, rp)
-        by_channel[canal_key]["revenue"] += max(0, rp)
-        by_channel[canal_key]["units"] += units_val
+        # A full cancellation excludes product revenue from gross sales. Offset only
+        # the matching refund, retaining any charges or unclassified differences.
+        booked_revenue = 0 if is_canc else rp
+        booked_refund = min(0, cr + rp) if is_canc and cr < 0 else cr
 
         if tv < 0:
             totals["fees"] += abs(tv)
@@ -275,7 +292,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             totals["credits"] += frete_liq
 
         if db < 0:
-            totals["fees"] += abs(db)
+            totals["discounts"] += abs(db)
         elif db > 0:
             totals["credits"] += db
 
@@ -284,18 +301,23 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         elif ac > 0:
             totals["credits"] += ac
 
-        if cr < 0:
-            totals["refunds"] += abs(cr)
-        elif cr > 0:
-            totals["credits"] += cr
+        if booked_refund < 0:
+            totals["refunds"] += abs(booked_refund)
+        elif booked_refund > 0:
+            totals["credits"] += booked_refund
 
-        if tot is not None and int(tot) != calc_tot:
-            delta = int(tot) - calc_tot
-            fvb_mismatch_count += 1
-            if delta < 0:
-                totals["fees"] += abs(delta)
-            elif delta > 0:
-                totals["credits"] += delta
+        booked_total = booked_revenue + ac + tv + re_env + te + db + booked_refund
+        if frow["pacote_id"] in package_totals:
+            package_components[frow["pacote_id"]] += booked_total
+        else:
+            delta = (int(tot) if tot is not None else calc_tot) - booked_total
+            report_adjustment += delta
+            fvb_mismatch_count += delta != 0
+
+    for pkg_id, total in package_totals.items():
+        delta = total - package_components[pkg_id]
+        report_adjustment += delta
+        fvb_mismatch_count += delta != 0
 
     if fvb_mismatch_count > 0:
         pending.append(
@@ -507,6 +529,12 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         for entry in entries:
             pending.append(f"Lançamento {entry['id']}: vincule a receita a um item elegível do mês (origem item:<id>).")
 
+    if missing_report_revenue:
+        incomplete.add("revenue")
+        pending.append(
+            f"A Vendas BR deixou a receita de produtos em branco em {missing_report_revenue} venda(s)."
+        )
+
     if (has_sales or totals["fees"]) and "fee" not in confirmed:
         incomplete.add("fees")
         pending.append("Confira as tarifas e fretes do extrato. Registre diferenças e confirme a conferência mensal.")
@@ -515,7 +543,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         pending.append("Confira os reembolsos do extrato. Registre os valores e confirme a conferência mensal.")
 
     net_revenue = totals["revenue"] - totals["refunds"]
-    ml_net_payout = net_revenue + totals["credits"] - totals["fees"]
+    ml_net_payout = net_revenue + totals["credits"] - totals["fees"] - totals["discounts"] + report_adjustment
     margin_before_ads = ml_net_payout - totals["cogs"]
     post_ads_result = margin_before_ads - ads_expenses
     operating_expenses = totals["expenses"] - ads_expenses
@@ -528,6 +556,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         "incomplete": sorted(incomplete),
         "net_revenue": net_revenue,
         "ml_net_payout": ml_net_payout,
+        "report_adjustment": report_adjustment,
         "cancelled_count": cancelled_count,
         "cancelled_revenue": cancelled_revenue,
         "has_vendas_br_finance": has_fvb,

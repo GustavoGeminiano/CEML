@@ -1162,6 +1162,7 @@ def _upsert_finance_vendas_br_row(
     estado_ml_bruto: str | None,
     cancelada_integral: int,
     receita_produtos: int,
+    receita_informada: bool,
     acrescimo_liquido: int,
     tarifa_venda: int,
     receita_envio: int,
@@ -1171,6 +1172,8 @@ def _upsert_finance_vendas_br_row(
     total_centavos: int | None,
     importacao_id: int | None,
     now: str,
+    closed_months: set[str],
+    report_date: str | None,
 ) -> bool:
     existing = cur.execute(
         """
@@ -1178,7 +1181,7 @@ def _upsert_finance_vendas_br_row(
                canal, unidades, estado_ml_bruto, cancelada_integral,
                receita_produtos_centavos, acrescimo_liquido_centavos, tarifa_venda_centavos,
                receita_envio_centavos, tarifa_envio_centavos, descontos_bonus_centavos,
-               cancelamentos_reembolsos_centavos, total_centavos
+               cancelamentos_reembolsos_centavos, total_centavos, receita_informada
         FROM finance_vendas_br
         WHERE chave_financeira = ?
         """,
@@ -1203,8 +1206,28 @@ def _upsert_finance_vendas_br_row(
         descontos_bonus,
         reembolso,
         total_centavos,
+        int(receita_informada),
     )
-    changed = existing is None or tuple(existing) != new_tuple
+    if existing is not None:
+        if existing["competencia"] in closed_months:
+            return False
+        previous = cur.execute(
+            """
+            SELECT f.importacao_id, i.data_referencia
+            FROM finance_vendas_br f LEFT JOIN importacoes i ON i.id = f.importacao_id
+            WHERE f.chave_financeira = ?
+            """,
+            (chave_financeira,),
+        ).fetchone()
+        old_date = previous["data_referencia"]
+        old_id = previous["importacao_id"]
+        if old_date and report_date and old_date != report_date:
+            if report_date < old_date:
+                return False
+        elif old_id is not None and importacao_id is not None and importacao_id < old_id:
+            return False
+        if tuple(existing) == new_tuple and (importacao_id is None or importacao_id == old_id):
+            return False
 
     cur.execute(
         """
@@ -1213,8 +1236,8 @@ def _upsert_finance_vendas_br_row(
             mes_tarifas_ml, canal, unidades, estado_ml_bruto, cancelada_integral,
             receita_produtos_centavos, acrescimo_liquido_centavos, tarifa_venda_centavos,
             receita_envio_centavos, tarifa_envio_centavos, descontos_bonus_centavos,
-            cancelamentos_reembolsos_centavos, total_centavos, importacao_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cancelamentos_reembolsos_centavos, total_centavos, receita_informada, importacao_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(chave_financeira) DO UPDATE SET
             numero_venda = excluded.numero_venda,
             pacote_id = excluded.pacote_id,
@@ -1233,12 +1256,13 @@ def _upsert_finance_vendas_br_row(
             descontos_bonus_centavos = excluded.descontos_bonus_centavos,
             cancelamentos_reembolsos_centavos = excluded.cancelamentos_reembolsos_centavos,
             total_centavos = excluded.total_centavos,
+            receita_informada = excluded.receita_informada,
             importacao_id = COALESCE(excluded.importacao_id, finance_vendas_br.importacao_id),
             updated_at = excluded.updated_at
         """,
         (chave_financeira, *new_tuple, importacao_id, now),
     )
-    return changed
+    return True
 
 
 def sync_vendas_br_finance(
@@ -1251,8 +1275,7 @@ def sync_vendas_br_finance(
     """Synchronize `Vendas BR` operation-level finances by `data_venda` competence.
 
     Protects closed months (`finance_history` latest event `'Fechado'`) and never alters
-    manual `finance_entry` records. In open months covered by this sync, removes obsolete
-    legacy `ML:%` / `'Vendas BR'` entries from `finance_entry` so nothing double-counts.
+    manual `finance_entry` records. Replaces legacy charges only for covered operations.
     """
     if month is not None:
         first(month)
@@ -1267,6 +1290,15 @@ def sync_vendas_br_finance(
             raise ValueError(
                 f"A competência {month} está fechada. Reabra o mês antes de reimportar tarifas."
             )
+
+        report_date = getattr(report, "data_referencia", None)
+        if importacao_id is None and getattr(report, "arquivo_hash", None):
+            confirmed = cur.execute(
+                "SELECT id FROM importacoes WHERE tipo='VENDAS_BR' AND status='CONFIRMADA' AND arquivo_hash=?",
+                (report.arquivo_hash,),
+            ).fetchone()
+            if confirmed is not None:
+                importacao_id = confirmed["id"]
 
         now = datetime.now(SAO_PAULO_TZ).isoformat(timespec="seconds")
         items = list(getattr(report, "items", ()) or ())
@@ -1310,7 +1342,8 @@ def sync_vendas_br_finance(
         rows_synced = 0
         rows_changed = 0
         components_count = 0
-        synced_months: set[str] = set()
+        legacy_refs: set[str] = set()
+        package_children: dict[str, set[str]] = defaultdict(set)
 
         for row in items:
             raw_rec = getattr(row, "receita_produtos_centavos", None)
@@ -1324,10 +1357,13 @@ def sync_vendas_br_finance(
             reemb = getattr(row, "reembolso_centavos", None)
             tot_brl = getattr(row, "total_centavos", None)
 
+            db_item = _lookup_vendas_db_item(cur, row, counts)
+            pkg_id = getattr(row, "pacote_id", None)
+            if db_item is not None and pkg_id:
+                package_children[pkg_id].add(f"ML:{db_item['id']}")
             if all(v is None for v in (own_rec, acrescimo, tv, re_envio, te, db, reemb, tot_brl)):
                 continue
 
-            db_item = _lookup_vendas_db_item(cur, row, counts)
             raw_data_venda = getattr(row, "data_venda", None)
             if not raw_data_venda and db_item is not None:
                 raw_data_venda = db_item["data_venda"]
@@ -1354,7 +1390,7 @@ def sync_vendas_br_finance(
             is_exchange_child = bool(getattr(row, "requer_revisao_troca", False)) and bool(
                 getattr(row, "pacote_id", None)
             )
-            if is_exchange_child and all(v is None for v in (own_rec, tv, re_envio, te, db, reemb, tot_brl)):
+            if is_exchange_child and all(v is None for v in (own_rec, acrescimo, tv, re_envio, te, db, reemb, tot_brl)):
                 continue
 
             rp_i = int(own_rec or 0)
@@ -1392,6 +1428,7 @@ def sync_vendas_br_finance(
                 estado_ml_bruto=getattr(row, "status_ml_bruto", None),
                 cancelada_integral=int(full_cancel),
                 receita_produtos=rp_i,
+                receita_informada=own_rec is not None,
                 acrescimo_liquido=ac_i,
                 tarifa_venda=tv_i,
                 receita_envio=re_i,
@@ -1401,11 +1438,14 @@ def sync_vendas_br_finance(
                 total_centavos=int(tot_brl) if tot_brl is not None else None,
                 importacao_id=importacao_id,
                 now=now,
+                closed_months=closed_months,
+                report_date=report_date,
             )
             rows_synced += 1
             if changed:
                 rows_changed += 1
-            synced_months.add(row_comp)
+            if db_item is not None:
+                legacy_refs.add(f"ML:{db_item['id']}")
             components_count += sum(
                 1 for v in (tv, re_envio, te, db, reemb) if v is not None
             )
@@ -1437,7 +1477,7 @@ def sync_vendas_br_finance(
             raw_te = None if "tarifa_envio" in covered else pkg_te_raw
             raw_db = None if "descontos_bonus" in covered else getattr(pkg, "descontos_bonus_centavos", None)
             raw_cr = None if "reembolso" in covered else getattr(pkg, "reembolso_centavos", None)
-            raw_tot = None if covered else getattr(pkg, "total_centavos", None)
+            raw_tot = getattr(pkg, "total_centavos", None)
 
             if all(v is None for v in (raw_rp, raw_ac, raw_tv, raw_re, raw_te, raw_db, raw_cr, raw_tot)):
                 continue
@@ -1475,6 +1515,7 @@ def sync_vendas_br_finance(
                 estado_ml_bruto=getattr(pkg, "estado_ml_bruto", None),
                 cancelada_integral=int(full_cancel),
                 receita_produtos=rp_i,
+                receita_informada=raw_rp is not None or "receita" in covered,
                 acrescimo_liquido=ac_i,
                 tarifa_venda=tv_i,
                 receita_envio=re_i,
@@ -1484,26 +1525,32 @@ def sync_vendas_br_finance(
                 total_centavos=int(raw_tot) if raw_tot is not None else None,
                 importacao_id=importacao_id,
                 now=now,
+                closed_months=closed_months,
+                report_date=report_date,
             )
             rows_synced += 1
             if changed:
                 rows_changed += 1
-            synced_months.add(pkg_comp)
+            legacy_refs.add(f"ML:pkg:{pkg.pacote_id}")
+            if raw_tot is not None:
+                legacy_refs.update(package_children[pkg.pacote_id])
             components_count += sum(
                 1 for v in (raw_tv, raw_re, raw_te, raw_db, raw_cr) if v is not None
             )
 
-        months_to_clean = ({month} if month is not None else synced_months) - closed_months
-        for m in sorted(months_to_clean):
-            cur.execute(
+        for prefix in sorted(legacy_refs):
+            entries = cur.execute(
                 """
-                DELETE FROM finance_entry
+                SELECT id, day, paid_on FROM finance_entry
                 WHERE category = 'Vendas BR'
-                  AND origin LIKE 'ML:%'
-                  AND day >= ? AND day < ?
+                  AND origin IN (?, ?, ?, ?, ?)
                 """,
-                (f"{m}-01", f"{m}-32"),
-            )
+                tuple(f"{prefix}:{part}" for part in ("venda", "envio", "bonus_envio", "receita_envio", "reembolso")),
+            ).fetchall()
+            for entry in entries:
+                if entry["day"][:7] not in closed_months and not entry["paid_on"]:
+                    cur.execute("DELETE FROM finance_entry WHERE id = ?", (entry["id"],))
+                    rows_changed += cur.rowcount
 
         return {
             "rows_synced": rows_synced,

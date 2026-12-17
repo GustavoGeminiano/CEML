@@ -75,7 +75,7 @@
       ('refunds', 'Reembolsos confirmados'),
       ('fees', 'Taxas e fretes líquidos ML'),
       ('credits', 'Créditos e bônus ML'),
-      ('ml_net_payout', 'Repasse líquido ML ("Você recebeu")'),
+      ('ml_net_payout', 'Repasse líquido estimado do ML'),
       ('cogs', 'Custo das peças vendidas'),
       ('ads_expenses', 'Publicidade (ML Ads)'),
       ('post_ads_result', 'Sobra Pós-Ads'),
@@ -105,7 +105,13 @@
     <div class="cefml-cascade-row"><span>(−) Reembolsos e cancelamentos</span><strong>{{ money(b.refunds) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) Taxas e fretes líquidos ML</span><strong>{{ money(b.fees) }}</strong></div>
     <div class="cefml-cascade-row"><span>(+) Créditos, bônus e estornos positivos</span><strong>{{ money(b.credits) }}</strong></div>
-    <div class="cefml-cascade-row subtotal"><span>(=) Repasse líquido Mercado Livre ("Você recebeu")</span><strong>{{ money(b.ml_net_payout) }}</strong></div>
+    {% if b.discounts %}
+    <div class="cefml-cascade-row"><span>(−) Descontos da Vendas BR</span><strong>{{ money(b.discounts) }}</strong></div>
+    {% endif %}
+    {% if b.report_adjustment %}
+    <div class="cefml-cascade-row"><span>Diferença não classificada da Vendas BR</span><strong>{{ money(b.report_adjustment) }}</strong></div>
+    {% endif %}
+    <div class="cefml-cascade-row subtotal"><span>(=) Repasse líquido estimado do Mercado Livre</span><strong>{{ money(b.ml_net_payout) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) CMV das peças vendidas (Casa + Full)</span><strong>{{ money(b.cogs) }}</strong></div>
     <div class="cefml-cascade-row subtotal"><span>(=) Margem antes do Ads</span><strong>{{ money(b.margin_before_ads) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) Publicidade (ML Ads)</span><strong>{{ money(b.ads_expenses) }}</strong></div>

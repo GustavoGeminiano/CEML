@@ -87,7 +87,7 @@ def test_real_ml_packages_shipping_passthrough_competence_and_cancellations(tmp_
         conn.execute(
             """
             INSERT INTO finance_entry(day, kind, description, category, cents, origin)
-            VALUES ('2026-12-01', 'fee', 'Tarifa legada errada', 'Vendas BR', 9999, 'ML:999:venda')
+            VALUES ('2026-12-01', 'fee', 'Tarifa legada errada', 'Vendas BR', 9999, 'ML:pkg:2000016455054531:venda')
             """
         )
         # Seed manual PJ entry in Dec that MUST be preserved during open-month cleanup
@@ -253,7 +253,7 @@ def test_real_ml_packages_shipping_passthrough_competence_and_cancellations(tmp_
 
         nov = balance(conn, "2026-11")
         assert nov["revenue"] == 0
-        assert nov["fees"] == 0
+        assert nov["fees"] == 847 + 825
         assert nov["ml_net_payout"] == 0
         assert nov["cancelled_count"] == 1
         assert nov["cancelled_revenue"] == 6776
@@ -409,3 +409,88 @@ def test_exchange_parent_row_and_closed_month_protection(tmp_path: Path) -> None
         except ValueError:
             raised = True
         assert raised
+
+
+def test_reimport_reconciles_package_total_and_preserves_other_legacy_charges(tmp_path: Path) -> None:
+    db_path = tmp_path / "recovery.db"
+    migrate_database(db_path)
+    inv = InventoryService(db_path)
+    inv.record_opening(abertura_em="2026-11-01T08:00:00-03:00", physical_counts=[])
+    imp = ImportService(db_path)
+    sale_date = "5 de dezembro de 2026 14:00 hs."
+    rows = [
+        {
+            "N.º de venda": "PKG",
+            "Data de venda": sale_date,
+            "Estado": "Pacote de 2 produtos",
+            "Tarifas de envio (BRL)": -10,
+            "Total (BRL)": 65,
+        },
+        {
+            "N.º de venda": "CHILD-1",
+            "Data de venda": sale_date,
+            "Estado": "Entregue",
+            "Pacote de diversos produtos": "Sim",
+            "Unidades": 1,
+            "# de anúncio": "MLB1",
+            "Receita por produtos (BRL)": 50,
+            "Tarifa de venda e impostos (BRL)": -5,
+            "Total (BRL)": 45,
+        },
+        {
+            "N.º de venda": "CHILD-2",
+            "Data de venda": sale_date,
+            "Estado": "Entregue",
+            "Pacote de diversos produtos": "Sim",
+            "Unidades": 1,
+            "# de anúncio": "MLB2",
+            "Receita por produtos (BRL)": 30,
+            "Tarifa de venda e impostos (BRL)": -3,
+        },
+        {
+            "N.º de venda": "UNKNOWN",
+            "Data de venda": sale_date,
+            "Estado": "Entregue",
+            "Unidades": 1,
+            "# de anúncio": "MLB3",
+            "Tarifa de venda e impostos (BRL)": -5,
+            "Total (BRL)": 20,
+        },
+    ]
+    report = parse_xlsx_bytes(_build_full_vendas_xlsx(rows), filename="vendas.xlsx")
+    imp.confirm_parsed_report(report)
+    with closing(connect_sqlite(db_path)) as conn:
+        conn.execute("DELETE FROM finance_vendas_br")
+        conn.executemany(
+            """
+            INSERT INTO finance_entry(day,kind,description,category,cents,origin)
+            VALUES (?, 'fee', 'Tarifa', 'Vendas BR', ?, ?)
+            """,
+            [
+                ("2027-01-01", 1000, "ML:pkg:PKG:envio"),
+                ("2026-12-01", 200, "ML:pkg:OUTRO:envio"),
+                ("2026-12-01", 300, "complemento-manual"),
+            ],
+        )
+        conn.commit()
+
+    assert not imp.preview_parsed_report(report).ja_importado_identico
+    imp.recover_confirmed_vendas_finance(report)
+    assert imp.preview_parsed_report(report).ja_importado_identico
+    with closing(connect_sqlite(db_path)) as conn:
+        dec = balance(conn, "2026-12")
+        assert dec["revenue"] == 8000
+        assert "revenue" in dec["incomplete"]
+        assert dec["fees"] == 2800
+        assert dec["credits"] == 0
+        assert dec["report_adjustment"] == 2800
+        assert dec["ml_net_payout"] == 6500 + 2000 - 200 - 300
+        assert balance(conn, "2027-01")["fees"] == 0
+
+    rows[0]["Total (BRL)"] = 61
+    corrected = parse_xlsx_bytes(_build_full_vendas_xlsx(rows), filename="corrigida.xlsx")
+    imp.confirm_parsed_report(corrected)
+    assert imp.preview_parsed_report(report).ja_importado_identico
+    imp.recover_confirmed_vendas_finance(report)
+    with closing(connect_sqlite(db_path)) as conn:
+        assert balance(conn, "2026-12")["ml_net_payout"] == 6100 + 2000 - 200 - 300

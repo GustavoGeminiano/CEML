@@ -399,7 +399,19 @@ def create_app(
             with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
                 finance.ensure_initial_cefml_defaults(conn)
 
+        def _recover_sales_finance() -> None:
+            try:
+                if report_files.read("vendas") is None:
+                    return
+                filename, data = report_files.content("vendas")
+                report = parse_xlsx_bytes(data, filename=filename)
+                if isinstance(report, ParsedVendasBrReport):
+                    ImportService(db_path_obj).recover_confirmed_vendas_finance(report)
+            except (InventoryError, OSError, ValueError, KeyError):
+                logging.getLogger(__name__).warning("Reimporte a Vendas BR para recuperar a projeção financeira.")
+
         await run_in_threadpool(_init_cefml_defaults)
+        await run_in_threadpool(_recover_sales_finance)
         worker = asyncio.create_task(automatic_backups())
         ml_worker = asyncio.create_task(automatic_ml_sync())
         try:

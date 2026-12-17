@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -1831,9 +1832,10 @@ class ImportService:
         detalhes_pendentes: list[dict[str, object]] = []
 
         backfill = 0
+        closed_months = finance._closed_months(conn) if ja_identico else set()
         for row in rows:
             if ja_identico:
-                if self._existing_revenue_item(conn, row) is not None:
+                if row.data_venda[:7] not in closed_months and self._existing_revenue_item(conn, row) is not None:
                     counts["atualizados"] += 1
                     backfill += 1
                 else:
@@ -1853,28 +1855,16 @@ class ImportService:
                     }
                 )
 
-        if ja_identico and not backfill and getattr(report, "pacotes_financeiro", None) is not None:
-            # Check if finance_vendas_br still needs backfill for existing open-month items
-            existing_imp = conn.execute(
-                "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
-                (report.arquivo_hash,),
-            ).fetchone()
-            if existing_imp is not None:
-                has_fvb = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='finance_vendas_br';"
-                ).fetchone()
-                if has_fvb is not None:
-                    synced_already = conn.execute(
-                        "SELECT 1 FROM finance_vendas_br WHERE importacao_id = ? LIMIT 1;",
-                        (existing_imp["id"],),
-                    ).fetchone()
-                    if synced_already is None and any(
-                        getattr(r, "receita_produtos_centavos", None) is not None
-                        or getattr(r, "tarifa_venda_centavos", None) is not None
-                        or getattr(r, "total_centavos", None) is not None
-                        for r in rows
-                    ):
-                        backfill = 1
+        if ja_identico and not backfill:
+            # Use the same synchronization as confirmation to recognize package-only
+            # reports, overlapping files and already closed periods.
+            conn.execute("SAVEPOINT vendas_br_finance_preview")
+            try:
+                result = self._sync_confirmed_vendas_finance(conn, replace(report, items=rows))
+                backfill = result["rows_changed"]
+            finally:
+                conn.execute("ROLLBACK TO vendas_br_finance_preview")
+                conn.execute("RELEASE vendas_br_finance_preview")
 
         return ImportPreviewResult(
             tipo=TipoImportacao.VENDAS_BR,
@@ -1896,18 +1886,39 @@ class ImportService:
             avisos=report.avisos,
         )
 
+    @staticmethod
+    def _confirmed_vendas_import(conn: sqlite3.Connection, report: ParsedVendasBrReport) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
+            (report.arquivo_hash,),
+        ).fetchone()
+
+    def _sync_confirmed_vendas_finance(
+        self, conn: sqlite3.Connection, report: ParsedVendasBrReport
+    ) -> dict[str, int]:
+        existing_import = self._confirmed_vendas_import(conn, report)
+        if existing_import is None:
+            return {"rows_changed": 0}
+        return finance.sync_vendas_br_finance(conn, report, importacao_id=int(existing_import["id"]))
+
+    def recover_confirmed_vendas_finance(self, report: ParsedVendasBrReport) -> None:
+        """Restore finance from the local inbox after checking the confirmed file hash."""
+        with closing(self._connect()) as conn, transaction(conn):
+            rows = self._match_sales_items(conn, report)
+            self._sync_confirmed_vendas_finance(conn, replace(report, items=rows))
+
     def _confirm_vendas_br(
         self, conn: sqlite3.Connection, report: ParsedVendasBrReport
     ) -> ImportExecutionResult:
         rows = self._match_sales_items(conn, report)
         matched_report = replace(report, items=rows)
-        existing_import = conn.execute(
-            "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
-            (report.arquivo_hash,),
-        ).fetchone()
+        existing_import = self._confirmed_vendas_import(conn, report)
         if existing_import is not None:
             updated = 0
+            closed_months = finance._closed_months(conn)
             for row in rows:
+                if row.data_venda[:7] in closed_months:
+                    continue
                 item_id = self._existing_revenue_item(conn, row)
                 if item_id is not None:
                     updated += self.inventory._record_sale_revenue(

@@ -240,6 +240,10 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(9, "Grupos de produtos para unificação do estoque em casa", _apply_v9),
     MigrationStep(10, "CEFML: custos Casa/Full, checklist variável, patrimônio e finanças pessoais", _apply_v10),
     MigrationStep(11, "Projeção financeira detalhada da Vendas BR por competência de venda", _apply_v11),
+    MigrationStep(12, "Identifica receita ausente nos relatórios de vendas", lambda conn: conn.execute(
+        "ALTER TABLE finance_vendas_br ADD COLUMN receita_informada INTEGER NOT NULL DEFAULT 1 "
+        "CHECK (receita_informada IN (0, 1))"
+    )),
 )
 
 LATEST_SCHEMA_VERSION = DEFAULT_MIGRATIONS[-1].version
