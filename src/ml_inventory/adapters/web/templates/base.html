@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#FFE600">
-  <title>{{ page_title ~ " — CEML" if page_title else "CEML — Controle de Estoque Mercado Livre" }}</title>
-  <link rel="stylesheet" href="{{ static_url('styles.css') if static_url is defined else '/static/styles.css?v=20261211c' }}">
-  <script src="{{ static_url('htmx.min.js') if static_url is defined else '/static/htmx.min.js?v=20261211c' }}" defer></script>
-  <script src="{{ static_url('disclosures.js') if static_url is defined else '/static/disclosures.js?v=20261211c' }}" defer></script>
+  <title>{{ page_title ~ " — CEFML" if page_title else "CEFML — Controle de Estoque e Finanças Mercado Livre" }}</title>
+  <link rel="stylesheet" href="{{ static_url('styles.css') if static_url is defined else '/static/styles.css?v=20261216a' }}">
+  <script src="{{ static_url('htmx.min.js') if static_url is defined else '/static/htmx.min.js?v=20261216a' }}" defer></script>
+  <script src="{{ static_url('disclosures.js') if static_url is defined else '/static/disclosures.js?v=20261216a' }}" defer></script>
+  <script src="{{ static_url('help-dialog.js') if static_url is defined else '/static/help-dialog.js?v=20261216a' }}" defer></script>
 </head>
 <body>
   <a href="#conteudo-principal" class="skip-link">Pular para o conteúdo</a>
@@ -34,8 +35,8 @@
           {% endif %}
         </button>
 
-        <a href="/estoque" class="topbar-brand" title="CEML — Controle de Estoque Mercado Livre" aria-label="CEML — Controle de Estoque Mercado Livre">
-          <span class="brand-wordmark" translate="no">CEML</span>
+        <a href="/resumo" class="topbar-brand" title="CEFML — Controle de Estoque e Finanças Mercado Livre" aria-label="CEFML — Controle de Estoque e Finanças Mercado Livre">
+          <span class="brand-wordmark" translate="no">CEFML</span>
           {% if modo_base == 'PILOTO_TESTE' %}
           <span class="mode-badge mode-pilot">PILOTO / TESTE</span>
           {% endif %}
@@ -43,12 +44,13 @@
       </div>
 
       <nav class="topbar-nav" aria-label="Atalhos principais">
+        <a href="/resumo" class="topbar-nav-link {% if active_nav == 'resumo' %}active{% endif %}" {% if active_nav == 'resumo' %}aria-current="page"{% endif %}>Resumo</a>
         <a href="/estoque" class="topbar-nav-link {% if active_nav == 'estoque' %}active{% endif %}" {% if active_nav == 'estoque' %}aria-current="page"{% endif %}>Estoque</a>
         <a href="/contagem" class="topbar-nav-link {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>Conferir</a>
         <a href="/reposicao" class="topbar-nav-link {% if active_nav == 'reposicao' %}active{% endif %}" {% if active_nav == 'reposicao' %}aria-current="page"{% endif %}>Reposição</a>
-        <a href="/graficos" class="topbar-nav-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>Gráficos</a>
         <a href="/financeiro" class="topbar-nav-link {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>Financeiro</a>
-        <a href="/grupos" class="topbar-nav-link {% if active_nav == 'grupos' %}active{% endif %}" {% if active_nav == 'grupos' %}aria-current="page"{% endif %}>Grupos</a>
+        <a href="/pessoal" class="topbar-nav-link {% if active_nav == 'pessoal' %}active{% endif %}" {% if active_nav == 'pessoal' %}aria-current="page"{% endif %}>Pessoal</a>
+        <a href="/graficos" class="topbar-nav-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>Gráficos</a>
       </nav>
 
       <div class="topbar-actions">
@@ -62,6 +64,15 @@
         {% else %}
         <a href="/importacao" class="topbar-action-btn">Importação</a>
         {% endif %}
+        <button
+          type="button"
+          id="page-help-btn"
+          class="topbar-help-btn"
+          aria-label="Como usar esta aba"
+          title="Mini tutorial desta aba"
+          aria-haspopup="dialog"
+          aria-controls="page-help-dialog"
+        >?</button>
       </div>
     </div>
   </header>
@@ -70,8 +81,8 @@
   <aside id="nav-drawer" class="nav-drawer" aria-label="Menu principal" aria-hidden="true" inert>
     <div class="drawer-header">
       <div class="drawer-brand-wrap">
-        <span class="drawer-brand" translate="no">CEML</span>
-        <span class="drawer-brand-sub">Controle de Estoque Mercado Livre</span>
+        <span class="drawer-brand" translate="no">CEFML</span>
+        <span class="drawer-brand-sub">Controle de Estoque e Finanças Mercado Livre</span>
       </div>
       <button type="button" id="menu-close" class="drawer-close-btn" aria-label="Fechar menu">Fechar</button>
     </div>
@@ -79,16 +90,28 @@
     <nav class="drawer-nav">
       <div class="nav-section-title">Dia a dia</div>
       <div class="drawer-links">
+        <a href="/resumo" class="drawer-link {% if active_nav == 'resumo' %}active{% endif %}" {% if active_nav == 'resumo' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"></rect><rect x="14" y="3" width="7" height="5" rx="1"></rect><rect x="14" y="12" width="7" height="9" rx="1"></rect><rect x="3" y="16" width="7" height="5" rx="1"></rect></svg>
+            <span>Resumo Geral</span>
+          </span>
+        </a>
         <a href="/estoque" class="drawer-link {% if active_nav == 'estoque' %}active{% endif %}" {% if active_nav == 'estoque' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
             <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
-            <span>Estoque</span>
+            <span>Estoque (Calças)</span>
           </span>
         </a>
         <a href="/financeiro" class="drawer-link {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
             <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 1.5 2.5 2 2.5 2s2.5.5 2.5 2a2.5 2.5 0 0 1-5 0"></path><path d="M12 6v12"></path></svg>
-            <span>Financeiro</span>
+            <span>Financeiro da Loja</span>
+          </span>
+        </a>
+        <a href="/pessoal" class="drawer-link {% if active_nav == 'pessoal' %}active{% endif %}" {% if active_nav == 'pessoal' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"></path><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"></path></svg>
+            <span>Finanças Pessoais</span>
           </span>
         </a>
         <a href="/graficos" class="drawer-link {% if active_nav == 'graficos' %}active{% endif %}" {% if active_nav == 'graficos' %}aria-current="page"{% endif %}>
@@ -221,6 +244,34 @@
       {% block content %}{% endblock %}
     </main>
   </div>
+
+  {% set _help = page_help if page_help is defined and page_help else {'title': 'Ajuda do CEFML', 'summary': 'Controle de Estoque e Finanças Mercado Livre.', 'steps': [], 'example': '', 'tip': ''} %}
+  <dialog id="page-help-dialog" class="help-dialog" aria-labelledby="page-help-title">
+    <div class="help-dialog-head">
+      <div>
+        <span class="help-dialog-eyebrow">Mini tutorial desta aba</span>
+        <h2 id="page-help-title" class="help-dialog-title">{{ _help.title }}</h2>
+      </div>
+      <button type="button" class="btn btn-sm" data-help-close aria-label="Fechar tutorial">Fechar</button>
+    </div>
+    <p class="help-dialog-summary">{{ _help.summary }}</p>
+    {% if _help.steps %}
+    <div class="help-dialog-section">
+      <strong>Como usar no dia a dia</strong>
+      <ol class="help-dialog-steps">
+        {% for step in _help.steps %}
+        <li>{{ step }}</li>
+        {% endfor %}
+      </ol>
+    </div>
+    {% endif %}
+    {% if _help.example %}
+    <div class="help-dialog-example">{{ _help.example }}</div>
+    {% endif %}
+    {% if _help.tip %}
+    <p class="help-dialog-tip"><strong>Dica:</strong> {{ _help.tip }}</p>
+    {% endif %}
+  </dialog>
 
   <script>
     (function () {

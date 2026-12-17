@@ -1611,13 +1611,20 @@ class InventoryService:
         ).fetchone()
 
         if existing is None:
-            initial_state, hist_pre_corte, apply_dispatch_now = classify_initial_order_item(
-                canal=item_input.canal,
-                data_venda=sale_iso,
-                abertura_em=abertura_em,
-                target_state=item_input.estado_alvo,
-                data_evento_efetivo=dispatch_iso,
-            )
+            if item_input.fora_de_escopo:
+                initial_state, hist_pre_corte, apply_dispatch_now = (
+                    item_input.estado_alvo,
+                    False,
+                    False,
+                )
+            else:
+                initial_state, hist_pre_corte, apply_dispatch_now = classify_initial_order_item(
+                    canal=item_input.canal,
+                    data_venda=sale_iso,
+                    abertura_em=abertura_em,
+                    target_state=item_input.estado_alvo,
+                    data_evento_efetivo=dispatch_iso,
+                )
             cur = conn.execute(
                 """
                 INSERT INTO itens_pedido (
@@ -1702,6 +1709,41 @@ class InventoryService:
             or existing["despachado_em"] is not None
             or item_input.confirmacao_manual
         )
+        if bool(existing["fora_de_escopo"]) and item_input.fora_de_escopo:
+            if (
+                existing["data_evento_efetivo"] is not None
+                and known_event_iso is not None
+                and ensure_aware_sao_paulo(known_event_iso)
+                < ensure_aware_sao_paulo(existing["data_evento_efetivo"])
+            ):
+                return self._fetch_order_item(conn, item_id)
+            if current_state == item_input.estado_alvo:
+                return self._fetch_order_item(conn, item_id)
+            conn.execute(
+                """
+                UPDATE itens_pedido
+                SET estado_estoque = ?,
+                    status_ml_bruto = COALESCE(?, status_ml_bruto),
+                    descricao_status_bruto = COALESCE(?, descricao_status_bruto),
+                    data_evento_efetivo = COALESCE(?, data_evento_efetivo),
+                    despachado_em = COALESCE(despachado_em, ?),
+                    importacao_id = COALESCE(?, importacao_id),
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (
+                    item_input.estado_alvo.value,
+                    item_input.status_ml_bruto,
+                    item_input.descricao_status_bruto,
+                    known_event_iso,
+                    dispatch_iso,
+                    importacao_id,
+                    now,
+                    item_id,
+                ),
+            )
+            return self._fetch_order_item(conn, item_id)
+
         decision = evaluate_state_transition(
             current_state,
             item_input.estado_alvo,

@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% macro money(n) -%}
+{% if n is none %}Pendente{% else %}R$ {{ "{:,}".format((n|abs)//100).replace(",",".") if n >= 0 else "-" ~ "{:,}".format((n|abs)//100).replace(",",".") }},{{ "%02d"|format((n|abs)%100) }}{% endif %}
+{%- endmacro %}
+
+{% block content %}
+<section class="card page-sheet">
+  <div class="morning-bar">
+    <div>
+      <h1 class="page-title">Resumo Geral — CEFML</h1>
+      <p class="subtitle">Visão rápida de Estoque, Financeiro da Loja (PJ), Finanças Pessoais (PF) e Patrimônio em <strong>{{ month }}</strong>.</p>
+    </div>
+    <div class="morning-bar-actions">
+      <a href="/contagem" class="btn btn-primary">Conferir estoque</a>
+      <a href="/importacao" class="btn">Importar planilhas</a>
+    </div>
+  </div>
+
+  <hr class="sheet-divider">
+
+  <div class="pillar-grid">
+    <article class="pillar-card">
+      <div>
+        <h2>1. Estoque (Calças)</h2>
+        <div class="pillar-stats">
+          <div class="pillar-stat-line"><span>Disponível em Casa</span><strong>{{ stock.casa_disponivel }} pç ({{ stock.casa_fisico }} físico)</strong></div>
+          <div class="pillar-stat-line"><span>No Full + Em Trânsito</span><strong>{{ stock.full_aptas }} Full · {{ stock.em_transito }} indo</strong></div>
+          <div class="pillar-stat-line"><span>Devoluções em trânsito</span><strong>{{ stock.devolucoes_transito }}</strong></div>
+          <div class="pillar-stat-line"><span>Pendências abertas</span><strong>{{ open_pendencias_count }}</strong></div>
+          <div class="pillar-stat-line"><span>Valor estimado em calças</span><strong>{{ money(patrimony.stock_valuation.total_calcas_cents) }}</strong></div>
+        </div>
+      </div>
+      <div class="inline-form">
+        <a href="/estoque" class="btn btn-sm btn-primary">Abrir Estoque</a>
+        <a href="/reposicao" class="btn btn-sm">Reposição</a>
+      </div>
+    </article>
+
+    <article class="pillar-card">
+      <div>
+        <h2>2. Financeiro da Loja ({{ month }})</h2>
+        <div class="pillar-stats">
+          <div class="pillar-stat-line"><span>Faturamento da loja</span><strong>{{ money(fin.revenue) }}</strong></div>
+          <div class="pillar-stat-line"><span>Publicidade (ML Ads)</span><strong>{{ money(fin.ads_expenses) }}</strong></div>
+          <div class="pillar-stat-line"><span>Sobra Pós-Ads</span><strong>{{ money(fin.post_ads_result) }}</strong></div>
+          <div class="pillar-stat-line"><span>Lucro Líquido (DRE)</span><strong>{{ money(fin.result) }}</strong></div>
+          <div class="pillar-stat-line"><span>Contas do mês</span><strong>{{ checklist.filled }}/{{ checklist.total }} preenchidas</strong></div>
+        </div>
+      </div>
+      <div class="inline-form">
+        <a href="/financeiro?month={{ month }}" class="btn btn-sm btn-primary">Abrir Financeiro</a>
+        <a href="/financeiro?month={{ month }}#checklist-contas" class="btn btn-sm">Checklist</a>
+      </div>
+    </article>
+
+    <article class="pillar-card">
+      <div>
+        <h2>3. Finanças Pessoais ({{ month }})</h2>
+        <div class="pillar-stats">
+          <div class="pillar-stat-line"><span>Gastos pessoais no mês</span><strong>{{ money(pf.total_expenses) }}</strong></div>
+          <div class="pillar-stat-line"><span>Mês anterior ({{ pf.previous_month }})</span><strong>{{ money(pf.prev_expenses) }}</strong></div>
+          {% for cat in pf.top_categories %}
+          <div class="pillar-stat-line"><span>{{ cat.category }}</span><strong>{{ money(cat.cents) }}</strong></div>
+          {% endfor %}
+          {% if not pf.top_categories %}
+          <div class="pillar-stat-line"><span class="muted">Sem gastos pessoais lançados neste mês.</span></div>
+          {% endif %}
+        </div>
+      </div>
+      <div class="inline-form">
+        <a href="/pessoal?month={{ month }}" class="btn btn-sm btn-primary">Abrir Pessoal</a>
+      </div>
+    </article>
+  </div>
+</section>
+
+<section class="card">
+  <div class="section-head">
+    <div>
+      <h2>Patrimônio Total ({{ month }})</h2>
+      <p class="subtitle">Soma das contas/cofrinhos registrados no mês com o estoque valorado de calças e outros itens.</p>
+    </div>
+    <a href="/financeiro?month={{ month }}#patrimonio" class="btn">Atualizar saldos</a>
+  </div>
+
+  <div class="patrimony-total-card">
+    <div class="finance-metric">
+      <span class="finance-metric-label">Contas e cofrinhos</span>
+      <strong>{{ money(patrimony.accounts_total_cents) }}</strong>
+    </div>
+    <div class="finance-metric">
+      <span class="finance-metric-label">Estoque total (Calças + Outros)</span>
+      <strong>{{ money(patrimony.total_stock_cents) }}</strong>
+    </div>
+    <div class="finance-metric finance-metric-highlight">
+      <span class="finance-metric-label">Patrimônio Total</span>
+      <strong>{{ money(patrimony.total_patrimony_cents) }}</strong>
+      {% if patrimony.patrimony_delta_cents is not none %}
+      <span class="finance-prev">
+        vs {{ patrimony.previous_month }}:
+        <strong>{{ '+' if patrimony.patrimony_delta_cents > 0 else '' }}{{ money(patrimony.patrimony_delta_cents) }}</strong>
+      </span>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}

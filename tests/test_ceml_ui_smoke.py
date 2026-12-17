@@ -43,9 +43,16 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         assert quick_js.status_code == 200
         assert "quick-import-dropzone" in quick_js.text
 
+        help_js = client.get("/static/help-dialog.js")
+        assert help_js.status_code == 200
+        assert "page-help-dialog" in help_js.text
+
         routes = [
+            "/",
+            "/resumo",
             "/estoque",
             "/financeiro",
+            "/pessoal",
             "/graficos",
             "/reposicao",
             "/contagem",
@@ -63,7 +70,9 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
         for route in routes:
             resp = client.get(route)
             assert resp.status_code == 200, f"GET {route} failed with {resp.status_code}"
-            assert '<span class="brand-wordmark" translate="no">CEML</span>' in resp.text
+            assert '<span class="brand-wordmark" translate="no">CEFML</span>' in resp.text
+            assert 'id="page-help-btn"' in resp.text
+            assert 'id="page-help-dialog"' in resp.text
             assert "BASE REAL" not in resp.text
             assert 'class="drawer-footer"' in resp.text
             assert 'class="drawer-version"' in resp.text
@@ -73,6 +82,6 @@ def test_ceml_shell_routes_and_offline_tokens(tmp_path: Path) -> None:
             assert 'href="#conteudo-principal"' in resp.text
             assert 'class="page-stage"' in resp.text
 
-        for offline_route in ("/estoque", "/reposicao", "/financeiro", "/atualizacoes"):
+        for offline_route in ("/", "/resumo", "/estoque", "/reposicao", "/financeiro", "/pessoal", "/atualizacoes"):
             resp = client.get(offline_route)
             assert "http://" not in resp.text and "https://" not in resp.text

@@ -20,6 +20,7 @@ from ml_inventory.adapters.sqlite.schema import (
     SCHEMA_V4_STATEMENTS,
     SCHEMA_V5_STATEMENTS,
     SCHEMA_V9_STATEMENTS,
+    SCHEMA_V10_STATEMENTS,
 )
 from ml_inventory.domain.errors import MigrationError
 from ml_inventory.domain.models import KitComponentSpec
@@ -193,6 +194,11 @@ def _apply_v9(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _apply_v10(conn: sqlite3.Connection) -> None:
+    for statement in SCHEMA_V10_STATEMENTS:
+        conn.execute(statement)
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -226,6 +232,7 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     )),
     MigrationStep(8, "Custos, lançamentos e fechamentos financeiros", _apply_v8),
     MigrationStep(9, "Grupos de produtos para unificação do estoque em casa", _apply_v9),
+    MigrationStep(10, "CEFML: custos Casa/Full, checklist variável, patrimônio e finanças pessoais", _apply_v10),
 )
 
 LATEST_SCHEMA_VERSION = DEFAULT_MIGRATIONS[-1].version

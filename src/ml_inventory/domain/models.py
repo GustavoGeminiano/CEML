@@ -277,6 +277,23 @@ class ParsedVendasBrRow:
     tarifa_envio_centavos: int | None = None
     mes_tarifas: str | None = None
     requer_revisao_troca: bool = False
+    bonificacao_envio_centavos: int | None = None
+    receita_envio_centavos: int | None = None
+    reembolso_centavos: int | None = None
+
+
+@dataclass(frozen=True)
+class ParsedVendasBrPackageFinance:
+    """Consolidated financial charges/credits from a multi-item package header row."""
+
+    pacote_id: str
+    data_venda: str
+    mes_tarifas: str | None = None
+    tarifa_venda_centavos: int | None = None
+    tarifa_envio_centavos: int | None = None
+    bonificacao_envio_centavos: int | None = None
+    receita_envio_centavos: int | None = None
+    reembolso_centavos: int | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +309,7 @@ class ParsedVendasBrReport:
     pacotes_pai_ignorados: int
     items: tuple[ParsedVendasBrRow, ...]
     avisos: tuple[str, ...] = ()
+    pacotes_financeiro: tuple[ParsedVendasBrPackageFinance, ...] = ()
 
 
 @dataclass(frozen=True)

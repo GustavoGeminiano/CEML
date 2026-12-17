@@ -42,9 +42,9 @@ def test_migration_v8_to_v9_creates_groups_table_and_backup(tmp_path: Path) -> N
     inv = InventoryService(db)
     p = inv.register_product(codigo_interno="LEG-TEST-P", nome="Calça Teste P")
 
-    upgrade = migrate_database(db, backup_dir=backup_dir)
+    upgrade = migrate_database(db, backup_dir=backup_dir, target_version=9)
     assert upgrade.previous_version == 8
-    assert upgrade.current_version == LATEST_SCHEMA_VERSION == 9
+    assert upgrade.current_version == 9
     assert upgrade.backup_path is not None and upgrade.backup_path.is_file()
 
     with closing(connect_sqlite(db)) as conn:

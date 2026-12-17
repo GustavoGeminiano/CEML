@@ -18,6 +18,7 @@ from ml_inventory.domain.errors import DuplicateError, SpreadsheetParseError, Va
 from ml_inventory.domain.models import (
     FullPositionEntry,
     ParsedEstoqueFullReport,
+    ParsedVendasBrPackageFinance,
     ParsedVendasBrReport,
     ParsedVendasBrRow,
 )
@@ -374,12 +375,47 @@ def parse_brl_cents(value: Any, *, quantity: int = 1) -> int | None:
     return None
 
 
-def _charge_cents(value):
+def _signed_brl_cents(value: Any) -> int | None:
+    """Parse a signed BRL amount (negative debit, zero, or positive credit) into exact cents."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        raw = str(value)
+    else:
+        raw = str(value).replace("R$", "").strip()
+        if not raw:
+            return None
+        if "," in raw:
+            raw = raw.replace(".", "").replace(",", ".")
+    try:
+        cents = Decimal(raw) * 100
+        if cents.is_finite() and abs(cents) <= 2**63 - 1 and cents == cents.to_integral_value():
+            return int(cents)
+    except InvalidOperation:
+        pass
+    return None
+
+
+def _charge_cents(value: Any) -> int | None:
     # Explicitly signed debit on the sales statement. Credits need reconciliation.
-    raw = str(value).strip()
-    if raw.startswith("-"):
-        return parse_brl_cents(raw[1:])
-    return 0 if parse_brl_cents(value) == 0 else None
+    signed = _signed_brl_cents(value)
+    if signed is None:
+        return None
+    if signed <= 0:
+        return abs(signed)
+    return None
+
+
+def _split_shipping_cell(value: Any) -> tuple[int | None, int | None]:
+    """Return `(debit_cents, bonus_credit_cents)` from a signed shipping fee cell."""
+    signed = _signed_brl_cents(value)
+    if signed is None:
+        return None, None
+    if signed < 0:
+        return abs(signed), None
+    if signed == 0:
+        return 0, None
+    return None, signed
 
 
 def _billing_month(value):
@@ -435,6 +471,10 @@ def _map_vendas_br_columns(rows: list[list[Any]], header_idx: int) -> dict[str, 
             col_map["receita_produtos"] = col_idx
         elif tok_fold in ("tarifa de venda e impostos (brl)", "tarifas de envio (brl)", "mes de faturamento das suas tarifas"):
             col_map[tok_fold] = col_idx
+        elif tok_fold == "receita por envio (brl)":
+            col_map["receita_envio"] = col_idx
+        elif tok_fold == "cancelamentos e reembolsos (brl)":
+            col_map["cancelamentos_reembolsos"] = col_idx
         elif tok_fold == "pacote de diversos produtos":
             col_map["pacote_diversos"] = col_idx
         elif tok_fold == "pertence a um kit":
@@ -582,6 +622,7 @@ def _parse_vendas_br_sheet(
         default_year = observed_at.year
 
     items: list[ParsedVendasBrRow] = []
+    pacotes_financeiro: list[ParsedVendasBrPackageFinance] = []
     active_package: _PackageContext | None = None
     pacotes_pai_ignorados = 0
     total_linhas_lidas = 0
@@ -649,6 +690,31 @@ def _parse_vendas_br_sheet(
             and (pkg_match is not None or estado_fold == _EXCHANGE_HEADER)
         )
         if is_parent_pkg:
+            pkg_tarifa_venda = _charge_cents(_cell_at(row, col_map.get("tarifa de venda e impostos (brl)")))
+            pkg_tarifa_envio, pkg_bonus_envio = _split_shipping_cell(
+                _cell_at(row, col_map.get("tarifas de envio (brl)"))
+            )
+            raw_pkg_rec_envio = _signed_brl_cents(_cell_at(row, col_map.get("receita_envio")))
+            pkg_rec_envio = raw_pkg_rec_envio if raw_pkg_rec_envio is not None and raw_pkg_rec_envio > 0 else None
+            raw_pkg_reemb = _signed_brl_cents(_cell_at(row, col_map.get("cancelamentos_reembolsos")))
+            pkg_reemb = abs(raw_pkg_reemb) if raw_pkg_reemb is not None and raw_pkg_reemb < 0 else None
+            pkg_mes_tarifas = _billing_month(_cell_at(row, col_map.get("mes de faturamento das suas tarifas")))
+            if any(
+                v is not None
+                for v in (pkg_tarifa_venda, pkg_tarifa_envio, pkg_bonus_envio, pkg_rec_envio, pkg_reemb)
+            ):
+                pacotes_financeiro.append(
+                    ParsedVendasBrPackageFinance(
+                        pacote_id=numero_venda,
+                        data_venda=data_venda_iso,
+                        mes_tarifas=pkg_mes_tarifas,
+                        tarifa_venda_centavos=pkg_tarifa_venda,
+                        tarifa_envio_centavos=pkg_tarifa_envio,
+                        bonificacao_envio_centavos=pkg_bonus_envio,
+                        receita_envio_centavos=pkg_rec_envio,
+                        reembolso_centavos=pkg_reemb,
+                    )
+                )
             if pkg_match is None:
                 products, exchanges = 1, 1
             else:
@@ -801,6 +867,15 @@ def _parse_vendas_br_sheet(
         if periodo_fim is None or data_venda_iso > periodo_fim:
             periodo_fim = data_venda_iso
 
+        tarifa_venda_val = _charge_cents(_cell_at(row, col_map.get("tarifa de venda e impostos (brl)")))
+        tarifa_envio_val, bonus_envio_val = _split_shipping_cell(
+            _cell_at(row, col_map.get("tarifas de envio (brl)"))
+        )
+        raw_rec_envio = _signed_brl_cents(_cell_at(row, col_map.get("receita_envio")))
+        rec_envio_val = raw_rec_envio if raw_rec_envio is not None and raw_rec_envio > 0 else None
+        raw_reemb = _signed_brl_cents(_cell_at(row, col_map.get("cancelamentos_reembolsos")))
+        reemb_val = abs(raw_reemb) if raw_reemb is not None and raw_reemb < 0 else None
+
         items.append(
             ParsedVendasBrRow(
                 row_number=idx,
@@ -828,11 +903,14 @@ def _parse_vendas_br_sheet(
                 despachado_em=shipped_iso,
                 observado_em=data_referencia,
                 receita_produtos_centavos=parse_brl_cents(_cell_at(row, col_map.get("receita_produtos"))),
-                tarifa_venda_centavos=_charge_cents(_cell_at(row, col_map.get("tarifa de venda e impostos (brl)"))),
-                tarifa_envio_centavos=_charge_cents(_cell_at(row, col_map.get("tarifas de envio (brl)"))),
+                tarifa_venda_centavos=tarifa_venda_val,
+                tarifa_envio_centavos=tarifa_envio_val,
                 mes_tarifas=_billing_month(_cell_at(row, col_map.get("mes de faturamento das suas tarifas"))),
                 receita_fonte="VENDAS_BR",
                 requer_revisao_troca=review_exchange,
+                bonificacao_envio_centavos=bonus_envio_val,
+                receita_envio_centavos=rec_envio_val,
+                reembolso_centavos=reemb_val,
             )
         )
 
@@ -846,6 +924,7 @@ def _parse_vendas_br_sheet(
         pacotes_pai_ignorados=pacotes_pai_ignorados,
         items=tuple(items),
         avisos=avisos,
+        pacotes_financeiro=tuple(pacotes_financeiro),
     )
 
 

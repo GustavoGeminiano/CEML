@@ -408,7 +408,7 @@ def test_atualizacoes_web_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert scheduled_calls[0][0] == fake_new
         assert scheduled_calls[0][1] is _shutdown
         assert "/atualizacoes/status" in resp_ok.text
-        assert "Atualizando o CEML" in resp_ok.text
+        assert "Atualizando o CEFML" in resp_ok.text
         assert "http://" not in resp_ok.text and "https://" not in resp_ok.text
         assert shutdown_called is False  # only scheduled via detached timer
 

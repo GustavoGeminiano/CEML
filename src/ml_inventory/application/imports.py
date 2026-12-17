@@ -2721,6 +2721,8 @@ class ImportService:
             EstadoEstoqueItem.RESERVADO,
             EstadoEstoqueItem.DESPACHADO,
             EstadoEstoqueItem.ENTREGUE,
+            EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+            EstadoEstoqueItem.DEVOLVIDO_FINAL,
             EstadoEstoqueItem.CANCELADO,
         )
 

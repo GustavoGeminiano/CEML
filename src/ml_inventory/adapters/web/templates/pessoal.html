@@ -1,0 +1,251 @@
+{% extends "base.html" %}
+{% macro money(n) -%}
+{% if n is none %}Pendente{% else %}R$ {{ "{:,}".format((n|abs)//100).replace(",",".") if n >= 0 else "-" ~ "{:,}".format((n|abs)//100).replace(",",".") }},{{ "%02d"|format((n|abs)%100) }}{% endif %}
+{%- endmacro %}
+{% macro input_money(n) -%}
+{% if n is not none %}{{ "%d,%02d"|format((n|abs)//100, (n|abs)%100) }}{% endif %}
+{%- endmacro %}
+
+{% block content %}
+<section class="card page-sheet">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Finanças Pessoais (PF)</h1>
+      <p class="subtitle">Caderno pessoal simples e totalmente separado da loja (Pet Shop, Shopee, Mercado e gastos do dia a dia).</p>
+    </div>
+    {% set pt_months = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'] %}
+    {% set raw_month_str = month if month is defined and month and '-' in month else (today[:7] if today is defined and today else '2026-01') %}
+    {% set sel_year = (selected_year if selected_year is defined and selected_year else raw_month_str.split('-')[0]) | int %}
+    {% set raw_sel_month = (selected_month if selected_month is defined and selected_month else raw_month_str.split('-')[1]) | int %}
+    {% set sel_month = raw_sel_month if 1 <= raw_sel_month <= 12 else 1 %}
+    {% set sel_month_name = selected_month_name if selected_month_name is defined and selected_month_name else pt_months[sel_month - 1] %}
+    {% set sel_month_code = month if month is defined and month else ('%04d-%02d' | format(sel_year, sel_month)) %}
+    <form method="get" action="/pessoal" class="inline-form fin-period-form" id="pf-period-form">
+      <input id="pf-competencia" type="hidden" name="month" value="{{ sel_month_code }}">
+      {% if pf.category_filter %}
+      <input type="hidden" name="categoria" value="{{ pf.category_filter }}">
+      {% endif %}
+      <div class="fin-period-stepper fin-period-stepper-month" data-fin-stepper="month" data-value="{{ sel_month }}" role="group" aria-label="Selecionar mês">
+        <button type="button" class="fin-period-arrow" data-fin-step="-1" aria-label="Mês anterior">‹</button>
+        <span class="fin-period-value" data-fin-label>{{ sel_month_name }}</span>
+        <button type="button" class="fin-period-arrow" data-fin-step="1" aria-label="Próximo mês">›</button>
+      </div>
+      <div class="fin-period-stepper fin-period-stepper-year" data-fin-stepper="year" data-value="{{ sel_year }}" role="group" aria-label="Selecionar ano">
+        <button type="button" class="fin-period-arrow" data-fin-step="-1" aria-label="Ano anterior">‹</button>
+        <span class="fin-period-value" data-fin-label>{{ sel_year }}</span>
+        <button type="button" class="fin-period-arrow" data-fin-step="1" aria-label="Próximo ano">›</button>
+      </div>
+      <button type="submit" class="btn btn-primary">Consultar</button>
+    </form>
+  </div>
+
+  <hr class="sheet-divider">
+
+  <div class="finance-grid">
+    <div class="finance-metric finance-metric-highlight">
+      <span class="finance-metric-label">Total gasto em {{ month }}</span>
+      <strong>{{ money(pf.total_expenses) }}</strong>
+      <span class="finance-prev">{{ pf.previous_month }}: {{ money(pf.prev_expenses) }}</span>
+    </div>
+    {% if pf.total_incomes %}
+    <div class="finance-metric">
+      <span class="finance-metric-label">Entradas pessoais</span>
+      <strong>{{ money(pf.total_incomes) }}</strong>
+      <span class="finance-prev">Saldo líquido: {{ money(pf.net_total) }}</span>
+    </div>
+    {% endif %}
+    <div class="finance-metric">
+      <span class="finance-metric-label">Lançamentos no mês</span>
+      <strong>{{ pf.all_entries_count }}</strong>
+      <span class="finance-prev">Sem mistura com o caixa/lucro da loja</span>
+    </div>
+  </div>
+
+  {% if pf.categories %}
+  <div class="category-chips" aria-label="Filtrar por categoria">
+    <a href="/pessoal?month={{ month }}" class="category-chip {% if not pf.category_filter %}active{% endif %}">
+      Todas ({{ pf.all_entries_count }})
+    </a>
+    {% for cat in pf.categories %}
+    <a href="/pessoal?month={{ month }}&categoria={{ cat.category | urlencode }}"
+       class="category-chip {% if pf.category_filter and pf.category_filter.casefold() == cat.category.casefold() %}active{% endif %}">
+      <span>{{ cat.category }}</span>
+      <strong>{{ money(cat.cents) }}</strong>
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="section-head">
+    <div>
+      <h2>Adicionar gasto ou entrada pessoal</h2>
+      <p class="subtitle">Preencha em uma linha e clique em Adicionar.</p>
+    </div>
+  </div>
+
+  <datalist id="pf-categories">
+    {% for cat in pf.category_suggestions %}
+    <option value="{{ cat }}">
+    {% endfor %}
+  </datalist>
+
+  <form method="post" action="/pessoal/novo">
+    <input type="hidden" name="month" value="{{ month }}">
+    <div class="grid-3">
+      <div class="form-group">
+        <label for="pf-day">Data</label>
+        <input id="pf-day" type="date" name="day" value="{{ default_day }}" required>
+      </div>
+      <div class="form-group">
+        <label for="pf-desc">Descrição</label>
+        <input id="pf-desc" type="text" name="description" placeholder="Ex.: Ração cachorro / Compra Shopee" required>
+      </div>
+      <div class="form-group">
+        <label for="pf-cat">Categoria</label>
+        <input id="pf-cat" type="text" name="category" list="pf-categories" placeholder="Ex.: Pet Shop, Shopee" required>
+      </div>
+    </div>
+    <div class="grid-3 align-end">
+      <div class="form-group mb-0">
+        <label for="pf-amount">Valor (R$)</label>
+        <input id="pf-amount" type="text" inputmode="decimal" name="amount" placeholder="Ex.: 85,00" required>
+      </div>
+      <div class="form-group mb-0">
+        <label for="pf-kind">Tipo</label>
+        <select id="pf-kind" name="kind">
+          {% for k, label in pf.kinds.items() %}
+          <option value="{{ k }}" {% if k == 'expense' %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group mb-0">
+        <label for="pf-notes">Observação (opcional)</label>
+        <input id="pf-notes" type="text" name="notes" placeholder="Opcional">
+      </div>
+    </div>
+    <div class="mt-3">
+      <button type="submit" class="btn btn-primary">Adicionar</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="section-head">
+    <div>
+      <h2>Lançamentos de {{ month }}{% if pf.category_filter %} · {{ pf.category_filter }}{% endif %} ({{ pf.entries|length }})</h2>
+    </div>
+  </div>
+
+  {% if pf.entries %}
+  <div class="table-wrap">
+    <table class="responsive-table">
+      <thead>
+        <tr>
+          <th>Data</th>
+          <th>Descrição</th>
+          <th>Categoria</th>
+          <th class="num">Valor</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in pf.entries %}
+        <tr>
+          <td data-label="Data">{{ e.day | fmt_date }}</td>
+          <td class="cell-primary" data-label="Descrição">
+            <strong>{{ e.description }}</strong>
+            {% if e.notes %}<div class="muted">{{ e.notes }}</div>{% endif %}
+          </td>
+          <td data-label="Categoria">
+            <span class="badge {% if e.kind == 'income' %}badge-ok{% else %}badge-muted{% endif %}">{{ pf.kinds[e.kind] }}</span>
+            <span>{{ e.category }}</span>
+          </td>
+          <td class="num" data-label="Valor"><strong>{{ money(e.cents) }}</strong></td>
+          <td data-label="Ações">
+            <div class="inline-form">
+              <details class="subpanel">
+                <summary class="details-summary-btn btn btn-sm">Editar</summary>
+                <div class="disclosure-body mt-2">
+                  <form method="post" action="/pessoal/{{ e.id }}/editar" class="inline-form">
+                    <input type="hidden" name="month" value="{{ month }}">
+                    <input type="date" name="day" value="{{ e.day }}" required>
+                    <input type="text" name="description" value="{{ e.description }}" required>
+                    <input type="text" name="category" list="pf-categories" value="{{ e.category }}" required>
+                    <input type="text" inputmode="decimal" name="amount" value="{{ input_money(e.cents) }}" required>
+                    <select name="kind">
+                      {% for k, label in pf.kinds.items() %}
+                      <option value="{{ k }}" {% if e.kind == k %}selected{% endif %}>{{ label }}</option>
+                      {% endfor %}
+                    </select>
+                    <input type="text" name="notes" value="{{ e.notes or '' }}" placeholder="Obs.">
+                    <button type="submit" class="btn btn-sm btn-primary">Salvar</button>
+                  </form>
+                </div>
+              </details>
+              <form method="post" action="/pessoal/{{ e.id }}/excluir">
+                <input type="hidden" name="month" value="{{ month }}">
+                <button type="submit" class="btn btn-sm btn-danger">Excluir</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted mb-0">Nenhum lançamento pessoal registrado neste filtro.</p>
+  {% endif %}
+</section>
+
+<script>
+  (function () {
+    const periodForm = document.getElementById("pf-period-form");
+    const hiddenInput = document.getElementById("pf-competencia");
+    if (!periodForm || !hiddenInput) return;
+
+    const MONTH_NAMES = [
+      "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+      "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+    ];
+    const monthStepper = periodForm.querySelector('[data-fin-stepper="month"]');
+    const yearStepper = periodForm.querySelector('[data-fin-stepper="year"]');
+    if (!monthStepper || !yearStepper) return;
+
+    const now = new Date();
+    const hiddenMatch = /^(\d{4})-(\d{2})$/.exec((hiddenInput.value || "").trim());
+    let currentYear = hiddenMatch ? parseInt(hiddenMatch[1], 10) : now.getFullYear();
+    let currentMonth = hiddenMatch ? parseInt(hiddenMatch[2], 10) : (now.getMonth() + 1);
+    const monthLabel = monthStepper.querySelector("[data-fin-label]");
+    const yearLabel = yearStepper.querySelector("[data-fin-label]");
+
+    function syncPeriod() {
+      const mm = String(currentMonth).padStart(2, "0");
+      hiddenInput.value = String(currentYear) + "-" + mm;
+      monthStepper.dataset.value = String(currentMonth);
+      yearStepper.dataset.value = String(currentYear);
+      if (monthLabel) monthLabel.textContent = MONTH_NAMES[currentMonth - 1];
+      if (yearLabel) yearLabel.textContent = String(currentYear);
+    }
+    syncPeriod();
+
+    monthStepper.querySelectorAll("[data-fin-step]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const delta = parseInt(btn.dataset.finStep || "0", 10);
+        currentMonth = ((currentMonth - 1 + delta + 12) % 12) + 1;
+        syncPeriod();
+      });
+    });
+
+    yearStepper.querySelectorAll("[data-fin-step]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const delta = parseInt(btn.dataset.finStep || "0", 10);
+        currentYear = Math.min(2100, Math.max(2000, currentYear + delta));
+        syncPeriod();
+      });
+    });
+  })();
+</script>
+{% endblock %}

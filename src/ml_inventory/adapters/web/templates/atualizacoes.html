@@ -4,7 +4,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Atualizações do sistema</h1>
-      <p class="subtitle">Consulte e instale novas versões do CEML publicadas no repositório oficial.</p>
+      <p class="subtitle">Consulte e instale novas versões do CEFML publicadas no repositório oficial.</p>
     </div>
     <div class="toolbar-actions">
       <form method="post" action="/atualizacoes/verificar">
@@ -40,7 +40,7 @@
 
 {% if updating_in_progress %}
 <section class="card card-warning" id="update-progress-card">
-  <h2>Atualizando o CEML… não feche esta aba</h2>
+  <h2>Atualizando o CEFML… não feche esta aba</h2>
   <p id="update-progress-text" class="subtitle mb-2">
     O backup de segurança foi salvo e o aplicativo está reiniciando com a nova versão{{ " (v" ~ updating_target_version ~ ")" if updating_target_version else "" }}.
     Assim que o novo executável responder, esta página será recarregada automaticamente.
@@ -90,7 +90,7 @@
           }
           window.location.href =
             "/atualizacoes?ok=" +
-            encodeURIComponent("CEML atualizado com sucesso para v" + data.app_version + "!");
+            encodeURIComponent("CEFML atualizado com sucesso para v" + data.app_version + "!");
           return;
         }
         if (sawDisconnect && !data.updating) {
@@ -101,7 +101,7 @@
           window.location.href =
             "/atualizacoes?warn=" +
             encodeURIComponent(
-              "O CEML reiniciou na mesma versão (v" +
+              "O CEFML reiniciou na mesma versão (v" +
                 data.app_version +
                 "). Se o antivírus bloqueou a troca, tente novamente."
             );
@@ -151,7 +151,7 @@
 
     {% if can_apply_automatically and last_check.has_windows_assets %}
       <p class="subtitle mb-2">
-        Ao clicar em <strong>Baixar e atualizar agora</strong>, o CEML salva automaticamente uma cópia de segurança (backup) do seu estoque antes de baixar e reiniciar com a nova versão.
+        Ao clicar em <strong>Baixar e atualizar agora</strong>, o CEFML salva automaticamente uma cópia de segurança (backup) do seu estoque antes de baixar e reiniciar com a nova versão.
       </p>
     {% elif not can_apply_automatically %}
       <div class="alert alert-warning">

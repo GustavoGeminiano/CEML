@@ -43,12 +43,12 @@ if sys.platform == "win32":
                     StringTable(
                         "041604B0",
                         [
-                            StringStruct("CompanyName", "CEML — Controle de Estoque Mercado Livre"),
-                            StringStruct("FileDescription", "CEML — Controle de Estoque Mercado Livre"),
+                            StringStruct("CompanyName", "CEFML — Controle de Estoque e Finanças Mercado Livre"),
+                            StringStruct("FileDescription", "CEFML — Controle de Estoque e Finanças Mercado Livre"),
                             StringStruct("FileVersion", f"{_proj_version}.0"),
                             StringStruct("InternalName", "ControleEstoqueML"),
                             StringStruct("OriginalFilename", "ControleEstoqueML.exe"),
-                            StringStruct("ProductName", "CEML — Controle de Estoque Mercado Livre"),
+                            StringStruct("ProductName", "CEFML — Controle de Estoque e Finanças Mercado Livre"),
                             StringStruct("ProductVersion", _proj_version),
                         ],
                     )

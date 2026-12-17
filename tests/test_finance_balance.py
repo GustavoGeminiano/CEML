@@ -99,11 +99,12 @@ def test_revenue_fallback_and_package_items(conn):
     entry(conn, "fee", 0)
 
     jan = balance(conn, "2026-01")
-    assert (jan["revenue"], jan["cogs"]) == (3344, 200)
+    assert (jan["revenue"], jan["cogs"]) == (8677, 300)
     assert any("cancelamento" in msg for msg in jan["pending"])
     assert any("vigente em 2026-01-31" in msg for msg in jan["pending"])
     assert any("receita em um lançamento" in msg and "item:8" in msg for msg in jan["pending"])
-    assert jan["products"][0] == dict(product_id=1, name="Calça", revenue=3344, cogs=200, partial=True)
+    assert jan["products"][0] == dict(product_id=1, name="Calça", revenue=5344, cogs=300, partial=True)
+    assert jan["products"][1] == dict(product_id=2, name="Fora do escopo", revenue=3333, cogs=0, partial=True)
 
 
 def test_kit_partial_returns_use_frozen_quantities_and_original_cost(conn):

@@ -90,6 +90,21 @@ jobs:
               throw "Smoke test failed: /static/quick-import.js returned $($quickImportResp.StatusCode)"
             }
 
+            $resumoResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/resumo" -UseBasicParsing -TimeoutSec 5
+            if ($resumoResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /resumo returned $($resumoResp.StatusCode)"
+            }
+
+            $pessoalResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/pessoal" -UseBasicParsing -TimeoutSec 5
+            if ($pessoalResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /pessoal returned $($pessoalResp.StatusCode)"
+            }
+
+            $helpJsResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/static/help-dialog.js" -UseBasicParsing -TimeoutSec 5
+            if ($helpJsResp.StatusCode -ne 200) {
+              throw "Smoke test failed: /static/help-dialog.js returned $($helpJsResp.StatusCode)"
+            }
+
             $updatesPageResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/atualizacoes" -UseBasicParsing -TimeoutSec 5
             if ($updatesPageResp.StatusCode -ne 200) {
               throw "Smoke test failed: /atualizacoes returned $($updatesPageResp.StatusCode)"
@@ -171,6 +186,6 @@ jobs:
               release-assets/ControleEstoqueML.exe \
               release-assets/ControleEstoqueML.exe.sha256 \
               --repo "$GITHUB_REPOSITORY" \
-              --title "CEML $TAG" \
+              --title "CEFML $TAG" \
               --generate-notes
           fi

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import secrets
 import sys
 import threading
@@ -39,7 +40,9 @@ from ml_inventory.adapters.spreadsheets.xlsx_export import (
     export_stock_workbook_bytes,
 )
 from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_xlsx_bytes
+from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
 from ml_inventory.adapters.sqlite.migrations import migrate_database
+from ml_inventory.adapters.web.help_content import get_page_help
 from ml_inventory.adapters.web.paths import resolve_web_resource_dir
 from ml_inventory.adapters.web.report_files import ReportFiles, MAX_FILE_BYTES
 from ml_inventory.adapters.web.view_helpers import (
@@ -51,6 +54,8 @@ from ml_inventory.adapters.web.view_helpers import (
 from ml_inventory.application.batch_status import latest_batch_status
 from ml_inventory.application.backups import BackupService
 from ml_inventory.application.catalog_setup import CatalogGroup, CatalogSetupService
+from ml_inventory.application import finance, personal_finance
+from ml_inventory.application.finance_balance import balance as finance_balance_calc
 from ml_inventory.application.imports import IdenticalReportError, ImportService
 from ml_inventory.application.replenishment import (
     ReplenishmentService,
@@ -386,6 +391,12 @@ def create_app(
                 auto_grp["grupos_criados"],
                 auto_grp["pecas_adicionadas"],
             )
+
+        def _init_cefml_defaults() -> None:
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                finance.ensure_initial_cefml_defaults(conn)
+
+        await run_in_threadpool(_init_cefml_defaults)
         worker = asyncio.create_task(automatic_backups())
         ml_worker = asyncio.create_task(automatic_ml_sync())
         try:
@@ -399,7 +410,7 @@ def create_app(
                 await ml_worker
 
     app = FastAPI(
-        title="CEML — Controle de Estoque Mercado Livre", lifespan=lifespan,
+        title="CEFML — Controle de Estoque e Finanças Mercado Livre", lifespan=lifespan,
         docs_url=None, redoc_url=None, openapi_url=None,
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -411,7 +422,7 @@ def create_app(
             if request.headers.get("sec-fetch-site") == "cross-site" or (
                 origin and origin != str(request.base_url).rstrip("/")
             ):
-                return HTMLResponse("Abra o CEML e tente novamente.", status_code=403)
+                return HTMLResponse("Abra o CEFML e tente novamente.", status_code=403)
             async with write_lock:
                 return await call_next(request)
         response = await call_next(request)
@@ -499,6 +510,7 @@ def create_app(
             "app_version": __version__,
             "report_slots": report_files.list_slots() if active_nav == "importar" else [],
             "page_title": page_title,
+            "page_help": get_page_help(active_nav),
             "open_pendencias_count": open_count,
             "open_pendencias_summary": pend_summary,
             "abertura_em": cfg.get("abertura_em"),
@@ -519,6 +531,7 @@ def create_app(
                 "error_title": "Confira os dados informados",
                 "error_message": "Algum campo obrigatório ficou vazio ou contém um valor inválido.",
                 "back_url": "/estoque",
+                "page_help": get_page_help(""),
             },
             status_code=400,
         )
@@ -532,10 +545,48 @@ def create_app(
         return {"status": "ok", "app": "controle-estoque-ml"}
 
     # ------------------------------------------------------------------
-    # Estoque (Dashboard, HTMX Search, Reservas & Detalhe da Peça)
+    # Resumo Geral (3 Pilares: Estoque, Financeiro PJ e Finanças PF)
     # ------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
+    @app.get("/resumo", response_class=HTMLResponse)
+    def resumo_page(request: Request, month: str | None = None) -> HTMLResponse:
+        today = datetime.now(SAO_PAULO_TZ).date()
+        month = month or today.strftime("%Y-%m")
+        inv, _, _ = _services()
+        ctx = _base_ctx(request, inv, active_nav="resumo", page_title="Resumo Geral")
+        try:
+            finance.first(month)
+            all_rows = inv.list_stock_overview()
+            stock = {
+                "casa_disponivel": sum(max(0, int(r["balance"].disponivel)) for r in all_rows),
+                "casa_fisico": sum(max(0, int(r["balance"].fisico)) for r in all_rows),
+                "full_aptas": sum(max(0, int(r["full_aptas_venda"] or 0)) for r in all_rows),
+                "em_transito": sum(max(0, int(r["balance"].em_transito_full)) for r in all_rows),
+                "devolucoes_transito": sum(max(0, int(r["balance"].devolucoes_em_transito)) for r in all_rows),
+            }
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                fin = finance_balance_calc(conn, month)
+                checklist = finance.checklist_for_month(conn, month)
+                patrimony = finance.patrimony_summary(conn, month)
+                pf = personal_finance.month_summary(conn, month)
+        except (ValueError, OverflowError):
+            ctx.update(error_title="Competência inválida", error_message="Escolha um mês válido.", back_url="/resumo")
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+        ctx.update(
+            month=month,
+            stock=stock,
+            fin=fin,
+            checklist=checklist,
+            patrimony=patrimony,
+            pf=pf,
+        )
+        return templates.TemplateResponse(request, "resumo.html", ctx)
+
+    # ------------------------------------------------------------------
+    # Estoque (Dashboard, HTMX Search, Reservas & Detalhe da Peça)
+    # ------------------------------------------------------------------
+
     @app.get("/estoque", response_class=HTMLResponse)
     def estoque_page(
         request: Request,
@@ -618,9 +669,6 @@ def create_app(
             return _redirect_with_msg("/estoque", err=str(exc))
         return _redirect_with_msg("/estoque", ok="Destino da devolução registrado.")
 
-    from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
-    from ml_inventory.application import finance
-
     _PT_MONTH_NAMES = (
         "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
         "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
@@ -671,6 +719,54 @@ def create_app(
                     return f"{count} tarifas identificadas na competência. Confira a cobertura do extrato."
                 if action == "custos":
                     finance.save_cost(conn, form.getlist("product"), form["start"], form.get("amount", ""))
+                elif action == "regras-custo":
+                    finance.save_cost_rules(conn, form["valid_from"], form["casa_extra"], form["full_extra"])
+                    return "Adicionais de frete e embalagem atualizados por vigência."
+                elif action == "custo-externo":
+                    finance.save_external_cost(
+                        conn,
+                        form["anuncio_id"],
+                        form["start"],
+                        form.get("amount", ""),
+                        usa_extras_globais=bool(form.get("usa_extras_globais")),
+                        label=form.get("label"),
+                    )
+                    return "Custo do anúncio externo salvo."
+                elif action == "conta-modelo":
+                    finance.save_bill_template(conn, form)
+                    return "Conta mensal adicionada ao checklist."
+                elif action == "checklist-salvar":
+                    finance.save_checklist_item(
+                        conn,
+                        month,
+                        form["template_origin"],
+                        form["amount"],
+                        form.get("paid_on"),
+                    )
+                    return "Conta do checklist salva."
+                elif action == "excluir-lancamento":
+                    finance.delete_entry(conn, _parse_positive_int(str(form.get("entry_id", "")), field_label="Lançamento"))
+                    return "Lançamento excluído."
+                elif action == "conta":
+                    finance.save_account(conn, str(form.get("name", "")), str(form.get("kind", "CONTA")))
+                    return "Conta adicionada ao quadro de saldos."
+                elif action == "conta-status":
+                    acc_id = _parse_positive_int(str(form.get("account_id", "")), field_label="Conta")
+                    finance.toggle_account(conn, acc_id, str(form.get("active")) == "1")
+                    return "Situação da conta atualizada."
+                elif action == "saldos":
+                    balances_map: dict[int, str] = {}
+                    for k, v in form.items():
+                        if k.startswith("account_") and k[8:].isdigit():
+                            balances_map[int(k[8:])] = str(v)
+                    finance.save_month_balances(
+                        conn,
+                        month,
+                        balances_map,
+                        extra_stock=str(form.get("extra_stock", "")),
+                        notes=str(form.get("notes", "")),
+                    )
+                    return "Saldos e patrimônio do mês salvos."
                 elif action == "encerrar-serie":
                     finance.end_series(conn, form["origin"], form["end_month"])
                 elif action == "lancamento":
@@ -687,6 +783,95 @@ def create_app(
                 params["month"] = month
             return RedirectResponse("/financeiro?" + urlencode(params), status_code=303)
         return RedirectResponse("/financeiro?" + urlencode({"month": month, "ok": message or "Registro salvo."}), status_code=303)
+
+    # ------------------------------------------------------------------
+    # Finanças Pessoais (PF)
+    # ------------------------------------------------------------------
+
+    @app.get("/pessoal", response_class=HTMLResponse)
+    def pessoal_page(request: Request, month: str | None = None, categoria: str = "") -> HTMLResponse:
+        today = datetime.now(SAO_PAULO_TZ).date()
+        month = month or today.strftime("%Y-%m")
+        ctx = _base_ctx(request, InventoryService(db_path_obj), active_nav="pessoal", page_title="Finanças Pessoais")
+        try:
+            finance.first(month)
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                pf = personal_finance.month_summary(conn, month, category_filter=categoria)
+        except (ValueError, OverflowError):
+            ctx.update(error_title="Competência inválida", error_message="Escolha um mês válido.", back_url="/pessoal")
+            return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+        selected_year = int(month[:4])
+        selected_month = int(month[5:7])
+        default_day = today.isoformat() if today.strftime("%Y-%m") == month else f"{month}-01"
+        ctx.update(
+            month=month,
+            pf=pf,
+            today=today.isoformat(),
+            default_day=default_day,
+            selected_year=selected_year,
+            selected_month=selected_month,
+            selected_month_name=_PT_MONTH_NAMES[selected_month - 1],
+        )
+        return templates.TemplateResponse(request, "pessoal.html", ctx)
+
+    @app.post("/pessoal/novo")
+    async def pessoal_novo(request: Request) -> RedirectResponse:
+        form = await request.form()
+        month = str(form.get("month", "")).strip()
+
+        def apply_create() -> str:
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                personal_finance.create_entry(conn, form)
+            return str(form.get("day", ""))[:7] or month
+
+        try:
+            target_month = await run_in_threadpool(apply_create)
+        except (KeyError, ValueError, OverflowError, InventoryError) as exc:
+            params: dict[str, str] = {"err": str(exc)}
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+                params["month"] = month
+            return RedirectResponse("/pessoal?" + urlencode(params), status_code=303)
+        return RedirectResponse("/pessoal?" + urlencode({"month": target_month, "ok": "Lançamento pessoal adicionado."}), status_code=303)
+
+    @app.post("/pessoal/{entry_id}/editar")
+    async def pessoal_editar(request: Request, entry_id: int) -> RedirectResponse:
+        form = await request.form()
+        month = str(form.get("month", "")).strip()
+
+        def apply_edit() -> str:
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                personal_finance.update_entry(conn, entry_id, form)
+            return str(form.get("day", ""))[:7] or month
+
+        try:
+            target_month = await run_in_threadpool(apply_edit)
+        except (KeyError, ValueError, OverflowError, InventoryError) as exc:
+            params: dict[str, str] = {"err": str(exc)}
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+                params["month"] = month
+            return RedirectResponse("/pessoal?" + urlencode(params), status_code=303)
+        return RedirectResponse("/pessoal?" + urlencode({"month": target_month, "ok": "Lançamento pessoal atualizado."}), status_code=303)
+
+    @app.post("/pessoal/{entry_id}/excluir")
+    async def pessoal_excluir(request: Request, entry_id: int) -> RedirectResponse:
+        form = await request.form()
+        month = str(form.get("month", "")).strip()
+
+        def apply_delete() -> None:
+            with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
+                personal_finance.delete_entry(conn, entry_id)
+
+        try:
+            await run_in_threadpool(apply_delete)
+        except (KeyError, ValueError, OverflowError, InventoryError) as exc:
+            params: dict[str, str] = {"err": str(exc)}
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+                params["month"] = month
+            return RedirectResponse("/pessoal?" + urlencode(params), status_code=303)
+        params_ok: dict[str, str] = {"ok": "Lançamento pessoal excluído."}
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+            params_ok["month"] = month
+        return RedirectResponse("/pessoal?" + urlencode(params_ok), status_code=303)
 
     @app.get("/graficos", response_class=HTMLResponse)
     def graficos_page(request: Request) -> HTMLResponse:
@@ -3561,7 +3746,7 @@ def create_app(
             )
         return _redirect_with_msg(
             "/atualizacoes",
-            ok=f"Seu CEML já está na versão mais recente (v{__version__}).",
+            ok=f"Seu CEFML já está na versão mais recente (v{__version__}).",
         )
 
     @app.post("/atualizacoes/aplicar")
@@ -3593,7 +3778,7 @@ def create_app(
         if not check.update_available:
             return _redirect_with_msg(
                 "/atualizacoes",
-                ok=f"Seu CEML já está na versão mais recente (v{__version__}).",
+                ok=f"Seu CEFML já está na versão mais recente (v{__version__}).",
             )
 
         _, _, backup_svc = _services()
@@ -3635,7 +3820,7 @@ def create_app(
 
         return _render_atualizacoes(
             request,
-            ok_msg=f"Backup de segurança salvo e versão {check.tag_name} verificada! Reiniciando o CEML automaticamente...",
+            ok_msg=f"Backup de segurança salvo e versão {check.tag_name} verificada! Reiniciando o CEFML automaticamente...",
             updating_in_progress=True,
         )
 

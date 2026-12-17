@@ -2,14 +2,17 @@
 {% macro money(n) -%}
 {% if n is none %}Pendente{% else %}R$ {{ "{:,}".format((n|abs)//100).replace(",",".") if n >= 0 else "-" ~ "{:,}".format((n|abs)//100).replace(",",".") }},{{ "%02d"|format((n|abs)%100) }}{% endif %}
 {%- endmacro %}
+{% macro input_money(n) -%}
+{% if n is not none %}{{ "-" if n < 0 else "" }}{{ "%d,%02d"|format((n|abs)//100, (n|abs)%100) }}{% endif %}
+{%- endmacro %}
 {% macro competence() %}<input type="hidden" name="month" value="{{ month }}">{% endmacro %}
 
 {% block content %}
 <section class="card page-sheet">
   <div class="page-header">
     <div>
-      <h1 class="page-title">Financeiro</h1>
-      <p class="subtitle">Custo das peças, gastos do mês e resultado gerencial estimado separado do caixa.</p>
+      <h1 class="page-title">Financeiro da Loja (PJ)</h1>
+      <p class="subtitle">Resultado da loja inteira, custo separado Casa e Full, conferência Pós-Ads, contas do mês e patrimônio.</p>
     </div>
     {% set pt_months = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'] %}
     {% set raw_month_str = month if month is defined and month and '-' in month else (today[:7] if today is defined and today else '2026-01') %}
@@ -36,6 +39,12 @@
 
   <hr class="sheet-divider">
 
+  {% if b.before_start_month %}
+  <div class="alert alert-info mb-3" role="status">
+    Este mês é anterior ao início configurado do CEFML (<strong>{{ b.finance_start_month }}</strong>). Você pode consultar ou lançar normalmente se precisar.
+  </div>
+  {% endif %}
+
   <div class="finance-status-row" aria-label="Situação do balanço">
     <span class="badge {% if closed %}badge-ok{% else %}badge-info{% endif %}">
       {{ 'Mês fechado' if closed else 'Mês aberto' }}
@@ -47,8 +56,12 @@
     <span class="badge badge-danger">Revisão necessária</span>
     {% endif %}
     <span class="muted">
-      Margem estimada:
+      Margem líquida:
       <strong>{{ ('%.1f'|format(b.margin)).replace('.',',') ~ '%' if b.margin is not none and not b.incomplete else 'Pendente' }}</strong>
+    </span>
+    <span class="muted">
+      · % Ads sobre receita:
+      <strong>{{ ('%.1f'|format(b.ads_pct_revenue)).replace('.',',') ~ '%' if b.ads_pct_revenue is not none else '—' }}</strong>
     </span>
   </div>
 
@@ -61,15 +74,17 @@
       ('revenue', 'Faturamento conhecido'),
       ('refunds', 'Reembolsos confirmados'),
       ('cogs', 'Custo das peças vendidas'),
-      ('fees', 'Taxas e fretes'),
-      ('expenses', 'Outras despesas'),
-      ('credits', 'Créditos e bonificações'),
+      ('fees', 'Taxas e fretes ML'),
+      ('credits', 'Créditos e estornos frete'),
+      ('ads_expenses', 'Publicidade (ML Ads)'),
+      ('post_ads_result', 'Sobra Pós-Ads'),
+      ('operating_expenses', 'Despesas da loja (fixas + var.)'),
       ('result', 'Resultado estimado'),
     ] %}
-    {% set is_partial_item = (key == 'result' and b.incomplete) or (key in b.incomplete and b[key]) %}
+    {% set is_partial_item = (key in ('result', 'post_ads_result') and b.incomplete) or (key in b.incomplete and b[key]) %}
     {% set is_pending_zero = (key in b.incomplete and not b[key]) %}
     {% set is_prev_pending_zero = (key in previous.incomplete and not previous[key]) %}
-    <div class="finance-metric{% if key == 'result' %} finance-metric-highlight{% endif %}">
+    <div class="finance-metric{% if key in ('result', 'post_ads_result') %} finance-metric-highlight{% endif %}">
       <span class="finance-metric-label">{{ label }}</span>
       <strong>{{ 'Pendente' if is_pending_zero else money(b[key]) }}</strong>
       {% if is_partial_item %}
@@ -81,13 +96,196 @@
     </div>
     {% endfor %}
   </div>
+
+  <div class="cefml-cascade" aria-label="Cascata do Lucro da Loja">
+    <div class="cefml-cascade-row"><span>(+) Faturamento da loja inteira</span><strong>{{ money(b.revenue) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) Reembolsos e cancelamentos</span><strong>{{ money(b.refunds) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) Tarifas ML de venda e envio</span><strong>{{ money(b.fees) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(+) Créditos e estornos positivos de frete</span><strong>{{ money(b.credits) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) CMV das peças vendidas (Casa + Full)</span><strong>{{ money(b.cogs) }}</strong></div>
+    <div class="cefml-cascade-row subtotal"><span>(=) Margem antes do Ads</span><strong>{{ money(b.margin_before_ads) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) Publicidade (ML Ads)</span><strong>{{ money(b.ads_expenses) }}</strong></div>
+    <div class="cefml-cascade-row subtotal"><span>(=) Sobra Pós-Ads</span><strong>{{ money(b.post_ads_result) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) Despesas operacionais (Aluguel, DAS, Luz, etc.)</span><strong>{{ money(b.operating_expenses) }}</strong></div>
+    <div class="cefml-cascade-row total"><span>(=) Lucro Líquido da Loja (DRE)</span><strong>{{ money(b.result) }}</strong></div>
+  </div>
+
+  <details class="inline-disclosure" id="fin-canais-ads" data-disclosure>
+    <summary>Quebra Casa × Full, Pós-Ads mensal e despesas por categoria</summary>
+    <div class="disclosure-body">
+      <div class="grid-2">
+        <div>
+          <h3>Vendas por canal ({{ month }})</h3>
+          <div class="table-wrap">
+            <table class="responsive-table">
+              <thead>
+                <tr><th>Canal</th><th class="num">Unidades</th><th class="num">Receita</th><th class="num">CMV</th><th class="num">Margem bruta</th></tr>
+              </thead>
+              <tbody>
+                {% for canal_code, canal_label in [('CASA', 'Em Casa'), ('FULL', 'Full')] %}
+                {% set ch = b.by_channel[canal_code] %}
+                <tr>
+                  <td data-label="Canal"><strong>{{ canal_label }}</strong></td>
+                  <td class="num" data-label="Unidades">{{ ch.units }}</td>
+                  <td class="num" data-label="Receita">{{ money(ch.revenue) }}</td>
+                  <td class="num" data-label="CMV">{{ money(ch.cogs) }}</td>
+                  <td class="num" data-label="Margem bruta"><strong>{{ money(ch.revenue - ch.cogs) }}</strong></td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <h3>Despesas por categoria ({{ month }})</h3>
+          {% if b.expenses_by_category %}
+          <div class="table-wrap">
+            <table class="responsive-table">
+              <thead><tr><th>Categoria</th><th class="num">Valor</th></tr></thead>
+              <tbody>
+                {% for cat in b.expenses_by_category %}
+                <tr>
+                  <td data-label="Categoria">
+                    <strong>{{ cat.category }}</strong>
+                    {% if cat.is_ads %}<span class="badge badge-info ml-2">Ads</span>{% endif %}
+                  </td>
+                  <td class="num" data-label="Valor"><strong>{{ money(cat.cents) }}</strong></td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% else %}
+          <p class="muted">Nenhuma despesa registrada nesta competência.</p>
+          {% endif %}
+        </div>
+      </div>
+
+      {% if ads_history %}
+      <h3 class="mt-3">Acompanhamento Pós-Ads (últimos meses)</h3>
+      <div class="table-wrap">
+        <table class="responsive-table">
+          <thead>
+            <tr>
+              <th>Mês</th>
+              <th class="num">Receita líquida</th>
+              <th class="num">ML Ads</th>
+              <th class="num">% Ads</th>
+              <th class="num">Sobra Pós-Ads</th>
+              <th class="num">Lucro Líquido</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in ads_history %}
+            <tr>
+              <td data-label="Mês"><strong>{{ row.month }}</strong></td>
+              <td class="num" data-label="Receita líquida">{{ money(row.net_revenue) }}</td>
+              <td class="num" data-label="ML Ads">{{ money(row.ads_expenses) }}</td>
+              <td class="num" data-label="% Ads">{{ ('%.1f'|format(row.ads_pct_revenue)).replace('.',',') ~ '%' if row.ads_pct_revenue is not none else '—' }}</td>
+              <td class="num" data-label="Sobra Pós-Ads"><strong>{{ money(row.post_ads_result) }}</strong></td>
+              <td class="num" data-label="Lucro Líquido"><strong>{{ money(row.result) }}</strong></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+  </details>
+</section>
+
+<section class="card" id="checklist-contas">
+  <div class="section-head">
+    <div>
+      <h2>Checklist de contas do mês</h2>
+      <p class="subtitle">Contas fixas (Aluguel, Contabilidade) e variáveis esperadas (DAS, Luz, Publicidade ML Ads, Fatura) para preencher o valor real do mês.</p>
+    </div>
+  </div>
+
+  <div class="checklist-progress">
+    <span class="badge badge-info">{{ checklist.filled }} de {{ checklist.total }} conta(s) preenchida(s)</span>
+    <span class="badge badge-ok">{{ checklist.paid }} paga(s)</span>
+    {% if checklist.pending_variable > 0 %}
+    <span class="badge badge-warn">{{ checklist.pending_variable }} variável(is) aguardando valor</span>
+    {% endif %}
+  </div>
+
+  {% if checklist["items"] %}
+  <div>
+    {% for item in checklist["items"] %}
+    <div class="checklist-row {% if item.status == 'PENDENTE_VALOR' %}is-pending{% endif %}">
+      <div class="checklist-row-meta">
+        <strong>{{ item.description }}</strong>
+        <div class="muted">
+          {{ item.category }} · {{ 'Valor variável' if item.is_variable else 'Conta fixa' }}
+          {% if item.status == 'PENDENTE_VALOR' %}
+          · <span class="badge badge-warn">Aguardando valor do mês</span>
+          {% elif item.status == 'PAGA' %}
+          · <span class="badge badge-ok">Paga em {{ item.paid_on }}</span>
+          {% else %}
+          · <span class="badge badge-info">Em aberto</span>
+          {% endif %}
+        </div>
+      </div>
+      <form method="post" action="/financeiro/checklist-salvar" class="checklist-row-form">
+        {{ competence() }}
+        <input type="hidden" name="template_origin" value="{{ item.origin }}">
+        <input type="text" inputmode="decimal" name="amount" value="{{ input_money(item.cents) }}" placeholder="Valor R$" aria-label="Valor de {{ item.description }}" required>
+        <input type="date" name="paid_on" value="{{ item.paid_on or '' }}" aria-label="Data de pagamento de {{ item.description }}" title="Data em que foi paga (entra no Caixa)">
+        <button type="submit" class="btn btn-sm btn-primary">Salvar</button>
+      </form>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">Nenhuma conta fixa ou variável cadastrada no checklist ainda.</p>
+  {% endif %}
+
+  <details class="inline-disclosure" id="fin-nova-conta-modelo" data-disclosure>
+    <summary>Adicionar conta fixa ou variável ao checklist</summary>
+    <div class="disclosure-body">
+      <form method="post" action="/financeiro/conta-modelo">
+        {{ competence() }}
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="chk-desc">Nome da conta</label>
+            <input id="chk-desc" type="text" name="description" placeholder="Ex.: DAS, Luz, Aluguel, ML Ads" required>
+          </div>
+          <div class="form-group">
+            <label for="chk-cat">Categoria</label>
+            <input id="chk-cat" type="text" name="category" list="pj-categories" placeholder="Ex.: Impostos (DAS)">
+          </div>
+          <div class="form-group">
+            <label for="chk-start">Válida a partir de</label>
+            <input id="chk-start" type="date" name="start" value="{{ month }}-01" required>
+          </div>
+        </div>
+        <div class="grid-3 align-end">
+          <div class="form-group mb-0">
+            <label class="checkbox-row">
+              <input type="checkbox" name="is_variable" value="1">
+              <span>Valor varia todo mês (preencher no checklist)</span>
+            </label>
+          </div>
+          <div class="form-group mb-0">
+            <label for="chk-amt">Valor mensal R$ (se fixa)</label>
+            <input id="chk-amt" type="text" inputmode="decimal" name="amount" placeholder="Ex.: 1700,00">
+          </div>
+          <div>
+            <button type="submit" class="btn btn-primary">Salvar conta no checklist</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </details>
 </section>
 
 <section class="card">
   <div class="section-head">
     <div>
-      <h2>Conferir mês e detalhes do balanço</h2>
-      <p class="subtitle">Confirme pendências antes de fechar a competência. Valores faltantes aparecem como parciais.</p>
+      <h2>Conferir mês, caixa e fechamento</h2>
+      <p class="subtitle">Confirme pendências antes de fechar a competência. Compras ao fornecedor LOOK entram no Caixa e nunca duplicam no Lucro.</p>
     </div>
   </div>
 
@@ -135,7 +333,7 @@
           <span class="stat-val">{{ money(b.receipts) }}</span>
         </div>
         <div class="stat-box">
-          <span class="stat-label">Pago</span>
+          <span class="stat-label">Pago (inclui fornecedor LOOK)</span>
           <span class="stat-val">{{ money(b.payments) }}</span>
         </div>
         <div class="stat-box">
@@ -147,7 +345,7 @@
           <span class="stat-val">{{ money(b.purchases) }}</span>
         </div>
       </div>
-      <p class="muted mb-0">Somente lançamentos com data efetiva de pagamento ou recebimento entram no caixa. Compras de estoque não são abatidas duas vezes no CMV.</p>
+      <p class="muted mb-0">Somente lançamentos com data efetiva de pagamento ou recebimento entram no caixa. Pagamentos de mercadoria ao fornecedor (ex.: LOOK) não são abatidos duas vezes no Lucro.</p>
     </div>
   </details>
 
@@ -159,7 +357,7 @@
         <table class="responsive-table">
           <thead>
             <tr>
-              <th>Peça</th>
+              <th>Peça / Anúncio</th>
               <th class="num">Receita</th>
               <th class="num">CMV</th>
               <th class="num">Contribuição antes de gastos</th>
@@ -168,7 +366,7 @@
           <tbody>
             {% for p in b.products %}
             <tr>
-              <td class="cell-primary" data-label="Peça">
+              <td class="cell-primary" data-label="Peça / Anúncio">
                 <strong>{{ p.name }}</strong>
                 {% if p.partial %}<span class="badge badge-warn ml-2">Dados parciais</span>{% endif %}
               </td>
@@ -215,6 +413,7 @@
             Reembolsos {{ money(v.data.balance.refunds) }} ·
             CMV {{ money(v.data.balance.cogs) }} ·
             Taxas {{ money(v.data.balance.fees) }} ·
+            Ads {{ money(v.data.balance.ads_expenses or 0) }} ·
             Despesas {{ money(v.data.balance.expenses) }}
           </p>
           {% if v.data.entries %}
@@ -242,9 +441,47 @@
 <section class="card" id="custos-pecas">
   <div class="section-head">
     <div>
-      <h2>Custo das peças</h2>
-      <p class="subtitle">Selecione uma ou mais peças físicas e informe o custo unitário e desde quando ele vale. Kits somam os custos dos componentes.</p>
+      <h2>Custo das peças (Casa × Full)</h2>
+      <p class="subtitle">Informe o preço pago ao fornecedor. O CEFML soma automaticamente o custo de chegada/embalagem (Casa) e o frete adicional do Full.</p>
     </div>
+  </div>
+
+  <div class="cefml-banner-rules">
+    <div>
+      <strong>Adicionais vigentes em {{ month }}:</strong>
+      Fornecedor→Casa + Embalagem: <strong>+{{ money(cost_rule.casa_extra_cents) }}</strong> ·
+      Envio Casa→Full: <strong>+{{ money(cost_rule.full_extra_cents) }}</strong>
+      {% if cost_rule.valid_from %}<span class="muted">(desde {{ cost_rule.valid_from }})</span>{% endif %}
+    </div>
+    <details id="fin-regras-custo" data-disclosure>
+      <summary class="details-summary-btn btn btn-sm">Alterar fretes / embalagem</summary>
+      <div class="disclosure-body mt-2">
+        <form method="post" action="/financeiro/regras-custo" class="inline-form">
+          {{ competence() }}
+          <div class="form-group mb-0">
+            <label for="rule-start">Válido desde</label>
+            <input id="rule-start" type="date" name="valid_from" value="{{ today }}" required>
+          </div>
+          <div class="form-group mb-0">
+            <label for="rule-casa">Frete forn. + embalagem (Casa)</label>
+            <input id="rule-casa" type="text" inputmode="decimal" name="casa_extra" value="{{ input_money(cost_rule.casa_extra_cents) }}" required>
+          </div>
+          <div class="form-group mb-0">
+            <label for="rule-full">Frete adicional Full</label>
+            <input id="rule-full" type="text" inputmode="decimal" name="full_extra" value="{{ input_money(cost_rule.full_extra_cents) }}" required>
+          </div>
+          <button type="submit" class="btn btn-primary">Salvar nova vigência</button>
+        </form>
+        {% if cost_rules %}
+        <p class="muted mt-2 mb-0">
+          Histórico:
+          {% for r in cost_rules[:5] %}
+          <code>{{ r.valid_from }}</code> (Casa +{{ money(r.casa_extra_cents) }}, Full +{{ money(r.full_extra_cents) }}){% if not loop.last %}; {% endif %}
+          {% endfor %}
+        </p>
+        {% endif %}
+      </div>
+    </details>
   </div>
 
   {% if pieces %}
@@ -258,7 +495,9 @@
               <input type="checkbox" id="fin-select-all" aria-label="Selecionar todas as peças">
             </th>
             <th>Peça</th>
-            <th class="num">Custo vigente</th>
+            <th class="num">Preço fornecedor</th>
+            <th class="num">Custo Casa</th>
+            <th class="num">Custo Full</th>
             <th>Válido desde</th>
           </tr>
         </thead>
@@ -276,13 +515,15 @@
                 {% if p.cor or p.tamanho %} · {% endif %}<code>{{ p.codigo_interno }}</code>
               </div>
             </td>
-            <td class="num" data-label="Custo vigente">
+            <td class="num" data-label="Preço fornecedor">
               {% if p.cents is none %}
               <span class="badge badge-warn">Desconhecido</span>
               {% else %}
               <strong>{{ money(p.cents) }}</strong>
               {% endif %}
             </td>
+            <td class="num" data-label="Custo Casa">{{ money(p.casa_cents) if p.casa_cents is not none else '—' }}</td>
+            <td class="num" data-label="Custo Full">{{ money(p.full_cents) if p.full_cents is not none else '—' }}</td>
             <td data-label="Válido desde">{{ p.valid_from or "—" }}</td>
           </tr>
           {% endfor %}
@@ -296,38 +537,119 @@
         <input id="fin-cost-start" type="date" required name="start" value="{{ today }}">
       </div>
       <div class="form-group mb-0">
-        <label for="fin-cost-amount">Custo unitário (R$)</label>
+        <label for="fin-cost-amount">Preço pago ao fornecedor (R$)</label>
         <input id="fin-cost-amount" type="text" inputmode="decimal" name="amount" placeholder="Vazio = desconhecido">
       </div>
       <div>
         <button type="submit" class="btn btn-primary">Aplicar custo</button>
       </div>
     </div>
-    <p class="muted mt-2 mb-0">Alterar o custo a partir de hoje preserva o custo histórico dos meses anteriores. Deixe em branco para marcar como desconhecido (digite 0 para R$ 0,00).</p>
+    <p class="muted mt-2 mb-0">Alterar o preço a partir de hoje preserva o histórico dos meses anteriores. Deixe em branco para marcar como desconhecido (digite 0 para R$ 0,00).</p>
   </form>
   {% else %}
   <p class="muted mb-0">Nenhuma peça física cadastrada ainda. <a href="/cadastros">Cadastre as peças</a> primeiro.</p>
   {% endif %}
+
+  <details class="inline-disclosure" id="fin-custos-externos" data-disclosure {% if b.external_items_missing_cost %}open{% endif %}>
+    <summary>Custos de outros produtos da loja fora do estoque de calças ({{ external_costs|length }}{% if b.external_items_missing_cost %} · {{ b.external_items_missing_cost|length }} sem custo{% endif %})</summary>
+    <div class="disclosure-body">
+      <p class="muted">Produtos como biquínis, regatas e acessórios não entram no controle físico de calças, mas entram no lucro da loja. Informe o custo unitário pelo código do anúncio.</p>
+      {% if b.external_items_missing_cost %}
+      <div class="alert alert-warning mb-3">
+        <strong>Vendidos no mês sem custo cadastrado:</strong>
+        {% for ext in b.external_items_missing_cost %}
+        <form method="post" action="/financeiro/custo-externo" class="inline-form mt-2">
+          {{ competence() }}
+          <input type="hidden" name="anuncio_id" value="{{ ext.anuncio_id }}">
+          <input type="hidden" name="label" value="{{ ext.label }}">
+          <input type="hidden" name="start" value="{{ month }}-01">
+          <input type="hidden" name="usa_extras_globais" value="1">
+          <span><strong>{{ ext.label }}</strong> (<code>{{ ext.anuncio_id }}</code>):</span>
+          <input type="text" inputmode="decimal" name="amount" placeholder="Custo forn. R$" class="compact-input-sm" required>
+          <button type="submit" class="btn btn-sm btn-primary">Salvar custo</button>
+        </form>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      <form method="post" action="/financeiro/custo-externo" class="mb-3">
+        {{ competence() }}
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="ext-anuncio">Código do anúncio (# MLB)</label>
+            <input id="ext-anuncio" type="text" name="anuncio_id" placeholder="Ex.: MLB123456" required>
+          </div>
+          <div class="form-group">
+            <label for="ext-label">Nome do produto</label>
+            <input id="ext-label" type="text" name="label" placeholder="Ex.: Biquíni Cortininha">
+          </div>
+          <div class="form-group">
+            <label for="ext-start">Válido desde</label>
+            <input id="ext-start" type="date" name="start" value="{{ month }}-01" required>
+          </div>
+        </div>
+        <div class="grid-3 align-end">
+          <div class="form-group mb-0">
+            <label for="ext-amount">Custo unitário (R$)</label>
+            <input id="ext-amount" type="text" inputmode="decimal" name="amount" placeholder="Ex.: 25,00">
+          </div>
+          <label class="checkbox-row mb-0">
+            <input type="checkbox" name="usa_extras_globais" value="1" checked>
+            <span>Somar extras globais (Casa/Full)</span>
+          </label>
+          <div>
+            <button type="submit" class="btn btn-primary">Salvar custo externo</button>
+          </div>
+        </div>
+      </form>
+
+      {% if external_costs %}
+      <div class="table-wrap">
+        <table class="responsive-table">
+          <thead><tr><th>Anúncio</th><th>Produto</th><th class="num">Base</th><th class="num">Casa</th><th class="num">Full</th><th>Desde</th></tr></thead>
+          <tbody>
+            {% for ec in external_costs %}
+            <tr>
+              <td data-label="Anúncio"><code>{{ ec.anuncio_id }}</code></td>
+              <td data-label="Produto">{{ ec.label or '—' }}</td>
+              <td class="num" data-label="Base">{{ money(ec.cents) }}</td>
+              <td class="num" data-label="Casa">{{ money(ec.casa_cents) }}</td>
+              <td class="num" data-label="Full">{{ money(ec.full_cents) }}</td>
+              <td data-label="Desde">{{ ec.valid_from }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+  </details>
 </section>
 
 <section class="card" id="gastos-lancamentos">
   <div class="section-head">
     <div>
-      <h2>Gastos e lançamentos</h2>
-      <p class="subtitle">Importe tarifas do Vendas BR ou registre despesas, compras de estoque, reembolsos e recebimentos.</p>
+      <h2>Gastos, fornecedor e tarifas Vendas BR</h2>
+      <p class="subtitle">Importe tarifas/bonificações da planilha Vendas BR ou registre compras de estoque (LOOK), publicidade (ML Ads), despesas e recebimentos.</p>
     </div>
   </div>
 
-  <details class="inline-disclosure" id="fin-tarifas" data-disclosure>
-    <summary>Importar tarifas do Vendas BR</summary>
-    <div class="disclosure-body">
-      <p class="muted">Usa a planilha <strong>Vendas BR</strong> salva em <a href="/importacao">Importação</a> e o mês de faturamento das tarifas. Confira o extrato antes de lançar diferenças; para corrigir uma tarifa manualmente, reutilize a referência <code>ML:…</code> exibida abaixo.</p>
-      <form method="post" action="/financeiro/tarifas">
-        {{ competence() }}
-        <button type="submit" class="btn">Importar tarifas desta competência</button>
-      </form>
+  <datalist id="pj-categories">
+    {% for cat in category_suggestions %}
+    <option value="{{ cat }}">
+    {% endfor %}
+  </datalist>
+
+  <div class="cefml-banner-rules">
+    <div>
+      <strong>Planilha Vendas BR ({{ month }}):</strong>
+      Importa tarifas de venda/envio, estornos positivos de frete, pacotes multi-itens e reembolsos da loja inteira.
     </div>
-  </details>
+    <form method="post" action="/financeiro/tarifas">
+      {{ competence() }}
+      <button type="submit" class="btn btn-primary">Importar tarifas e bonificações ({{ month }})</button>
+    </form>
+  </div>
 
   <details class="inline-disclosure" id="fin-novo-lancamento" data-disclosure>
     <summary>Registrar ou corrigir lançamento</summary>
@@ -355,11 +677,11 @@
         <div class="grid-2">
           <div class="form-group">
             <label for="fin-desc">Descrição</label>
-            <input id="fin-desc" type="text" name="description" placeholder="Ex.: Embalagens / Aluguel" required>
+            <input id="fin-desc" type="text" name="description" placeholder="Ex.: Pagamento LOOK / ML Ads / Aluguel" required>
           </div>
           <div class="form-group">
             <label for="fin-cat">Categoria</label>
-            <input id="fin-cat" type="text" name="category" placeholder="Ex.: Embalagem, Publicidade">
+            <input id="fin-cat" type="text" name="category" list="pj-categories" placeholder="Ex.: Publicidade (ML Ads), Fornecedor (LOOK)">
           </div>
         </div>
         <div class="grid-2">
@@ -382,7 +704,7 @@
             <input id="fin-end-month" type="month" name="end_month">
           </div>
         </div>
-        <p class="muted">Use o código do comprovante ou a referência exibida na conferência. Repetir o tipo e a referência atualiza o mesmo lançamento.</p>
+        <p class="muted">Dica: use tipo <strong>Compra de estoque</strong> para pagamentos ao fornecedor <strong>LOOK</strong> (não duplica com o CMV). Não lance aqui fretes/embalagens já somados no custo Casa/Full.</p>
         <button type="submit" class="btn btn-primary">Salvar lançamento</button>
       </form>
     </div>
@@ -390,13 +712,13 @@
 
   {% if series %}
   <details class="inline-disclosure" id="fin-recorrentes" data-disclosure>
-    <summary>Despesas recorrentes ({{ series|length }})</summary>
+    <summary>Despesas recorrentes e checklist ({{ series|length }})</summary>
     <div class="disclosure-body">
       {% for r in series %}
       <form method="post" action="/financeiro/encerrar-serie" class="inline-form mb-2">
         {{ competence() }}
         <input type="hidden" name="origin" value="{{ r.origin }}">
-        <strong>{{ r.description }} · {{ money(r.cents) }}</strong>
+        <strong>{{ r.description }} · {{ 'Variável' if r.is_variable else money(r.cents) }}</strong>
         <label class="mb-0">Última competência
           <input type="month" name="end_month" min="{{ r.start[:7] }}" value="{{ r.end_month or '' }}" required class="compact-input-md">
         </label>
@@ -420,6 +742,7 @@
           <th class="num">Valor</th>
           <th>Pagamento / Recebimento</th>
           <th>Referência</th>
+          {% if not closed %}<th>Ação</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -442,6 +765,15 @@
             {% endif %}
           </td>
           <td data-label="Referência"><code>{{ e.origin }}</code></td>
+          {% if not closed %}
+          <td data-label="Ação">
+            <form method="post" action="/financeiro/excluir-lancamento">
+              {{ competence() }}
+              <input type="hidden" name="entry_id" value="{{ e.id }}">
+              <button type="submit" class="btn btn-sm">Excluir</button>
+            </form>
+          </td>
+          {% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -450,6 +782,104 @@
   {% else %}
   <p class="muted mb-0">Nenhum lançamento nesta competência.</p>
   {% endif %}
+</section>
+
+<section class="card" id="patrimonio">
+  <div class="section-head">
+    <div>
+      <h2>Saldos das contas, estoque e patrimônio</h2>
+      <p class="subtitle">Anote quanto há em cada conta e cofrinho no fechamento de {{ month }}. O estoque de calças é valorado automaticamente.</p>
+    </div>
+  </div>
+
+  <div class="patrimony-total-card">
+    <div class="finance-metric">
+      <span class="finance-metric-label">Contas e cofrinhos</span>
+      <strong>{{ money(patrimony.accounts_total_cents) }}</strong>
+    </div>
+    <div class="finance-metric">
+      <span class="finance-metric-label">Calças em Casa ({{ patrimony.stock_valuation.casa_units }} pç)</span>
+      <strong>{{ money(patrimony.stock_valuation.casa_cents) }}</strong>
+    </div>
+    <div class="finance-metric">
+      <span class="finance-metric-label">Calças Full + Trânsito ({{ patrimony.stock_valuation.full_units }} pç)</span>
+      <strong>{{ money(patrimony.stock_valuation.full_cents) }}</strong>
+    </div>
+    <div class="finance-metric finance-metric-highlight">
+      <span class="finance-metric-label">Patrimônio Total ({{ month }})</span>
+      <strong>{{ money(patrimony.total_patrimony_cents) }}</strong>
+      {% if patrimony.patrimony_delta_cents is not none %}
+      <span class="finance-prev">
+        Variação vs {{ patrimony.previous_month }}:
+        <strong>{{ '+' if patrimony.patrimony_delta_cents > 0 else '' }}{{ money(patrimony.patrimony_delta_cents) }}</strong>
+      </span>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if patrimony.stock_valuation.unpriced_units %}
+  <div class="alert alert-warning mt-3">
+    {{ patrimony.stock_valuation.unpriced_units }} peça(s) em estoque ainda estão sem custo cadastrado em {{ month }} — informe o custo na tabela acima para valorizar 100% do estoque.
+  </div>
+  {% endif %}
+
+  <form method="post" action="/financeiro/saldos" class="mt-3">
+    {{ competence() }}
+    <div class="grid-2">
+      {% for acc in patrimony.accounts %}
+      {% if acc.active or acc.cents is not none %}
+      <div class="form-group">
+        <label for="acc-{{ acc.id }}">{{ acc.name }} <span class="muted">({{ acc.kind_label }})</span></label>
+        <input id="acc-{{ acc.id }}" type="text" inputmode="decimal" name="account_{{ acc.id }}" value="{{ input_money(acc.cents) }}" placeholder="Saldo R$">
+        {% if acc.prev_cents is not none %}
+        <small class="muted">{{ patrimony.previous_month }}: {{ money(acc.prev_cents) }}</small>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% endfor %}
+    </div>
+
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="pat-extra-stock">Outros produtos em estoque fora das calças (R$, opcional)</label>
+        <input id="pat-extra-stock" type="text" inputmode="decimal" name="extra_stock" value="{{ input_money(patrimony.extra_stock_cents) if patrimony.extra_stock_cents else '' }}" placeholder="Ex.: 850,00">
+      </div>
+      <div class="form-group">
+        <label for="pat-notes">Observação do fechamento de saldos</label>
+        <input id="pat-notes" type="text" name="notes" value="{{ patrimony.notes }}" placeholder="Ex.: Conferido no app do banco em 30/{{ month[5:7] }}">
+      </div>
+    </div>
+
+    <button type="submit" class="btn btn-primary">Salvar saldos de {{ month }}</button>
+  </form>
+
+  <details class="inline-disclosure" id="fin-gerir-contas" data-disclosure>
+    <summary>Gerenciar contas e cofrinhos</summary>
+    <div class="disclosure-body">
+      <form method="post" action="/financeiro/conta" class="inline-form mb-3">
+        {{ competence() }}
+        <input type="text" name="name" placeholder="Nome da conta ou cofrinho" required>
+        <select name="kind">
+          {% for k, label in patrimony.account_kinds.items() %}
+          <option value="{{ k }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-primary">Adicionar conta</button>
+      </form>
+      {% if patrimony.accounts %}
+      <div class="inline-form">
+        {% for acc in patrimony.accounts %}
+        <form method="post" action="/financeiro/conta-status" class="inline-form">
+          {{ competence() }}
+          <input type="hidden" name="account_id" value="{{ acc.id }}">
+          <input type="hidden" name="active" value="{{ '0' if acc.active else '1' }}">
+          <button type="submit" class="btn btn-sm">{{ acc.name }} ({{ 'Desativar' if acc.active else 'Reativar' }})</button>
+        </form>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+  </details>
 </section>
 
 <script>

@@ -461,3 +461,79 @@ SCHEMA_V9_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX idx_produtos_grupo ON produtos(grupo_id)
     """,
 )
+
+SCHEMA_V10_STATEMENTS: tuple[str, ...] = (
+    """
+    ALTER TABLE configuracoes ADD COLUMN finance_start_month TEXT
+    """,
+    """
+    CREATE TABLE finance_cost_rules (
+        valid_from TEXT PRIMARY KEY,
+        casa_extra_cents INTEGER NOT NULL DEFAULT 0 CHECK (casa_extra_cents >= 0),
+        full_extra_cents INTEGER NOT NULL DEFAULT 0 CHECK (full_extra_cents >= 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE finance_external_cost (
+        anuncio_id TEXT NOT NULL,
+        valid_from TEXT NOT NULL,
+        cents INTEGER CHECK (cents >= 0),
+        usa_extras_globais INTEGER NOT NULL DEFAULT 1 CHECK (usa_extras_globais IN (0, 1)),
+        label TEXT,
+        PRIMARY KEY (anuncio_id, valid_from)
+    )
+    """,
+    """
+    ALTER TABLE finance_recurring ADD COLUMN is_variable INTEGER NOT NULL DEFAULT 0 CHECK (is_variable IN (0, 1))
+    """,
+    """
+    ALTER TABLE finance_recurring ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+    """,
+    """
+    CREATE TABLE finance_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        kind TEXT NOT NULL DEFAULT 'CONTA' CHECK (kind IN ('CONTA', 'COFRINHO', 'DINHEIRO', 'OUTRO')),
+        active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE finance_account_balances (
+        month TEXT NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES finance_accounts(id) ON DELETE CASCADE,
+        cents INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (month, account_id)
+    )
+    """,
+    """
+    CREATE TABLE finance_month_patrimony (
+        month TEXT PRIMARY KEY,
+        extra_stock_cents INTEGER NOT NULL DEFAULT 0 CHECK (extra_stock_cents >= 0),
+        notes TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE pf_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        day TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'expense' CHECK (kind IN ('expense', 'income')),
+        description TEXT NOT NULL,
+        category TEXT NOT NULL,
+        cents INTEGER NOT NULL CHECK (cents >= 0),
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_pf_entries_day ON pf_entries(day)
+    """,
+    """
+    CREATE INDEX idx_pf_entries_category ON pf_entries(category)
+    """,
+)
