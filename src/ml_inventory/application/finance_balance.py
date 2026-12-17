@@ -146,6 +146,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
 
     has_rules_table = _table_exists(cursor, "finance_cost_rules")
     has_ext_cost_table = _table_exists(cursor, "finance_external_cost")
+    has_fvb_table = _table_exists(cursor, "finance_vendas_br")
 
     finance_start_month: str | None = None
     try:
@@ -154,6 +155,16 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             finance_start_month = str(cfg_row["finance_start_month"])
     except sqlite3.OperationalError:
         finance_start_month = None
+
+    fvb_rows = (
+        cursor.execute(
+            "SELECT * FROM finance_vendas_br WHERE competencia = ? ORDER BY chave_financeira",
+            (month_str,),
+        ).fetchall()
+        if has_fvb_table
+        else []
+    )
+    has_fvb = bool(fvb_rows)
 
     for entry in cursor.execute(
         """
@@ -172,6 +183,8 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             elif kind in _OUTFLOWS:
                 totals["payments"] += amount_cents
         if entry["accrual"]:
+            if has_fvb and entry["category"] == "Vendas BR" and str(entry["origin"]).startswith("ML:"):
+                continue
             if kind in _OUTFLOWS:
                 totals[_OUTFLOWS[kind]] += amount_cents
                 if amount_cents == 0 and not entry["origin"].startswith(("ML:", "item:")):
@@ -190,6 +203,104 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
                 totals["credits"] += amount_cents
             elif kind == "revenue":
                 manual_revenue[entry["origin"]].append(entry)
+
+    fvb_item_keys: set[str] = set()
+    fvb_pkg_ids: set[str] = set()
+    fvb_cancelled_keys: set[str] = set()
+    fvb_cancelled_pkgs: set[str] = set()
+    cancelled_count = 0
+    cancelled_revenue = 0
+    fvb_mismatch_count = 0
+    has_sales = has_returns = False
+    by_channel = {
+        "CASA": {"revenue": 0, "cogs": 0, "units": 0},
+        "FULL": {"revenue": 0, "cogs": 0, "units": 0},
+    }
+
+    for frow in fvb_rows:
+        ckey = str(frow["chave_financeira"])
+        is_canc = bool(frow["cancelada_integral"])
+        rp = int(frow["receita_produtos_centavos"])
+        ac = int(frow["acrescimo_liquido_centavos"])
+        tv = int(frow["tarifa_venda_centavos"])
+        re_env = int(frow["receita_envio_centavos"])
+        te = int(frow["tarifa_envio_centavos"])
+        db = int(frow["descontos_bonus_centavos"])
+        cr = int(frow["cancelamentos_reembolsos_centavos"])
+        tot = frow["total_centavos"]
+        calc_tot = rp + ac + tv + re_env + te + db + cr
+        eff_tot = int(tot) if tot is not None else calc_tot
+        canal_key = "FULL" if frow["canal"] == "FULL" else "CASA"
+        units_val = int(frow["unidades"])
+
+        if ckey.startswith("item:"):
+            ext_k = ckey[5:]
+            fvb_item_keys.add(ext_k)
+            if is_canc:
+                fvb_cancelled_keys.add(ext_k)
+        elif ckey.startswith("pkg:"):
+            pkg_k = ckey[4:]
+            if rp > 0 or units_val > 0 or is_canc:
+                fvb_pkg_ids.add(pkg_k)
+            if is_canc:
+                fvb_cancelled_pkgs.add(pkg_k)
+
+        if cr < 0 or is_canc:
+            has_returns = True
+
+        if is_canc:
+            cancelled_count += 1
+            cancelled_revenue += max(0, rp)
+            if eff_tot < 0:
+                totals["fees"] += abs(eff_tot)
+            elif eff_tot > 0:
+                totals["credits"] += eff_tot
+            continue
+
+        if rp > 0 or units_val > 0:
+            has_sales = True
+        totals["revenue"] += max(0, rp)
+        by_channel[canal_key]["revenue"] += max(0, rp)
+        by_channel[canal_key]["units"] += units_val
+
+        if tv < 0:
+            totals["fees"] += abs(tv)
+        elif tv > 0:
+            totals["credits"] += tv
+
+        frete_liq = re_env + te
+        if frete_liq < 0:
+            totals["fees"] += abs(frete_liq)
+        elif frete_liq > 0:
+            totals["credits"] += frete_liq
+
+        if db < 0:
+            totals["fees"] += abs(db)
+        elif db > 0:
+            totals["credits"] += db
+
+        if ac < 0:
+            totals["fees"] += abs(ac)
+        elif ac > 0:
+            totals["credits"] += ac
+
+        if cr < 0:
+            totals["refunds"] += abs(cr)
+        elif cr > 0:
+            totals["credits"] += cr
+
+        if tot is not None and int(tot) != calc_tot:
+            delta = int(tot) - calc_tot
+            fvb_mismatch_count += 1
+            if delta < 0:
+                totals["fees"] += abs(delta)
+            elif delta > 0:
+                totals["credits"] += delta
+
+    if fvb_mismatch_count > 0:
+        pending.append(
+            f"Conferir {fvb_mismatch_count} venda(s) na Vendas BR com diferença entre as colunas e o Total (BRL)."
+        )
 
     params = {"start": start, "end": end}
     events = defaultdict(list)
@@ -213,7 +324,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
               AND COALESCE(retorno_confirmado_em, data_evento_efetivo) >= :start
               AND COALESCE(retorno_confirmado_em, data_evento_efetivo) < :end
         )
-        SELECT ip.*, p.data_venda, p.numero_venda, pr.nome, pr.eh_kit, pr.controla_estoque,
+        SELECT ip.*, p.data_venda, p.numero_venda, p.pacote_id, pr.nome, pr.eh_kit, pr.controla_estoque,
                COALESCE(pr.fora_de_escopo, 0) AS prod_fora_de_escopo,
                p.data_venda >= :start AND p.data_venda < :end AS sold
         FROM relevant r JOIN itens_pedido ip ON ip.id = r.item_id
@@ -234,11 +345,6 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
     products: dict[tuple, dict] = {}
     item_details = []
     incomplete = set()
-    has_sales = has_returns = False
-    by_channel = {
-        "CASA": {"revenue": 0, "cogs": 0, "units": 0},
-        "FULL": {"revenue": 0, "cogs": 0, "units": 0},
-    }
     external_missing_map: dict[str, dict] = {}
 
     for item in items:
@@ -246,6 +352,17 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         ref = f"item:{item_id}"
         label = f"Venda {item['numero_venda']} ({ref})"
         is_oos = bool(item["fora_de_escopo"]) or bool(item["prod_fora_de_escopo"])
+        pkg_id_str = str(item["pacote_id"]) if item["pacote_id"] else None
+        is_fvb_covered = (
+            item["chave_item_externa"] in fvb_item_keys
+            or (pkg_id_str is not None and pkg_id_str in fvb_pkg_ids)
+            or (str(item["numero_venda"]) in fvb_pkg_ids)
+        )
+        is_fvb_cancelled = (
+            item["chave_item_externa"] in fvb_cancelled_keys
+            or (pkg_id_str is not None and pkg_id_str in fvb_cancelled_pkgs)
+            or (str(item["numero_venda"]) in fvb_cancelled_pkgs)
+        )
 
         if item["produto_id"] is not None:
             prod_key: tuple = ("prod", int(item["produto_id"]))
@@ -270,9 +387,15 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         canal_key = "FULL" if item["canal"] == "FULL" else "CASA"
 
         if state == "CANCELADO":
-            if item["sold"] and not cursor.execute(
-                "SELECT 1 FROM finance_entry WHERE kind='refund' AND origin=?", (ref,)
-            ).fetchone():
+            pkg_refund_origin = f"ML:pkg:{pkg_id_str}:reembolso" if pkg_id_str else ""
+            if (
+                item["sold"]
+                and not is_fvb_covered
+                and not cursor.execute(
+                    "SELECT 1 FROM finance_entry WHERE kind='refund' AND origin IN (?, ?, ?)",
+                    (ref, f"ML:{item_id}:reembolso", pkg_refund_origin),
+                ).fetchone()
+            ):
                 pending.append(
                     f"{label}: confira o cancelamento no extrato e registre o reembolso "
                     f"na data efetiva com referência {ref}, inclusive zero se não houve débito."
@@ -289,7 +412,6 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
 
         revenue = None
         if item["sold"]:
-            has_sales = True
             entries = manual_revenue.pop(ref, [])
             imported = item["receita_produtos_centavos"]
             if len(entries) > 1:
@@ -297,14 +419,21 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             revenue = imported
             if revenue is None and len(entries) == 1:
                 revenue = entries[0]["cents"]
-            if revenue is None:
-                incomplete.add("revenue")
-                product["partial"] = True
-                pending.append(f"{label}: informe a receita em um lançamento de receita de item com referência {ref}.")
+            if is_fvb_covered:
+                if not is_fvb_cancelled and revenue is not None:
+                    product["revenue"] += revenue
             else:
-                totals["revenue"] += revenue
-                product["revenue"] += revenue
-                by_channel[canal_key]["revenue"] += revenue
+                has_sales = True
+                if revenue is None:
+                    incomplete.add("revenue")
+                    product["partial"] = True
+                    pending.append(
+                        f"{label}: informe a receita em um lançamento de receita de item com referência {ref}."
+                    )
+                else:
+                    totals["revenue"] += revenue
+                    product["revenue"] += revenue
+                    by_channel[canal_key]["revenue"] += revenue
 
         detail = dict(
             item=item_id,
@@ -322,7 +451,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         if state == "CANCELADO" and not (item["despachado_em"] or item["baixa_despacho_aplicada"]):
             continue
 
-        if item["sold"]:
+        if item["sold"] and not is_fvb_covered:
             by_channel[canal_key]["units"] += int(item["quantidade_pedida"])
 
         before_cost = len(pending)
@@ -362,8 +491,17 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         except (ValueError, TypeError):
             continue
         if isinstance(payload, dict) and start <= str(payload.get("data_venda", "")) < end:
-            incomplete.update(("revenue", "cogs"))
-            pending.append(f"Pendência {unresolved['id']}: confira a venda sem vínculo em Pendências.")
+            p_ext = payload.get("chave_item_externa")
+            p_pkg = str(payload["pacote_id"]) if payload.get("pacote_id") else None
+            covered_pending = (p_ext in fvb_item_keys) or (p_pkg is not None and p_pkg in fvb_pkg_ids)
+            if covered_pending:
+                incomplete.add("cogs")
+                pending.append(
+                    f"Pendência {unresolved['id']}: faturamento já somado pela Vendas BR; vincule em Pendências para apurar o custo (CMV)."
+                )
+            else:
+                incomplete.update(("revenue", "cogs"))
+                pending.append(f"Pendência {unresolved['id']}: confira a venda sem vínculo em Pendências.")
 
     for entries in manual_revenue.values():
         for entry in entries:
@@ -377,7 +515,8 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         pending.append("Confira os reembolsos do extrato. Registre os valores e confirme a conferência mensal.")
 
     net_revenue = totals["revenue"] - totals["refunds"]
-    margin_before_ads = net_revenue + totals["credits"] - totals["cogs"] - totals["fees"]
+    ml_net_payout = net_revenue + totals["credits"] - totals["fees"]
+    margin_before_ads = ml_net_payout - totals["cogs"]
     post_ads_result = margin_before_ads - ads_expenses
     operating_expenses = totals["expenses"] - ads_expenses
     result = post_ads_result - operating_expenses
@@ -388,6 +527,10 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         "items": item_details,
         "incomplete": sorted(incomplete),
         "net_revenue": net_revenue,
+        "ml_net_payout": ml_net_payout,
+        "cancelled_count": cancelled_count,
+        "cancelled_revenue": cancelled_revenue,
+        "has_vendas_br_finance": has_fvb,
         "margin_before_ads": margin_before_ads,
         "ads_expenses": ads_expenses,
         "post_ads_result": post_ads_result,

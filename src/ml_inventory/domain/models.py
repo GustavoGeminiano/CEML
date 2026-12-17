@@ -273,13 +273,17 @@ class ParsedVendasBrRow:
     observado_em: str | None = None
     receita_produtos_centavos: int | None = None
     receita_fonte: str | None = None
+    acrescimo_liquido_centavos: int | None = None
     tarifa_venda_centavos: int | None = None
     tarifa_envio_centavos: int | None = None
     mes_tarifas: str | None = None
     requer_revisao_troca: bool = False
     bonificacao_envio_centavos: int | None = None
     receita_envio_centavos: int | None = None
+    descontos_bonus_centavos: int | None = None
     reembolso_centavos: int | None = None
+    total_centavos: int | None = None
+    preco_unitario_centavos: int | None = None
 
 
 @dataclass(frozen=True)
@@ -289,11 +293,19 @@ class ParsedVendasBrPackageFinance:
     pacote_id: str
     data_venda: str
     mes_tarifas: str | None = None
+    canal: CanalLogistico | None = None
+    estado_ml_bruto: str | None = None
+    unidades: int = 0
+    has_exchanges: bool = False
+    receita_produtos_centavos: int | None = None
+    acrescimo_liquido_centavos: int | None = None
     tarifa_venda_centavos: int | None = None
-    tarifa_envio_centavos: int | None = None
-    bonificacao_envio_centavos: int | None = None
     receita_envio_centavos: int | None = None
+    tarifa_envio_centavos: int | None = None
+    descontos_bonus_centavos: int | None = None
     reembolso_centavos: int | None = None
+    total_centavos: int | None = None
+    bonificacao_envio_centavos: int | None = None
 
 
 @dataclass(frozen=True)

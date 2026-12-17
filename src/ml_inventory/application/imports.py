@@ -16,6 +16,7 @@ from ml_inventory.adapters.spreadsheets.xlsx_reports import (
     parse_xlsx_report,
 )
 from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+from ml_inventory.application import finance
 from ml_inventory.application.report_catalog import (
     REPORT_CATALOG_SOURCE,
     extract_single_calca_variant,
@@ -748,6 +749,13 @@ class ImportService:
                     (status.value,),
                 ).fetchall()
 
+            oos_links_by_key: dict[tuple[str, str], int] = {}
+            if status in (None, StatusPendencia.RESOLVIDA):
+                for lr in conn.execute(
+                    "SELECT id, tipo_identificador, valor_identificador FROM vinculos_externos WHERE fora_de_escopo = 1;"
+                ).fetchall():
+                    oos_links_by_key[(str(lr["tipo_identificador"]), str(lr["valor_identificador"]))] = int(lr["id"])
+
             items: list[dict[str, object]] = []
             for r in rows:
                 d = dict(r)
@@ -764,8 +772,396 @@ class ImportService:
                 d["status_ml_bruto"] = payload.get("status_ml_bruto")
                 d["descricao_status_bruto"] = payload.get("descricao_status_bruto")
                 d["canal"] = payload.get("canal")
+                oos_link_id: int | None = None
+                if (
+                    oos_links_by_key
+                    and d.get("status") == StatusPendencia.RESOLVIDA.value
+                    and d.get("tipo") == TipoPendencia.VINCULO_PRODUTO.value
+                    and d.get("produto_id") is None
+                ):
+                    for candidate in self._candidate_link_keys_for_pendencia(r):
+                        if candidate in oos_links_by_key:
+                            oos_link_id = oos_links_by_key[candidate]
+                            break
+                d["oos_link_id"] = oos_link_id
                 items.append(d)
             return items
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _candidate_link_keys_for_pendencia(row: sqlite3.Row) -> list[tuple[str, str]]:
+        keys: list[tuple[str, str]] = []
+        try:
+            if row["variation_id_bruto"]:
+                val, _, _ = build_external_identifier_value(
+                    TipoIdentificadorExterno.VARIATION_ID,
+                    valor=row["variation_id_bruto"],
+                )
+                keys.append((TipoIdentificadorExterno.VARIATION_ID.value, val))
+            if row["anuncio_id"]:
+                var = row["variacao_bruta"] if row["variacao_bruta"] is not None else row["variacao_normalizada"]
+                val, _, _ = build_external_identifier_value(
+                    TipoIdentificadorExterno.ANUNCIO_VARIACAO,
+                    anuncio_id=row["anuncio_id"],
+                    variacao=var,
+                )
+                keys.append((TipoIdentificadorExterno.ANUNCIO_VARIACAO.value, val))
+            if row["sku_bruto"]:
+                val, _, _ = build_external_identifier_value(
+                    TipoIdentificadorExterno.SKU_LOJA,
+                    valor=row["sku_bruto"],
+                )
+                keys.append((TipoIdentificadorExterno.SKU_LOJA.value, val))
+            if row["codigo_ml_bruto"]:
+                val, _, _ = build_external_identifier_value(
+                    TipoIdentificadorExterno.CODIGO_ML,
+                    valor=row["codigo_ml_bruto"],
+                )
+                keys.append((TipoIdentificadorExterno.CODIGO_ML.value, val))
+        except ValidationError:
+            pass
+        return keys
+
+    def list_out_of_scope_links(self) -> list[dict[str, Any]]:
+        """List all external links marked `fora_de_escopo = 1` with order/pending counts."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM vinculos_externos
+                WHERE fora_de_escopo = 1
+                ORDER BY updated_at DESC, id DESC;
+                """
+            ).fetchall()
+            listing_counts: Counter[str] = Counter()
+            for r in rows:
+                aid = normalize_code(r["anuncio_id"])
+                if aid:
+                    listing_counts[aid] += 1
+
+            resolved_rows = conn.execute(
+                """
+                SELECT id, tipo, anuncio_id, variacao_normalizada, variacao_bruta,
+                       sku_bruto, codigo_ml_bruto, variation_id_bruto,
+                       titulo_anuncio_bruto, item_pedido_id
+                FROM pendencias
+                WHERE status = ? AND tipo = ? AND produto_id IS NULL;
+                """,
+                (StatusPendencia.RESOLVIDA.value, TipoPendencia.VINCULO_PRODUTO.value),
+            ).fetchall()
+            pend_by_key: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+            for pr in resolved_rows:
+                for ck in self._candidate_link_keys_for_pendencia(pr):
+                    pend_by_key[ck].append(pr)
+
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                key = (str(r["tipo_identificador"]), str(r["valor_identificador"]))
+                matched_pends = pend_by_key.get(key, [])
+                item_meta = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt,
+                           MAX(titulo_anuncio_bruto) AS titulo,
+                           MAX(sku_bruto) AS sku,
+                           MAX(codigo_ml_bruto) AS codigo_ml,
+                           MAX(variacao_bruta) AS variacao
+                    FROM itens_pedido
+                    WHERE vinculo_id = ? AND fora_de_escopo = 1;
+                    """,
+                    (r["id"],),
+                ).fetchone()
+                vendas_count = int(item_meta["cnt"]) if item_meta is not None else 0
+                titulo = (
+                    (item_meta["titulo"] if item_meta and item_meta["titulo"] else None)
+                    or next((pr["titulo_anuncio_bruto"] for pr in matched_pends if pr["titulo_anuncio_bruto"]), None)
+                    or r["observacoes"]
+                    or r["valor_identificador"]
+                )
+                aid = normalize_code(r["anuncio_id"]) or None
+                result.append(
+                    {
+                        "id": int(r["id"]),
+                        "tipo_identificador": r["tipo_identificador"],
+                        "valor_identificador": r["valor_identificador"],
+                        "anuncio_id": aid,
+                        "variacao": r["variacao_original"] or (item_meta["variacao"] if item_meta else None) or r["variacao_normalizada"],
+                        "sku": (item_meta["sku"] if item_meta else None) or next((pr["sku_bruto"] for pr in matched_pends if pr["sku_bruto"]), None),
+                        "codigo_ml": (item_meta["codigo_ml"] if item_meta else None) or (r["valor_identificador"] if r["tipo_identificador"] == TipoIdentificadorExterno.CODIGO_ML.value else None),
+                        "titulo": titulo,
+                        "observacoes": r["observacoes"],
+                        "vendas_count": vendas_count,
+                        "pendencias_count": len(matched_pends),
+                        "listing_oos_count": listing_counts[aid] if aid else 1,
+                        "updated_at": r["updated_at"],
+                    }
+                )
+            return result
+        finally:
+            conn.close()
+
+    def _revert_out_of_scope_link_in_conn(
+        self, conn: sqlite3.Connection, link_id: int, *, now: str
+    ) -> dict[str, int]:
+        link_row = conn.execute(
+            "SELECT * FROM vinculos_externos WHERE id = ?;", (link_id,)
+        ).fetchone()
+        if link_row is None:
+            raise NotFoundError(f"Vínculo {link_id} não encontrado.")
+        if not bool(link_row["fora_de_escopo"]):
+            raise ValidationError(f"O vínculo {link_id} não está marcado como fora de escopo.")
+
+        link = self.inventory._row_to_external_link(link_row)
+        target_key = (link.tipo_identificador.value, link.valor_identificador)
+
+        oos_items_by_id: dict[int, sqlite3.Row] = {}
+        for ir in conn.execute(
+            "SELECT * FROM itens_pedido WHERE vinculo_id = ? AND fora_de_escopo = 1 ORDER BY id;",
+            (link.id,),
+        ).fetchall():
+            if ir["produto_id"] is not None:
+                raise ValidationError(
+                    f"Item #{ir['id']} está vinculado a um produto; remova ou ajuste o produto antes de reverter."
+                )
+            oos_items_by_id[int(ir["id"])] = ir
+
+        resolved_pends = conn.execute(
+            """
+            SELECT * FROM pendencias
+            WHERE status = ? AND tipo = ? AND produto_id IS NULL
+            ORDER BY id DESC;
+            """,
+            (StatusPendencia.RESOLVIDA.value, TipoPendencia.VINCULO_PRODUTO.value),
+        ).fetchall()
+
+        matching_pends: list[sqlite3.Row] = []
+        for pr in resolved_pends:
+            ref_item_id = int(pr["item_pedido_id"]) if pr["item_pedido_id"] is not None else None
+            if (ref_item_id is not None and ref_item_id in oos_items_by_id) or (
+                target_key in self._candidate_link_keys_for_pendencia(pr)
+            ):
+                matching_pends.append(pr)
+                if ref_item_id is not None and ref_item_id not in oos_items_by_id:
+                    extra_ir = conn.execute(
+                        "SELECT * FROM itens_pedido WHERE id = ? AND fora_de_escopo = 1 AND produto_id IS NULL;",
+                        (ref_item_id,),
+                    ).fetchone()
+                    if extra_ir is not None:
+                        oos_items_by_id[ref_item_id] = extra_ir
+
+        reopened_chaves: set[str] = {
+            str(r["chave_referencia"])
+            for r in conn.execute(
+                "SELECT chave_referencia FROM pendencias WHERE status = ? AND tipo = ? AND chave_referencia IS NOT NULL;",
+                (StatusPendencia.ABERTA.value, TipoPendencia.VINCULO_PRODUTO.value),
+            ).fetchall()
+        }
+        reopened_count = 0
+        for pr in matching_pends:
+            chave = str(pr["chave_referencia"]) if pr["chave_referencia"] else None
+            if chave is not None and chave in reopened_chaves:
+                conn.execute(
+                    "UPDATE pendencias SET item_pedido_id = NULL, updated_at = ? WHERE id = ?;",
+                    (now, pr["id"]),
+                )
+                continue
+            if chave is not None:
+                reopened_chaves.add(chave)
+            conn.execute(
+                """
+                UPDATE pendencias
+                SET status = ?,
+                    item_pedido_id = NULL,
+                    produto_id = NULL,
+                    resolvida_em = NULL,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (StatusPendencia.ABERTA.value, now, pr["id"]),
+            )
+            reopened_count += 1
+
+        itens_removidos = 0
+        for item_id, ir in oos_items_by_id.items():
+            if int(ir["baixa_despacho_aplicada"] or 0) != 0:
+                raise ValidationError(
+                    f"Item #{item_id} possui baixa de estoque registrada e não pode ser revertido."
+                )
+            has_mov = conn.execute(
+                """
+                SELECT 1 FROM movimentacoes
+                WHERE LOWER(referencia_tipo) = 'item_pedido' AND referencia_id = ?
+                LIMIT 1;
+                """,
+                (item_id,),
+            ).fetchone()
+            if has_mov is not None:
+                raise ValidationError(
+                    f"Item #{item_id} possui movimentação de estoque e não pode ser revertido."
+                )
+
+            chave_ref = f"VENDAS_BR::{ir['chave_item_externa']}"
+            ped = conn.execute("SELECT * FROM pedidos WHERE id = ?;", (ir["pedido_id"],)).fetchone()
+            if chave_ref not in reopened_chaves and ped is not None:
+                estado_ev = EstadoEstoqueItem(ir["estado_estoque"])
+                dispatch_ev = bool(ir["despachado_em"]) or estado_ev in (
+                    EstadoEstoqueItem.DESPACHADO,
+                    EstadoEstoqueItem.ENTREGUE,
+                    EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+                    EstadoEstoqueItem.DEVOLVIDO_FINAL,
+                )
+                return_ev = estado_ev in (
+                    EstadoEstoqueItem.DEVOLUCAO_ABERTA,
+                    EstadoEstoqueItem.DEVOLVIDO_FINAL,
+                )
+                reconstructed = ParsedVendasBrRow(
+                    row_number=0,
+                    numero_venda=str(ped["numero_venda"]),
+                    chave_item_externa=str(ir["chave_item_externa"]),
+                    data_venda=str(ped["data_venda"]),
+                    canal=CanalLogistico(ir["canal"]),
+                    quantidade_pedida=int(ir["quantidade_pedida"]),
+                    estado_alvo=estado_ev,
+                    dispatch_evidence=dispatch_ev,
+                    return_evidence=return_ev,
+                    pacote_id=ped["pacote_id"],
+                    eh_pacote=bool(ped["eh_pacote"]),
+                    pertence_a_kit=bool(ir["pertence_a_kit"]),
+                    anuncio_id_bruto=ir["anuncio_id_bruto"],
+                    titulo_anuncio_bruto=ir["titulo_anuncio_bruto"],
+                    variacao_bruta=ir["variacao_bruta"],
+                    sku_bruto=ir["sku_bruto"],
+                    variation_id_bruto=ir["variation_id_bruto"],
+                    status_ml_bruto=ir["status_ml_bruto"],
+                    descricao_status_bruto=ir["descricao_status_bruto"],
+                    data_evento_efetivo=ir["data_evento_efetivo"],
+                    despachado_em=ir["despachado_em"],
+                    observado_em=ir["created_at"],
+                    receita_produtos_centavos=ir["receita_produtos_centavos"],
+                    receita_fonte=ir["receita_fonte"],
+                )
+                self._upsert_open_vendas_pendencia(
+                    conn,
+                    row=reconstructed,
+                    tipo=TipoPendencia.VINCULO_PRODUTO,
+                    descricao="Vínculo reaberto após sair de Fora de escopo.",
+                    importacao_id=ir["importacao_id"],
+                    item_pedido_id=None,
+                    produto_id=None,
+                    now=now,
+                )
+                reopened_chaves.add(chave_ref)
+                reopened_count += 1
+
+            # Detach any non-matching pendencia reference before DELETE CASCADE fires
+            conn.execute(
+                "UPDATE pendencias SET item_pedido_id = NULL WHERE item_pedido_id = ?;",
+                (item_id,),
+            )
+            conn.execute(
+                """
+                DELETE FROM finance_entry
+                WHERE category = 'Vendas BR' AND origin LIKE ?;
+                """,
+                (f"ML:{item_id}:%",),
+            )
+            conn.execute("DELETE FROM itens_pedido WHERE id = ?;", (item_id,))
+            remaining = conn.execute(
+                "SELECT 1 FROM itens_pedido WHERE pedido_id = ? LIMIT 1;", (ir["pedido_id"],)
+            ).fetchone()
+            if remaining is None:
+                conn.execute("DELETE FROM pedidos WHERE id = ?;", (ir["pedido_id"],))
+            itens_removidos += 1
+
+        if link.tipo_identificador == TipoIdentificadorExterno.CODIGO_ML:
+            chave_full = f"ESTOQUE_FULL::{link.valor_identificador}"
+            if chave_full not in reopened_chaves:
+                latest_full = conn.execute(
+                    """
+                    SELECT pf.*, l.referencia_em, l.importacao_id
+                    FROM posicoes_full pf
+                    JOIN lotes_posicoes_full l ON l.id = pf.lote_id
+                    WHERE pf.codigo_ml = ? AND pf.produto_id IS NULL
+                    ORDER BY l.referencia_em DESC, l.id DESC, pf.id DESC
+                    LIMIT 1;
+                    """,
+                    (link.valor_identificador,),
+                ).fetchone()
+                if latest_full is not None and (
+                    int(latest_full["aptas_venda"])
+                    + int(latest_full["nao_aptas_venda"])
+                    + int(latest_full["temporariamente_nao_aptas"])
+                    + int(latest_full["entrada_pendente"])
+                    + int(latest_full["em_transferencia"])
+                    + int(latest_full["devolvidas_comprador"])
+                ) > 0:
+                    entry = FullPositionEntry(
+                        codigo_ml=str(latest_full["codigo_ml"]),
+                        aptas_venda=int(latest_full["aptas_venda"]),
+                        nao_aptas_venda=int(latest_full["nao_aptas_venda"]),
+                        temporariamente_nao_aptas=int(latest_full["temporariamente_nao_aptas"]),
+                        entrada_pendente=int(latest_full["entrada_pendente"]),
+                        em_transferencia=int(latest_full["em_transferencia"]),
+                        devolvidas_comprador=int(latest_full["devolvidas_comprador"]),
+                        sku_bruto=latest_full["sku_bruto"],
+                    )
+                    self._upsert_open_full_pendencia(
+                        conn,
+                        entry=entry,
+                        lote_id=int(latest_full["lote_id"]),
+                        referencia_em=str(latest_full["referencia_em"]),
+                        importacao_id=(
+                            int(latest_full["importacao_id"])
+                            if latest_full["importacao_id"] is not None
+                            else None
+                        ),
+                        now=now,
+                    )
+                    reopened_count += 1
+
+        conn.execute("DELETE FROM vinculos_externos WHERE id = ?;", (link.id,))
+        return {
+            "links_reverted": 1,
+            "pendencias_reabertas": reopened_count,
+            "itens_removidos": itens_removidos,
+        }
+
+    def revert_out_of_scope_link(self, link_id: int) -> dict[str, int]:
+        """Undo an out-of-scope external link so its pendencias return to `ABERTA`."""
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                return self._revert_out_of_scope_link_in_conn(conn, link_id, now=_now_iso())
+        finally:
+            conn.close()
+
+    def revert_out_of_scope_listing(self, anuncio_id: str) -> dict[str, int]:
+        """Undo all out-of-scope external links sharing `anuncio_id`."""
+        clean_anuncio = normalize_code(anuncio_id)
+        if not clean_anuncio:
+            raise ValidationError("Informe o código do anúncio.")
+        conn = self._connect()
+        try:
+            with transaction(conn):
+                rows = conn.execute(
+                    """
+                    SELECT id FROM vinculos_externos
+                    WHERE fora_de_escopo = 1 AND UPPER(anuncio_id) = ?
+                    ORDER BY id;
+                    """,
+                    (clean_anuncio,),
+                ).fetchall()
+                if not rows:
+                    raise NotFoundError(
+                        f"Nenhum vínculo fora de escopo encontrado para {clean_anuncio}."
+                    )
+                now = _now_iso()
+                totals = {"links_reverted": 0, "pendencias_reabertas": 0, "itens_removidos": 0}
+                for r in rows:
+                    res = self._revert_out_of_scope_link_in_conn(conn, int(r["id"]), now=now)
+                    for k in totals:
+                        totals[k] += res[k]
+                return totals
         finally:
             conn.close()
 
@@ -1411,7 +1807,7 @@ class ImportService:
             """
             SELECT id FROM itens_pedido
             WHERE chave_item_externa = ? AND quantidade_pedida = ?
-              AND (receita_produtos_centavos IS NULL OR (? = 'VENDAS_BR' AND receita_fonte = 'API_ML'));
+              AND (receita_produtos_centavos IS NULL OR (? IN ('VENDAS_BR', 'VENDAS_BR_PACOTE') AND receita_fonte = 'API_ML'));
             """,
             (row.chave_item_externa, row.quantidade_pedida, row.receita_fonte),
         ).fetchone()
@@ -1457,6 +1853,29 @@ class ImportService:
                     }
                 )
 
+        if ja_identico and not backfill and getattr(report, "pacotes_financeiro", None) is not None:
+            # Check if finance_vendas_br still needs backfill for existing open-month items
+            existing_imp = conn.execute(
+                "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
+                (report.arquivo_hash,),
+            ).fetchone()
+            if existing_imp is not None:
+                has_fvb = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='finance_vendas_br';"
+                ).fetchone()
+                if has_fvb is not None:
+                    synced_already = conn.execute(
+                        "SELECT 1 FROM finance_vendas_br WHERE importacao_id = ? LIMIT 1;",
+                        (existing_imp["id"],),
+                    ).fetchone()
+                    if synced_already is None and any(
+                        getattr(r, "receita_produtos_centavos", None) is not None
+                        or getattr(r, "tarifa_venda_centavos", None) is not None
+                        or getattr(r, "total_centavos", None) is not None
+                        for r in rows
+                    ):
+                        backfill = 1
+
         return ImportPreviewResult(
             tipo=TipoImportacao.VENDAS_BR,
             nome_arquivo=report.nome_arquivo,
@@ -1481,6 +1900,7 @@ class ImportService:
         self, conn: sqlite3.Connection, report: ParsedVendasBrReport
     ) -> ImportExecutionResult:
         rows = self._match_sales_items(conn, report)
+        matched_report = replace(report, items=rows)
         existing_import = conn.execute(
             "SELECT id FROM importacoes WHERE tipo = 'VENDAS_BR' AND arquivo_hash = ? AND status = 'CONFIRMADA';",
             (report.arquivo_hash,),
@@ -1493,7 +1913,11 @@ class ImportService:
                     updated += self.inventory._record_sale_revenue(
                         conn, item_id, row.receita_produtos_centavos, row.receita_fonte
                     )
-            if not updated:
+            fin_res = finance.sync_vendas_br_finance(
+                conn, matched_report, importacao_id=int(existing_import["id"])
+            )
+            total_updated = updated + int(fin_res["rows_changed"])
+            if not total_updated:
                 raise IdenticalReportError(
                     f"Arquivo Vendas BR idêntico já importado (hash={report.arquivo_hash[:12]})."
                 )
@@ -1632,6 +2056,7 @@ class ImportService:
             produto_ids=None,
             fonte="IMPORTACAO_VENDAS_BR",
         )
+        finance.sync_vendas_br_finance(conn, matched_report, importacao_id=importacao_id)
 
         return ImportExecutionResult(
             importacao_id=importacao_id,
@@ -2231,7 +2656,7 @@ class ImportService:
         entry: FullPositionEntry,
         lote_id: int,
         referencia_em: str,
-        importacao_id: int,
+        importacao_id: int | None,
         now: str,
     ) -> int:
         chave_ref = f"ESTOQUE_FULL::{entry.codigo_ml}"
@@ -2605,6 +3030,16 @@ class ImportService:
             "observado_em": row.observado_em,
             "receita_produtos_centavos": row.receita_produtos_centavos,
             "receita_fonte": row.receita_fonte,
+            "acrescimo_liquido_centavos": row.acrescimo_liquido_centavos,
+            "tarifa_venda_centavos": row.tarifa_venda_centavos,
+            "receita_envio_centavos": row.receita_envio_centavos,
+            "tarifa_envio_centavos": row.tarifa_envio_centavos,
+            "descontos_bonus_centavos": row.descontos_bonus_centavos,
+            "reembolso_centavos": row.reembolso_centavos,
+            "total_centavos": row.total_centavos,
+            "preco_unitario_centavos": row.preco_unitario_centavos,
+            "mes_tarifas": row.mes_tarifas,
+            "bonificacao_envio_centavos": row.bonificacao_envio_centavos,
             "requer_revisao_troca": row.requer_revisao_troca,
         }
 
@@ -2637,6 +3072,16 @@ class ImportService:
             observado_em=payload.get("observado_em"),
             receita_produtos_centavos=payload.get("receita_produtos_centavos"),
             receita_fonte=payload.get("receita_fonte"),
+            acrescimo_liquido_centavos=payload.get("acrescimo_liquido_centavos"),
+            tarifa_venda_centavos=payload.get("tarifa_venda_centavos"),
+            tarifa_envio_centavos=payload.get("tarifa_envio_centavos"),
+            mes_tarifas=payload.get("mes_tarifas"),
+            bonificacao_envio_centavos=payload.get("bonificacao_envio_centavos"),
+            receita_envio_centavos=payload.get("receita_envio_centavos"),
+            descontos_bonus_centavos=payload.get("descontos_bonus_centavos"),
+            reembolso_centavos=payload.get("reembolso_centavos"),
+            total_centavos=payload.get("total_centavos"),
+            preco_unitario_centavos=payload.get("preco_unitario_centavos"),
             requer_revisao_troca=bool(payload.get("requer_revisao_troca")),
         )
 

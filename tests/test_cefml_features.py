@@ -70,11 +70,11 @@ def test_migration_v9_to_v10_and_cefml_defaults_idempotent(tmp_path: Path) -> No
 
     res10 = migrate_database(db_path, backup_dir=backup_dir)
     assert res10.previous_version == 9
-    assert res10.current_version == LATEST_SCHEMA_VERSION == 10
+    assert res10.current_version == LATEST_SCHEMA_VERSION == 11
     assert res10.backup_path is not None and res10.backup_path.is_file()
 
     with closing(connect_sqlite(db_path)) as conn:
-        assert get_user_version(conn) == 10
+        assert get_user_version(conn) == 11
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for expected in (
             "finance_cost_rules",
@@ -83,6 +83,7 @@ def test_migration_v9_to_v10_and_cefml_defaults_idempotent(tmp_path: Path) -> No
             "finance_account_balances",
             "finance_month_patrimony",
             "pf_entries",
+            "finance_vendas_br",
         ):
             assert expected in tables
 
@@ -375,7 +376,7 @@ def test_vendas_br_packages_bonuses_and_refunds_idempotent(tmp_path: Path) -> No
     ])
     report = parse_xlsx_bytes(xlsx_bytes, filename="pkg.xlsx")
     assert len(report.pacotes_financeiro) == 1
-    assert report.pacotes_financeiro[0].tarifa_envio_centavos == 1450
+    assert report.pacotes_financeiro[0].tarifa_envio_centavos == -1450
     imp.confirm_parsed_report(report)
 
     with closing(connect_sqlite(db_path)) as conn:

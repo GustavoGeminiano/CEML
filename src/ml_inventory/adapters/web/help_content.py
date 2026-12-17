@@ -32,8 +32,9 @@ _HELP_BY_NAV: dict[str, dict[str, Any]] = {
         "summary": "Calcula o lucro real da loja inteira (calças e demais produtos), separa custos de Casa e Full, acompanha Pós-Ads, checklist de contas e patrimônio.",
         "steps": [
             "Escolha o mês e o ano no topo e clique em Consultar.",
+            "Confira primeiro o subtotal 'Repasse líquido ML (Você recebeu)' para bater com o aplicativo do Mercado Livre — e depois o CMV, o Ads e as despesas fixas para ver o lucro real.",
             "Em 'Custo das peças', cadastre quanto paga ao fornecedor. O sistema soma automaticamente o custo de Casa (+R$ 2) e o adicional do Full (+R$ 1) — e você pode mudar esses valores pelo botão de fretes quando precisarem reajustar.",
-            "Preencha o Checklist de Contas (fixas e variáveis como DAS e Luz), importe as tarifas da planilha Vendas BR e anote os saldos das contas/cofrinhos para fechar o patrimônio.",
+            "Preencha o Checklist de Contas (fixas e variáveis como DAS e Luz), importe ou atualize as tarifas da planilha Vendas BR e anote os saldos das contas/cofrinhos para fechar o patrimônio.",
         ],
         "example": "Exemplo: pagamentos ao fornecedor LOOK entram como Compra de estoque (saem do Caixa, sem descontar duas vezes no Lucro); gastos de anúncio entram em Publicidade (ML Ads).",
         "tip": "Sempre confira o quadro Pós-Ads antes de aumentar o investimento em publicidade no Mercado Livre.",
@@ -98,7 +99,7 @@ _HELP_BY_NAV: dict[str, dict[str, Any]] = {
         "summary": "Reúne vendas ou códigos do Full que ainda precisam de um clique seu para saber a qual calça pertencem ou se são de outro produto.",
         "steps": [
             "Use 'Auto-vincular calças' para ligar automaticamente o que o sistema já reconheceu.",
-            "Para peças que não são calças (biquínis, regatas, kits sem controle), clique em 'Fora de escopo' — elas vão para o Financeiro sem mexer no estoque.",
+            "Para peças que não são calças (biquínis, regatas, kits sem controle), clique em 'Fora de escopo' — elas vão para o Financeiro sem mexer no estoque. Se marcar alguma peça por engano, abra a aba 'Fora de escopo' para trazê-la de volta.",
             "Resolva também eventuais confirmações de despacho ou devoluções ambíguas.",
         ],
         "example": "Exemplo: criou um anúncio novo ontem? Na primeira importação ele aparece aqui uma vez para você escolher a calça certa e pronto.",

@@ -7,7 +7,9 @@ import hashlib
 import logging
 import re
 import secrets
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager, closing, suppress
@@ -24,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, ValidationError as PayloadError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -1396,16 +1399,17 @@ def create_app(
             if referencia_em.strip():
                 ref_dt = _parse_form_datetime(referencia_em, field_label="Data de referência")
             abr_enum = AbrangenciaLoteFull(abrangencia)
+            clean_filename = Path(arquivo.filename or "planilha.xlsx").name
             report = parse_xlsx_bytes(
                 content,
-                filename=arquivo.filename or "planilha.xlsx",
+                filename=clean_filename,
                 referencia_em=ref_dt,
             )
             preview = imp.preview_parsed_report(report, abrangencia=abr_enum)
             catalog_only = (
                 isinstance(report, ParsedVendasBrReport) and not inv.get_config().get("abertura_em")
             )
-            token = app.state.preview_store.put((report, abr_enum, catalog_only))
+            token = app.state.preview_store.put((report, abr_enum, catalog_only, clean_filename, content))
         except (InventoryError, ValueError) as exc:
             ctx = _base_ctx(
                 request,
@@ -1453,7 +1457,11 @@ def create_app(
             return templates.TemplateResponse(request, "importar.html", ctx, status_code=400)
 
         try:
-            report, abr_enum, catalog_only = staged
+            if len(staged) == 5:
+                report, abr_enum, catalog_only, raw_filename, raw_bytes = staged
+            else:
+                report, abr_enum, catalog_only = staged
+                raw_filename, raw_bytes = report.nome_arquivo, None
             if catalog_only or mode == "catalog":
                 created = imp.confirm_report_catalog(report)
                 app.state.preview_store.pop(token)
@@ -1461,6 +1469,10 @@ def create_app(
                     "/contagem", ok=f"Cadastro concluído. {created} peça(s) nova(s).",
                 )
             result = imp.confirm_parsed_report(report, abrangencia=abr_enum)
+            if raw_bytes:
+                slot_key = "vendas" if isinstance(report, ParsedVendasBrReport) else "estoque_full"
+                with suppress(InventoryError, ValueError, OSError):
+                    report_files.save(slot_key, raw_filename, raw_bytes)
             app.state.preview_store.pop(token)
         except (InventoryError, ValueError) as exc:
             ctx = _base_ctx(
@@ -1510,16 +1522,30 @@ def create_app(
         inv, imp, _ = _services()
         if categoria_filter not in {"todas", "calca", "kit_conjunto", "fora_calcas", "full", "operacional"}:
             categoria_filter = "todas"
-        st = None if status_filter == "TODAS" else StatusPendencia(status_filter)
-        grouped = imp.list_pendencias_grouped(status=st)
-        link_groups = grouped["link_groups"]
-        actionable_other = grouped["actionable_other"]
-        if status_filter == "ABERTA" and categoria_filter != "todas":
-            if categoria_filter == "operacional":
-                link_groups = []
-            else:
-                link_groups = [g for g in link_groups if g["category"] == categoria_filter]
-                actionable_other = []
+        oos_links = imp.list_out_of_scope_links()
+        if status_filter == "FORA_ESCOPO":
+            grouped = {
+                "items": [],
+                "total_items": 0,
+                "truncated": False,
+                "link_groups": [],
+                "actionable_other": [],
+                "historical_notices": [],
+                "summary": imp.get_open_pendencias_summary(),
+            }
+            link_groups = []
+            actionable_other = []
+        else:
+            st = None if status_filter == "TODAS" else StatusPendencia(status_filter)
+            grouped = imp.list_pendencias_grouped(status=st)
+            link_groups = grouped["link_groups"]
+            actionable_other = grouped["actionable_other"]
+            if status_filter == "ABERTA" and categoria_filter != "todas":
+                if categoria_filter == "operacional":
+                    link_groups = []
+                else:
+                    link_groups = [g for g in link_groups if g["category"] == categoria_filter]
+                    actionable_other = []
         catalog_options = inv.list_stock_units(include_inactive=False, include_kits=True)
         ctx = _base_ctx(
             request,
@@ -1540,6 +1566,8 @@ def create_app(
                 "historical_notices": grouped["historical_notices"],
                 "pend_summary": grouped["summary"],
                 "catalog_options": catalog_options,
+                "oos_links": oos_links,
+                "oos_links_count": len(oos_links),
             }
         )
         return templates.TemplateResponse(request, "pendencias.html", ctx, status_code=status_code)
@@ -1548,7 +1576,7 @@ def create_app(
     def pendencias_page(
         request: Request, status: str = "ABERTA", categoria: str = "todas"
     ) -> HTMLResponse:
-        if status not in {"ABERTA", "RESOLVIDA", "IGNORADA", "TODAS"}:
+        if status not in {"ABERTA", "FORA_ESCOPO", "RESOLVIDA", "IGNORADA", "TODAS"}:
             status = "ABERTA"
         return _render_pendencias(request, status_filter=status, categoria_filter=categoria)
 
@@ -1588,7 +1616,49 @@ def create_app(
                 "/pendencias",
                 ok=(
                     f"{label}: {res.resolvidas} pendência(s) resolvida(s), "
-                    f"{res.itens_aplicados} pedido(s) registrado(s)."
+                    f"{res.itens_aplicados} pedido(s) registrado(s). "
+                    "Se marcou por engano, desfaça na aba Fora de escopo."
+                ),
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/fora-de-escopo/anuncio/voltar")
+    def pendencias_voltar_anuncio_fora_de_escopo(
+        request: Request,
+        anuncio_id: str = Form(""),
+        return_to: str = Form("/pendencias?status=ABERTA"),
+    ) -> Response:
+        _, imp, _ = _services()
+        target = return_to if return_to.startswith("/pendencias") else "/pendencias?status=ABERTA"
+        try:
+            res = imp.revert_out_of_scope_listing(anuncio_id)
+            return _redirect_with_msg(
+                target,
+                ok=(
+                    f"Anúncio {anuncio_id.strip().upper()} devolvido ao escopo: "
+                    f"{res['links_reverted']} variação(ões) e {res['pendencias_reabertas']} "
+                    "pendência(s) reaberta(s)."
+                ),
+            )
+        except InventoryError as exc:
+            return _render_pendencias(request, error_msg=str(exc), status_code=400)
+
+    @app.post("/pendencias/fora-de-escopo/{link_id}/voltar")
+    def pendencias_voltar_fora_de_escopo(
+        request: Request,
+        link_id: int,
+        return_to: str = Form("/pendencias?status=ABERTA"),
+    ) -> Response:
+        _, imp, _ = _services()
+        target = return_to if return_to.startswith("/pendencias") else "/pendencias?status=ABERTA"
+        try:
+            res = imp.revert_out_of_scope_link(link_id)
+            return _redirect_with_msg(
+                target,
+                ok=(
+                    f"Produto devolvido ao escopo: {res['pendencias_reabertas']} pendência(s) "
+                    "reaberta(s) na aba Abertas."
                 ),
             )
         except InventoryError as exc:
@@ -1636,17 +1706,24 @@ def create_app(
                 res = imp.resolve_pending_link(
                     pendencia_id, fora_de_escopo=True, reapply=True
                 )
-            else:
-                if not produto_id.strip():
-                    raise ValidationError("Selecione uma peça ou kit do catálogo antes de vincular.")
-                pid = _parse_positive_int(produto_id, field_label="Peça ou kit")
-                fator = _parse_positive_int(fator_quantidade, field_label="Fator de quantidade")
-                res = imp.resolve_pending_link(
-                    pendencia_id,
-                    produto_id=pid,
-                    fator_quantidade=fator,
-                    reapply=True,
+                return _redirect_with_msg(
+                    "/pendencias",
+                    ok=(
+                        f"Marcado como fora de escopo: {res.resolvidas} pendência(s) resolvida(s), "
+                        f"{res.itens_aplicados} pedido(s) registrado(s). "
+                        "Se marcou por engano, desfaça na aba Fora de escopo."
+                    ),
                 )
+            if not produto_id.strip():
+                raise ValidationError("Selecione uma peça ou kit do catálogo antes de vincular.")
+            pid = _parse_positive_int(produto_id, field_label="Peça ou kit")
+            fator = _parse_positive_int(fator_quantidade, field_label="Fator de quantidade")
+            res = imp.resolve_pending_link(
+                pendencia_id,
+                produto_id=pid,
+                fator_quantidade=fator,
+                reapply=True,
+            )
             return _redirect_with_msg(
                 "/pendencias",
                 ok=(
@@ -3662,6 +3739,17 @@ def create_app(
             ok="Conta do Mercado Livre desconectada.",
         )
 
+    update_log_path = db_path_obj.parent / "logs" / "updater.log"
+
+    def _effective_self_update_status() -> tuple[bool, str | None]:
+        can_apply, cannot_reason = updater_svc.can_self_update()
+        if can_apply and app.state.shutdown_callback is None:
+            return (
+                False,
+                "Auto-atualização automática indisponível neste modo de execução. Feche o programa e abra novamente pelo ControleEstoqueML.exe.",
+            )
+        return can_apply, cannot_reason
+
     def _render_atualizacoes(
         request: Request,
         *,
@@ -3672,8 +3760,9 @@ def create_app(
         status_code: int = 200,
     ) -> HTMLResponse:
         inv, _, _ = _services()
-        can_apply, cannot_reason = updater_svc.can_self_update()
+        can_apply, cannot_reason = _effective_self_update_status()
         last_check = app.state.last_update_check
+        last_update_error = updater_svc.read_last_update_log(update_log_path)
         target_ver = (
             last_check.latest_version
             if updating_in_progress and last_check is not None
@@ -3696,6 +3785,7 @@ def create_app(
                 "last_check": last_check,
                 "can_apply_automatically": can_apply,
                 "cannot_apply_reason": cannot_reason,
+                "last_update_error": last_update_error,
                 "updating_in_progress": updating_in_progress,
                 "updating_target_version": target_ver,
             },
@@ -3708,7 +3798,7 @@ def create_app(
 
     @app.get("/atualizacoes/status")
     def atualizacoes_status() -> JSONResponse:
-        can_apply, cannot_reason = updater_svc.can_self_update()
+        can_apply, cannot_reason = _effective_self_update_status()
         last_check = app.state.last_update_check
         return JSONResponse(
             {
@@ -3758,7 +3848,7 @@ def create_app(
                 updating_in_progress=True,
             )
 
-        can_apply, cannot_reason = updater_svc.can_self_update()
+        can_apply, cannot_reason = _effective_self_update_status()
         if not can_apply:
             return _redirect_with_msg(
                 "/atualizacoes",
@@ -3804,6 +3894,7 @@ def create_app(
         try:
             updater_svc.schedule_windows_self_update(
                 new_exe,
+                log_path=update_log_path,
                 launch_args=sys.argv[1:],
                 shutdown_callback=app.state.shutdown_callback,
             )
@@ -3822,6 +3913,43 @@ def create_app(
             request,
             ok_msg=f"Backup de segurança salvo e versão {check.tag_name} verificada! Reiniciando o CEFML automaticamente...",
             updating_in_progress=True,
+        )
+
+    @app.post("/atualizacoes/baixar")
+    async def atualizacoes_baixar() -> Response:
+        try:
+            check = await run_in_threadpool(
+                updater_svc.check_for_update,
+                __version__,
+                repo=updater_svc.DEFAULT_UPDATE_REPO,
+            )
+        except updater_svc.UpdateError as exc:
+            return _redirect_with_msg("/atualizacoes", err=str(exc))
+
+        app.state.last_update_check = check
+        if not check.has_windows_assets:
+            return _redirect_with_msg(
+                "/atualizacoes",
+                err="Os arquivos do Windows desta versão ainda não estão disponíveis no GitHub.",
+            )
+
+        dl_dir = Path(tempfile.mkdtemp(prefix="ceml_dl_"))
+        target_tmp = dl_dir / updater_svc.WINDOWS_EXE_ASSET
+        try:
+            verified_path = await run_in_threadpool(
+                updater_svc.download_and_verify_exe,
+                check,
+                target_exe=target_tmp,
+            )
+        except (updater_svc.UpdateError, OSError) as exc:
+            shutil.rmtree(dl_dir, ignore_errors=True)
+            return _redirect_with_msg("/atualizacoes", err=str(exc))
+
+        return FileResponse(
+            path=str(verified_path),
+            filename=updater_svc.WINDOWS_EXE_ASSET,
+            media_type="application/octet-stream",
+            background=BackgroundTask(shutil.rmtree, dl_dir, True),
         )
 
     @app.post("/encerrar")

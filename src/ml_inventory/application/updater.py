@@ -119,7 +119,10 @@ def is_newer_version(latest: str, current: str) -> bool:
 def _validate_https_host(url: str, *, allowed_hosts: frozenset[str]) -> str:
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in allowed_hosts or parsed.port not in (None, 443):
+    host_allowed = host in allowed_hosts or (
+        allowed_hosts is ALLOWED_DOWNLOAD_HOSTS and host.endswith(".githubusercontent.com")
+    )
+    if parsed.scheme != "https" or not host_allowed or parsed.port not in (None, 443):
         raise UpdateError(f"Host não permitido para atualização: {parsed.netloc or url}")
     return url
 
@@ -410,8 +413,37 @@ def _normalize_relaunch_args(launch_args: Sequence[str] | None) -> list[str]:
 
 def _quote_cmd_arg(arg: str) -> str:
     # Wrap arguments cleanly for cmd.exe / Windows CreateProcess; strip unsafe metacharacters.
-    safe = arg.replace('"', "").replace("\r", "").replace("\n", "")
+    safe = arg.replace('"', "").replace("\r", "").replace("\n", "").replace("%", "%%")
     return f'"{safe}"'
+
+
+def _escape_batch_value(value: str) -> str:
+    return value.replace('"', "").replace("\r", "").replace("\n", "").replace("%", "%%")
+
+
+def _detect_pyinstaller_parent_pid() -> int | None:
+    if not getattr(sys, "frozen", False) or not _is_windows():
+        return None
+    level_raw = os.environ.get("_PYI_PARENT_PROCESS_LEVEL", "0").strip()
+    try:
+        level = int(level_raw) if level_raw else 0
+    except ValueError:
+        level = 0
+    if level > 0:
+        ppid = os.getppid()
+        if ppid and ppid > 0 and ppid != os.getpid():
+            return ppid
+    return None
+
+
+def _build_clean_relaunch_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("_PYI_") and k != "_MEIPASS2"
+    }
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def build_windows_swap_script(
@@ -419,54 +451,126 @@ def build_windows_swap_script(
     target_exe: Path,
     new_exe: Path,
     launch_args: Sequence[str] | None = None,
+    *,
+    parent_pid: int | None = None,
+    log_path: Path | None = None,
 ) -> str:
     """Build a self-deleting Windows batch script to swap ``new_exe`` onto ``target_exe`` and relaunch."""
     old_exe = target_exe.with_name(f"{target_exe.name}.old")
     relaunch_args_str = " ".join(_quote_cmd_arg(a) for a in _normalize_relaunch_args(launch_args))
     lines = [
         "@echo off",
+        "chcp 65001 >nul 2>&1",
         "setlocal EnableExtensions DisableDelayedExpansion",
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
+        'set "_MEIPASS2="',
+        'set "_PYI_ARCHIVE_FILE="',
+        'set "_PYI_APPLICATION_HOME_DIR="',
+        'set "_PYI_PARENT_PROCESS_LEVEL="',
         f"set \"PID={int(pid)}\"",
-        f"set \"TARGET={target_exe}\"",
-        f"set \"NEW={new_exe}\"",
-        f"set \"OLD={old_exe}\"",
-        "set /a WAIT_TRIES=0",
-        ":wait_pid",
-        "tasklist /FI \"PID eq %PID%\" /NH 2>nul | find \"%PID%\" >nul",
-        "if not errorlevel 1 (",
-        "  set /a WAIT_TRIES+=1",
-        "  if %WAIT_TRIES% GEQ 60 goto swap_ready",
-        "  ping -n 2 127.0.0.1 >nul",
-        "  goto wait_pid",
-        ")",
-        ":swap_ready",
-        "ping -n 2 127.0.0.1 >nul",
-        "if exist \"%OLD%\" del /f /q \"%OLD%\" >nul 2>&1",
-        "set /a MOVE_TRIES=0",
-        ":backup_current",
-        "if exist \"%TARGET%\" (",
-        "  move /y \"%TARGET%\" \"%OLD%\" >nul 2>&1",
-        "  if errorlevel 1 (",
-        "    set /a MOVE_TRIES+=1",
-        "    if %MOVE_TRIES% GEQ 15 goto abort_keep_current",
-        "    ping -n 2 127.0.0.1 >nul",
-        "    goto backup_current",
-        "  )",
-        ")",
-        "move /y \"%NEW%\" \"%TARGET%\" >nul 2>&1",
-        "if errorlevel 1 (",
-        "  if exist \"%OLD%\" move /y \"%OLD%\" \"%TARGET%\" >nul 2>&1",
-        "  goto abort_keep_current",
-        ")",
-        f"start \"\" \"%TARGET%\" {relaunch_args_str}",
-        "(goto) 2>nul & del /f /q \"%~f0\"",
-        "exit /b 0",
-        ":abort_keep_current",
-        "if exist \"%NEW%\" del /f /q \"%NEW%\" >nul 2>&1",
-        f"if exist \"%TARGET%\" start \"\" \"%TARGET%\" {relaunch_args_str}",
-        "(goto) 2>nul & del /f /q \"%~f0\"",
-        "exit /b 1",
+        f"set \"TARGET={_escape_batch_value(str(target_exe))}\"",
+        f"set \"NEW={_escape_batch_value(str(new_exe))}\"",
+        f"set \"OLD={_escape_batch_value(str(old_exe))}\"",
     ]
+    if log_path is not None:
+        lines.append(f"set \"LOG={_escape_batch_value(str(log_path))}\"")
+        lines.append('(echo [%date% %time%] Iniciando atualizacao PID=%PID% TARGET="%TARGET%" > "%LOG%") 2>nul')
+
+    lines.extend(
+        [
+            "set /a WAIT_TRIES=0",
+            ":wait_pid",
+            'tasklist /FI "PID eq %PID%" /NH 2>nul | find "%PID%" >nul',
+            "if not errorlevel 1 (",
+            "  set /a WAIT_TRIES+=1",
+            "  if %WAIT_TRIES% GEQ 60 goto wait_parent",
+            "  ping -n 2 127.0.0.1 >nul",
+            "  goto wait_pid",
+            ")",
+            ":wait_parent",
+        ]
+    )
+    if parent_pid is not None and int(parent_pid) > 0:
+        lines.extend(
+            [
+                f"set \"PPID={int(parent_pid)}\"",
+                "set /a WAIT_PPID=0",
+                ":wait_ppid_loop",
+                'tasklist /FI "PID eq %PPID%" /NH 2>nul | find "%PPID%" >nul',
+                "if not errorlevel 1 (",
+                "  set /a WAIT_PPID+=1",
+                "  if %WAIT_PPID% GEQ 30 goto swap_ready",
+                "  ping -n 2 127.0.0.1 >nul",
+                "  goto wait_ppid_loop",
+                ")",
+            ]
+        )
+
+    lines.extend(
+        [
+            ":swap_ready",
+            "ping -n 2 127.0.0.1 >nul",
+            'if exist "%OLD%" del /f /q "%OLD%" >nul 2>&1',
+            "set /a MOVE_TRIES=0",
+            ":backup_current",
+            'if exist "%TARGET%" (',
+            '  move /y "%TARGET%" "%OLD%" >nul 2>&1',
+            "  if errorlevel 1 (",
+            "    set /a MOVE_TRIES+=1",
+            "    if %MOVE_TRIES% GEQ 20 (",
+        ]
+    )
+    if log_path is not None:
+        lines.append('      echo ERROR: Nao foi possivel mover o executavel atual apos 20 tentativas. >> "%LOG%"')
+    lines.extend(
+        [
+            "      goto abort_keep_current",
+            "    )",
+            "    ping -n 2 127.0.0.1 >nul",
+            "    goto backup_current",
+            "  )",
+            ")",
+            "set /a MOVE_NEW_TRIES=0",
+            ":install_new",
+            'move /y "%NEW%" "%TARGET%" >nul 2>&1',
+            "if errorlevel 1 (",
+            "  set /a MOVE_NEW_TRIES+=1",
+            "  if %MOVE_NEW_TRIES% GEQ 20 goto fallback_copy_new",
+            "  ping -n 2 127.0.0.1 >nul",
+            "  goto install_new",
+            ")",
+            "goto launch_new",
+            ":fallback_copy_new",
+            'copy /y "%NEW%" "%TARGET%" >nul 2>&1',
+            "if not errorlevel 1 (",
+            '  del /f /q "%NEW%" >nul 2>&1',
+            "  goto launch_new",
+            ")",
+        ]
+    )
+    if log_path is not None:
+        lines.append('echo ERROR: Falha ao instalar o novo executavel. Antivirus ou permissao bloqueou a gravacao. >> "%LOG%"')
+    lines.extend(
+        [
+            'if exist "%OLD%" move /y "%OLD%" "%TARGET%" >nul 2>&1',
+            "goto abort_keep_current",
+            ":launch_new",
+        ]
+    )
+    if log_path is not None:
+        lines.append('echo OK: Novo executavel instalado e reiniciando. >> "%LOG%"')
+    lines.extend(
+        [
+            f'start "" "%TARGET%" {relaunch_args_str}',
+            '(goto) 2>nul & del /f /q "%~f0"',
+            "exit /b 0",
+            ":abort_keep_current",
+            'if exist "%NEW%" del /f /q "%NEW%" >nul 2>&1',
+            f'if exist "%TARGET%" start "" "%TARGET%" {relaunch_args_str}',
+            '(goto) 2>nul & del /f /q "%~f0"',
+            "exit /b 1",
+        ]
+    )
     return "\r\n".join(lines) + "\r\n"
 
 
@@ -475,6 +579,8 @@ def schedule_windows_self_update(
     *,
     target_exe: Path | None = None,
     pid: int | None = None,
+    parent_pid: int | None = None,
+    log_path: Path | None = None,
     launch_args: Sequence[str] | None = None,
     shutdown_callback: Callable[[], None] | None = None,
     delay_seconds: float = 0.6,
@@ -482,23 +588,28 @@ def schedule_windows_self_update(
     """Spawn a detached batch helper that swaps ``new_exe`` onto ``target_exe`` after this process exits."""
     resolved_target = Path(target_exe) if target_exe is not None else Path(sys.executable)
     resolved_pid = os.getpid() if pid is None else int(pid)
+    resolved_ppid = parent_pid if parent_pid is not None else _detect_pyinstaller_parent_pid()
+    if log_path is not None:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     script_text = build_windows_swap_script(
         pid=resolved_pid,
         target_exe=resolved_target,
         new_exe=new_exe,
         launch_args=launch_args,
+        parent_pid=resolved_ppid,
+        log_path=log_path,
     )
     script_path = Path(tempfile.gettempdir()) / f"ceml_update_{resolved_pid}.cmd"
     script_path.write_text(script_text, encoding="utf-8", newline="")
 
     creationflags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
     subprocess.Popen(
-        ["cmd.exe", "/c", str(script_path)],
+        ["cmd.exe", "/d", "/c", str(script_path)],
         creationflags=creationflags,
+        env=_build_clean_relaunch_env(),
         close_fds=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -511,6 +622,21 @@ def schedule_windows_self_update(
         timer.start()
 
     return script_path
+
+
+def read_last_update_log(log_path: Path | None) -> str | None:
+    """Return the last recorded error line from the Windows self-updater helper log, if any."""
+    if log_path is None or not Path(log_path).is_file():
+        return None
+    try:
+        lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        stripped = line.strip()
+        if "ERROR:" in stripped:
+            return stripped.split("ERROR:", 1)[1].strip()
+    return None
 
 
 def cleanup_old_executable(target_exe: Path | None = None) -> None:

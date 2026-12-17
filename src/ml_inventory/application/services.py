@@ -1560,7 +1560,8 @@ class InventoryService:
             """
             UPDATE itens_pedido SET receita_produtos_centavos = ?, receita_fonte = ?
             WHERE id = ? AND (
-                receita_produtos_centavos IS NULL OR (? = 'VENDAS_BR' AND receita_fonte = 'API_ML')
+                receita_produtos_centavos IS NULL
+                OR (? IN ('VENDAS_BR', 'VENDAS_BR_PACOTE') AND receita_fonte = 'API_ML')
             );
             """,
             (cents, source, item_id, source),

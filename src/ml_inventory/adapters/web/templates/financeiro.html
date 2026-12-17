@@ -73,9 +73,10 @@
     {% for key, label in [
       ('revenue', 'Faturamento conhecido'),
       ('refunds', 'Reembolsos confirmados'),
+      ('fees', 'Taxas e fretes líquidos ML'),
+      ('credits', 'Créditos e bônus ML'),
+      ('ml_net_payout', 'Repasse líquido ML ("Você recebeu")'),
       ('cogs', 'Custo das peças vendidas'),
-      ('fees', 'Taxas e fretes ML'),
-      ('credits', 'Créditos e estornos frete'),
       ('ads_expenses', 'Publicidade (ML Ads)'),
       ('post_ads_result', 'Sobra Pós-Ads'),
       ('operating_expenses', 'Despesas da loja (fixas + var.)'),
@@ -84,10 +85,12 @@
     {% set is_partial_item = (key in ('result', 'post_ads_result') and b.incomplete) or (key in b.incomplete and b[key]) %}
     {% set is_pending_zero = (key in b.incomplete and not b[key]) %}
     {% set is_prev_pending_zero = (key in previous.incomplete and not previous[key]) %}
-    <div class="finance-metric{% if key in ('result', 'post_ads_result') %} finance-metric-highlight{% endif %}">
+    <div class="finance-metric{% if key in ('result', 'post_ads_result', 'ml_net_payout') %} finance-metric-highlight{% endif %}">
       <span class="finance-metric-label">{{ label }}</span>
       <strong>{{ 'Pendente' if is_pending_zero else money(b[key]) }}</strong>
-      {% if is_partial_item %}
+      {% if key == 'revenue' and b.cancelled_count %}
+      <small class="muted">{{ b.cancelled_count }} cancelamento(s) integral(is) excluído(s) · {{ money(b.cancelled_revenue) }}</small>
+      {% elif is_partial_item %}
       <small class="finance-partial-tag">Valor parcial</small>
       {% endif %}
       <span class="finance-prev">
@@ -100,8 +103,9 @@
   <div class="cefml-cascade" aria-label="Cascata do Lucro da Loja">
     <div class="cefml-cascade-row"><span>(+) Faturamento da loja inteira</span><strong>{{ money(b.revenue) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) Reembolsos e cancelamentos</span><strong>{{ money(b.refunds) }}</strong></div>
-    <div class="cefml-cascade-row"><span>(−) Tarifas ML de venda e envio</span><strong>{{ money(b.fees) }}</strong></div>
-    <div class="cefml-cascade-row"><span>(+) Créditos e estornos positivos de frete</span><strong>{{ money(b.credits) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(−) Taxas e fretes líquidos ML</span><strong>{{ money(b.fees) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(+) Créditos, bônus e estornos positivos</span><strong>{{ money(b.credits) }}</strong></div>
+    <div class="cefml-cascade-row subtotal"><span>(=) Repasse líquido Mercado Livre ("Você recebeu")</span><strong>{{ money(b.ml_net_payout) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) CMV das peças vendidas (Casa + Full)</span><strong>{{ money(b.cogs) }}</strong></div>
     <div class="cefml-cascade-row subtotal"><span>(=) Margem antes do Ads</span><strong>{{ money(b.margin_before_ads) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) Publicidade (ML Ads)</span><strong>{{ money(b.ads_expenses) }}</strong></div>

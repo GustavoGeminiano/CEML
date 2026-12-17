@@ -1065,138 +1065,475 @@ def page(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
         cur.close()
 
 
-def _upsert_ml_entry(
+def _closed_months(cur: sqlite3.Cursor) -> set[str]:
+    if not _table_exists(cur, "finance_history"):
+        return set()
+    rows = cur.execute(
+        """
+        SELECT h.month, h.event
+        FROM finance_history h
+        WHERE h.id = (
+            SELECT MAX(h2.id) FROM finance_history h2 WHERE h2.month = h.month
+        )
+        """
+    ).fetchall()
+    return {str(r["month"]) for r in rows if r["event"] == "Fechado"}
+
+
+def _normalize_canal_str(canal: Any) -> str:
+    raw = getattr(canal, "value", canal)
+    return "FULL" if str(raw or "").upper() == "FULL" else "CASA"
+
+
+def _is_full_cancel(
+    estado_ml_bruto: str | None,
+    estado_alvo: Any,
+    cancel_cents: int,
+    eff_total: int | None,
+) -> bool:
+    if eff_total is None or eff_total > 0:
+        return False
+    estado_fold = strip_accents(normalize_whitespace(estado_ml_bruto or "")).casefold()
+    estado_target = getattr(estado_alvo, "value", estado_alvo)
+    has_cancel_status = (
+        estado_target == "CANCELADO"
+        or "cancelad" in estado_fold
+        or (cancel_cents < 0 and "devol" in estado_fold)
+    )
+    return bool(has_cancel_status)
+
+
+def _lookup_vendas_db_item(
+    cur: sqlite3.Cursor,
+    row: Any,
+    order_row_counts: Counter[str],
+) -> sqlite3.Row | None:
+    ext_key = getattr(row, "chave_item_externa", None)
+    if ext_key:
+        found = cur.execute(
+            """
+            SELECT ip.id, ip.chave_item_externa, ip.anuncio_id_bruto, ip.quantidade_pedida,
+                   ip.canal, ip.receita_produtos_centavos, ip.receita_fonte,
+                   p.numero_venda, p.data_venda, p.pacote_id
+            FROM itens_pedido ip
+            JOIN pedidos p ON p.id = ip.pedido_id
+            WHERE ip.chave_item_externa = ?
+            """,
+            (ext_key,),
+        ).fetchone()
+        if found is not None:
+            return found
+
+    numero_venda = getattr(row, "numero_venda", None)
+    anuncio_id = getattr(row, "anuncio_id_bruto", None)
+    if numero_venda and order_row_counts.get(str(numero_venda), 0) == 1 and anuncio_id:
+        items = cur.execute(
+            """
+            SELECT ip.id, ip.chave_item_externa, ip.anuncio_id_bruto, ip.quantidade_pedida,
+                   ip.canal, ip.receita_produtos_centavos, ip.receita_fonte,
+                   p.numero_venda, p.data_venda, p.pacote_id
+            FROM itens_pedido ip
+            JOIN pedidos p ON p.id = ip.pedido_id
+            WHERE p.numero_venda = ?
+            """,
+            (str(numero_venda),),
+        ).fetchall()
+        if len(items) == 1:
+            cand = items[0]
+            if (
+                cand["anuncio_id_bruto"] == anuncio_id
+                and cand["quantidade_pedida"] == getattr(row, "quantidade_pedida", cand["quantidade_pedida"])
+            ):
+                return cand
+    return None
+
+
+def _upsert_finance_vendas_br_row(
     cur: sqlite3.Cursor,
     *,
-    month: str,
-    kind: str,
-    description: str,
-    cents_val: int,
-    origin: str,
-) -> None:
+    chave_financeira: str,
+    numero_venda: str,
+    pacote_id: str | None,
+    data_venda: str,
+    competencia: str,
+    mes_tarifas_ml: str | None,
+    canal: str,
+    unidades: int,
+    estado_ml_bruto: str | None,
+    cancelada_integral: int,
+    receita_produtos: int,
+    acrescimo_liquido: int,
+    tarifa_venda: int,
+    receita_envio: int,
+    tarifa_envio: int,
+    descontos_bonus: int,
+    reembolso: int,
+    total_centavos: int | None,
+    importacao_id: int | None,
+    now: str,
+) -> bool:
+    existing = cur.execute(
+        """
+        SELECT numero_venda, pacote_id, data_venda, competencia, mes_tarifas_ml,
+               canal, unidades, estado_ml_bruto, cancelada_integral,
+               receita_produtos_centavos, acrescimo_liquido_centavos, tarifa_venda_centavos,
+               receita_envio_centavos, tarifa_envio_centavos, descontos_bonus_centavos,
+               cancelamentos_reembolsos_centavos, total_centavos
+        FROM finance_vendas_br
+        WHERE chave_financeira = ?
+        """,
+        (chave_financeira,),
+    ).fetchone()
+
+    new_tuple = (
+        numero_venda,
+        pacote_id,
+        data_venda,
+        competencia,
+        mes_tarifas_ml,
+        canal,
+        unidades,
+        estado_ml_bruto,
+        cancelada_integral,
+        receita_produtos,
+        acrescimo_liquido,
+        tarifa_venda,
+        receita_envio,
+        tarifa_envio,
+        descontos_bonus,
+        reembolso,
+        total_centavos,
+    )
+    changed = existing is None or tuple(existing) != new_tuple
+
     cur.execute(
         """
-        INSERT INTO finance_entry(day, kind, description, category, cents, origin)
-        VALUES (?, ?, ?, 'Vendas BR', ?, ?)
-        ON CONFLICT(kind, origin) DO UPDATE SET
-            cents = excluded.cents,
-            day = excluded.day,
-            description = excluded.description
+        INSERT INTO finance_vendas_br (
+            chave_financeira, numero_venda, pacote_id, data_venda, competencia,
+            mes_tarifas_ml, canal, unidades, estado_ml_bruto, cancelada_integral,
+            receita_produtos_centavos, acrescimo_liquido_centavos, tarifa_venda_centavos,
+            receita_envio_centavos, tarifa_envio_centavos, descontos_bonus_centavos,
+            cancelamentos_reembolsos_centavos, total_centavos, importacao_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chave_financeira) DO UPDATE SET
+            numero_venda = excluded.numero_venda,
+            pacote_id = excluded.pacote_id,
+            data_venda = excluded.data_venda,
+            competencia = excluded.competencia,
+            mes_tarifas_ml = excluded.mes_tarifas_ml,
+            canal = excluded.canal,
+            unidades = excluded.unidades,
+            estado_ml_bruto = excluded.estado_ml_bruto,
+            cancelada_integral = excluded.cancelada_integral,
+            receita_produtos_centavos = excluded.receita_produtos_centavos,
+            acrescimo_liquido_centavos = excluded.acrescimo_liquido_centavos,
+            tarifa_venda_centavos = excluded.tarifa_venda_centavos,
+            receita_envio_centavos = excluded.receita_envio_centavos,
+            tarifa_envio_centavos = excluded.tarifa_envio_centavos,
+            descontos_bonus_centavos = excluded.descontos_bonus_centavos,
+            cancelamentos_reembolsos_centavos = excluded.cancelamentos_reembolsos_centavos,
+            total_centavos = excluded.total_centavos,
+            importacao_id = COALESCE(excluded.importacao_id, finance_vendas_br.importacao_id),
+            updated_at = excluded.updated_at
         """,
-        (f"{month}-01", kind, description, cents_val, origin),
+        (chave_financeira, *new_tuple, importacao_id, now),
     )
+    return changed
+
+
+def sync_vendas_br_finance(
+    conn: sqlite3.Connection,
+    report: Any,
+    *,
+    month: str | None = None,
+    importacao_id: int | None = None,
+) -> dict[str, int]:
+    """Synchronize `Vendas BR` operation-level finances by `data_venda` competence.
+
+    Protects closed months (`finance_history` latest event `'Fechado'`) and never alters
+    manual `finance_entry` records. In open months covered by this sync, removes obsolete
+    legacy `ML:%` / `'Vendas BR'` entries from `finance_entry` so nothing double-counts.
+    """
+    if month is not None:
+        first(month)
+
+    cur = _row_cursor(conn)
+    try:
+        if not _table_exists(cur, "finance_vendas_br"):
+            return {"rows_synced": 0, "rows_changed": 0, "components_count": 0}
+
+        closed_months = _closed_months(cur)
+        if month is not None and month in closed_months:
+            raise ValueError(
+                f"A competência {month} está fechada. Reabra o mês antes de reimportar tarifas."
+            )
+
+        now = datetime.now(SAO_PAULO_TZ).isoformat(timespec="seconds")
+        items = list(getattr(report, "items", ()) or ())
+        counts = Counter(str(getattr(r, "numero_venda", "")) for r in items)
+
+        child_covered_cols: dict[str, set[str]] = defaultdict(set)
+        pkg_children_all_cancelled: dict[str, bool] = {}
+
+        for row in items:
+            pkg_id = getattr(row, "pacote_id", None)
+            if not pkg_id:
+                continue
+            pkg_key = str(pkg_id)
+            estado_val = getattr(getattr(row, "estado_alvo", None), "value", getattr(row, "estado_alvo", None))
+            if pkg_key not in pkg_children_all_cancelled:
+                pkg_children_all_cancelled[pkg_key] = estado_val == "CANCELADO"
+            else:
+                pkg_children_all_cancelled[pkg_key] = pkg_children_all_cancelled[pkg_key] and (estado_val == "CANCELADO")
+
+            rec_prod = getattr(row, "receita_produtos_centavos", None)
+            if rec_prod is not None and getattr(row, "receita_fonte", None) != "VENDAS_BR_PACOTE":
+                child_covered_cols[pkg_key].add("receita")
+            if getattr(row, "acrescimo_liquido_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("acrescimo")
+            if getattr(row, "tarifa_venda_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("tarifa_venda")
+            if getattr(row, "receita_envio_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("receita_envio")
+            if (
+                getattr(row, "tarifa_envio_centavos", None) is not None
+                or getattr(row, "bonificacao_envio_centavos", None) is not None
+            ):
+                child_covered_cols[pkg_key].add("tarifa_envio")
+            if getattr(row, "descontos_bonus_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("descontos_bonus")
+            if getattr(row, "reembolso_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("reembolso")
+            if getattr(row, "total_centavos", None) is not None:
+                child_covered_cols[pkg_key].add("total")
+
+        rows_synced = 0
+        rows_changed = 0
+        components_count = 0
+        synced_months: set[str] = set()
+
+        for row in items:
+            raw_rec = getattr(row, "receita_produtos_centavos", None)
+            own_rec = raw_rec if getattr(row, "receita_fonte", None) != "VENDAS_BR_PACOTE" else None
+            acrescimo = getattr(row, "acrescimo_liquido_centavos", None)
+            tv = getattr(row, "tarifa_venda_centavos", None)
+            re_envio = getattr(row, "receita_envio_centavos", None)
+            raw_te = getattr(row, "tarifa_envio_centavos", None)
+            te = raw_te if raw_te is not None else getattr(row, "bonificacao_envio_centavos", None)
+            db = getattr(row, "descontos_bonus_centavos", None)
+            reemb = getattr(row, "reembolso_centavos", None)
+            tot_brl = getattr(row, "total_centavos", None)
+
+            if all(v is None for v in (own_rec, acrescimo, tv, re_envio, te, db, reemb, tot_brl)):
+                continue
+
+            db_item = _lookup_vendas_db_item(cur, row, counts)
+            raw_data_venda = getattr(row, "data_venda", None)
+            if not raw_data_venda and db_item is not None:
+                raw_data_venda = db_item["data_venda"]
+            if raw_data_venda:
+                sale_day_str = str(raw_data_venda)
+                row_comp = sale_day_str[:7]
+            elif getattr(row, "mes_tarifas", None):
+                row_comp = str(row.mes_tarifas)
+                sale_day_str = f"{row_comp}-01T00:00:00-03:00"
+            else:
+                continue
+
+            if month is not None and row_comp != month:
+                continue
+            if row_comp in closed_months:
+                continue
+
+            ext_key = getattr(row, "chave_item_externa", None)
+            if not ext_key and db_item is not None:
+                ext_key = db_item["chave_item_externa"]
+            if not ext_key:
+                ext_key = f"{getattr(row, 'numero_venda', '')}::{getattr(row, 'row_number', 0)}"
+
+            is_exchange_child = bool(getattr(row, "requer_revisao_troca", False)) and bool(
+                getattr(row, "pacote_id", None)
+            )
+            if is_exchange_child and all(v is None for v in (own_rec, tv, re_envio, te, db, reemb, tot_brl)):
+                continue
+
+            rp_i = int(own_rec or 0)
+            ac_i = int(acrescimo or 0)
+            tv_i = int(tv or 0)
+            re_i = int(re_envio or 0)
+            te_i = int(te or 0)
+            db_i = int(db or 0)
+            cr_i = int(reemb or 0)
+            calc_total = rp_i + ac_i + tv_i + re_i + te_i + db_i + cr_i
+            eff_total = int(tot_brl) if tot_brl is not None else calc_total
+
+            full_cancel = _is_full_cancel(
+                getattr(row, "status_ml_bruto", None),
+                getattr(row, "estado_alvo", None),
+                cr_i,
+                eff_total,
+            )
+            raw_units = int(getattr(row, "quantidade_pedida", 0) or 0)
+            unidades = 0 if full_cancel else max(0, raw_units)
+            canal_str = _normalize_canal_str(
+                getattr(row, "canal", None) or (db_item["canal"] if db_item is not None else None)
+            )
+
+            changed = _upsert_finance_vendas_br_row(
+                cur,
+                chave_financeira=f"item:{ext_key}",
+                numero_venda=str(getattr(row, "numero_venda", "") or (db_item["numero_venda"] if db_item else "")),
+                pacote_id=(getattr(row, "pacote_id", None) or (db_item["pacote_id"] if db_item else None)),
+                data_venda=sale_day_str,
+                competencia=row_comp,
+                mes_tarifas_ml=getattr(row, "mes_tarifas", None),
+                canal=canal_str,
+                unidades=unidades,
+                estado_ml_bruto=getattr(row, "status_ml_bruto", None),
+                cancelada_integral=int(full_cancel),
+                receita_produtos=rp_i,
+                acrescimo_liquido=ac_i,
+                tarifa_venda=tv_i,
+                receita_envio=re_i,
+                tarifa_envio=te_i,
+                descontos_bonus=db_i,
+                reembolso=cr_i,
+                total_centavos=int(tot_brl) if tot_brl is not None else None,
+                importacao_id=importacao_id,
+                now=now,
+            )
+            rows_synced += 1
+            if changed:
+                rows_changed += 1
+            synced_months.add(row_comp)
+            components_count += sum(
+                1 for v in (tv, re_envio, te, db, reemb) if v is not None
+            )
+
+        for pkg in getattr(report, "pacotes_financeiro", ()) or ():
+            pkg_data = getattr(pkg, "data_venda", None)
+            if pkg_data:
+                pkg_day_str = str(pkg_data)
+                pkg_comp = pkg_day_str[:7]
+            elif getattr(pkg, "mes_tarifas", None):
+                pkg_comp = str(pkg.mes_tarifas)
+                pkg_day_str = f"{pkg_comp}-01T00:00:00-03:00"
+            else:
+                continue
+
+            if month is not None and pkg_comp != month:
+                continue
+            if pkg_comp in closed_months:
+                continue
+
+            covered = child_covered_cols.get(pkg.pacote_id, set())
+            raw_rp = None if "receita" in covered else getattr(pkg, "receita_produtos_centavos", None)
+            raw_ac = None if "acrescimo" in covered else getattr(pkg, "acrescimo_liquido_centavos", None)
+            raw_tv = None if "tarifa_venda" in covered else getattr(pkg, "tarifa_venda_centavos", None)
+            raw_re = None if "receita_envio" in covered else getattr(pkg, "receita_envio_centavos", None)
+            pkg_te_raw = getattr(pkg, "tarifa_envio_centavos", None)
+            if pkg_te_raw is None:
+                pkg_te_raw = getattr(pkg, "bonificacao_envio_centavos", None)
+            raw_te = None if "tarifa_envio" in covered else pkg_te_raw
+            raw_db = None if "descontos_bonus" in covered else getattr(pkg, "descontos_bonus_centavos", None)
+            raw_cr = None if "reembolso" in covered else getattr(pkg, "reembolso_centavos", None)
+            raw_tot = None if covered else getattr(pkg, "total_centavos", None)
+
+            if all(v is None for v in (raw_rp, raw_ac, raw_tv, raw_re, raw_te, raw_db, raw_cr, raw_tot)):
+                continue
+
+            rp_i = int(raw_rp or 0)
+            ac_i = int(raw_ac or 0)
+            tv_i = int(raw_tv or 0)
+            re_i = int(raw_re or 0)
+            te_i = int(raw_te or 0)
+            db_i = int(raw_db or 0)
+            cr_i = int(raw_cr or 0)
+            calc_total = rp_i + ac_i + tv_i + re_i + te_i + db_i + cr_i
+            eff_total = int(raw_tot) if raw_tot is not None else calc_total
+
+            all_cancelled_flag = pkg_children_all_cancelled.get(pkg.pacote_id, False)
+            full_cancel = _is_full_cancel(
+                getattr(pkg, "estado_ml_bruto", None),
+                "CANCELADO" if all_cancelled_flag else None,
+                cr_i,
+                eff_total,
+            )
+            unidades = 0 if ("receita" in covered or full_cancel) else max(0, int(getattr(pkg, "unidades", 0) or 0))
+            canal_str = _normalize_canal_str(getattr(pkg, "canal", None))
+
+            changed = _upsert_finance_vendas_br_row(
+                cur,
+                chave_financeira=f"pkg:{pkg.pacote_id}",
+                numero_venda=pkg.pacote_id,
+                pacote_id=pkg.pacote_id,
+                data_venda=pkg_day_str,
+                competencia=pkg_comp,
+                mes_tarifas_ml=getattr(pkg, "mes_tarifas", None),
+                canal=canal_str,
+                unidades=unidades,
+                estado_ml_bruto=getattr(pkg, "estado_ml_bruto", None),
+                cancelada_integral=int(full_cancel),
+                receita_produtos=rp_i,
+                acrescimo_liquido=ac_i,
+                tarifa_venda=tv_i,
+                receita_envio=re_i,
+                tarifa_envio=te_i,
+                descontos_bonus=db_i,
+                reembolso=cr_i,
+                total_centavos=int(raw_tot) if raw_tot is not None else None,
+                importacao_id=importacao_id,
+                now=now,
+            )
+            rows_synced += 1
+            if changed:
+                rows_changed += 1
+            synced_months.add(pkg_comp)
+            components_count += sum(
+                1 for v in (raw_tv, raw_re, raw_te, raw_db, raw_cr) if v is not None
+            )
+
+        months_to_clean = ({month} if month is not None else synced_months) - closed_months
+        for m in sorted(months_to_clean):
+            cur.execute(
+                """
+                DELETE FROM finance_entry
+                WHERE category = 'Vendas BR'
+                  AND origin LIKE 'ML:%'
+                  AND day >= ? AND day < ?
+                """,
+                (f"{m}-01", f"{m}-32"),
+            )
+
+        return {
+            "rows_synced": rows_synced,
+            "rows_changed": rows_changed,
+            "components_count": components_count,
+        }
+    finally:
+        cur.close()
 
 
 def import_fees(conn: sqlite3.Connection, report: Any, month: str) -> int:
-    """Import ML fees, shipping bonuses/credits, refunds, and package rows across the whole store."""
+    """Import ML fees, credits, refunds, and backfill package revenues for an open month."""
+    res = sync_vendas_br_finance(conn, report, month=month)
     cur = _row_cursor(conn)
     try:
-        counts = Counter(row.numero_venda for row in report.items)
-        covered_pkg_keys: dict[str, set[str]] = defaultdict(set)
-        applied = 0
-
-        for row in report.items:
-            if row.mes_tarifas != month or row.requer_revisao_troca:
-                continue
-
-            item = None
-            ext_key = getattr(row, "chave_item_externa", None)
-            if ext_key:
-                item = cur.execute(
+        for row in getattr(report, "items", ()) or ():
+            if (
+                getattr(row, "receita_fonte", None) == "VENDAS_BR_PACOTE"
+                and getattr(row, "receita_produtos_centavos", None) is not None
+                and getattr(row, "chave_item_externa", None)
+            ):
+                cur.execute(
                     """
-                    SELECT ip.id, ip.anuncio_id_bruto, ip.quantidade_pedida, p.pacote_id
-                    FROM itens_pedido ip
-                    JOIN pedidos p ON p.id = ip.pedido_id
-                    WHERE ip.chave_item_externa = ?
+                    UPDATE itens_pedido
+                    SET receita_produtos_centavos = ?, receita_fonte = 'VENDAS_BR_PACOTE'
+                    WHERE chave_item_externa = ?
+                      AND (receita_produtos_centavos IS NULL OR receita_fonte = 'API_ML')
                     """,
-                    (ext_key,),
-                ).fetchone()
-
-            if item is None and counts[row.numero_venda] == 1 and row.anuncio_id_bruto:
-                items = cur.execute(
-                    """
-                    SELECT ip.id, ip.anuncio_id_bruto, ip.quantidade_pedida, p.pacote_id
-                    FROM itens_pedido ip
-                    JOIN pedidos p ON p.id = ip.pedido_id
-                    WHERE p.numero_venda = ?
-                    """,
-                    (row.numero_venda,),
-                ).fetchall()
-                if len(items) == 1:
-                    cand = items[0]
-                    if (
-                        cand["anuncio_id_bruto"] == row.anuncio_id_bruto
-                        and cand["quantidade_pedida"] == row.quantidade_pedida
-                    ):
-                        item = cand
-
-            if item is None:
-                continue
-
-            pkg_id = item["pacote_id"] or getattr(row, "pacote_id", None)
-            charges = (
-                ("venda", "fee", "Tarifa de venda e impostos", getattr(row, "tarifa_venda_centavos", None)),
-                ("envio", "fee", "Tarifas de envio", getattr(row, "tarifa_envio_centavos", None)),
-                (
-                    "bonus_envio",
-                    "credit",
-                    "Bonificação / estorno de envio ML",
-                    getattr(row, "bonificacao_envio_centavos", None),
-                ),
-                (
-                    "receita_envio",
-                    "credit",
-                    "Receita por envio ML",
-                    getattr(row, "receita_envio_centavos", None),
-                ),
-                (
-                    "reembolso",
-                    "refund",
-                    "Cancelamento / reembolso ML",
-                    getattr(row, "reembolso_centavos", None),
-                ),
-            )
-            for key, kind, label, amount in charges:
-                if amount is None:
-                    continue
-                origin = f"ML:{item['id']}:{key}"
-                _upsert_ml_entry(
-                    cur,
-                    month=month,
-                    kind=kind,
-                    description=f"{label} · venda {row.numero_venda}",
-                    cents_val=int(amount),
-                    origin=origin,
+                    (int(row.receita_produtos_centavos), row.chave_item_externa),
                 )
-                if pkg_id:
-                    covered_pkg_keys[str(pkg_id)].add(key)
-                applied += 1
-
-        for pkg in getattr(report, "pacotes_financeiro", ()) or ():
-            pkg_month = pkg.mes_tarifas or (pkg.data_venda[:7] if pkg.data_venda else None)
-            if pkg_month != month:
-                continue
-            pkg_charges = (
-                ("venda", "fee", "Tarifa de venda e impostos", pkg.tarifa_venda_centavos),
-                ("envio", "fee", "Tarifas de envio", pkg.tarifa_envio_centavos),
-                ("bonus_envio", "credit", "Bonificação / estorno de envio ML", pkg.bonificacao_envio_centavos),
-                ("receita_envio", "credit", "Receita por envio ML", pkg.receita_envio_centavos),
-                ("reembolso", "refund", "Cancelamento / reembolso ML", pkg.reembolso_centavos),
-            )
-            for key, kind, label, amount in pkg_charges:
-                if amount is None or key in covered_pkg_keys.get(pkg.pacote_id, set()):
-                    continue
-                origin = f"ML:pkg:{pkg.pacote_id}:{key}"
-                _upsert_ml_entry(
-                    cur,
-                    month=month,
-                    kind=kind,
-                    description=f"{label} · pacote {pkg.pacote_id}",
-                    cents_val=int(amount),
-                    origin=origin,
-                )
-                applied += 1
-
-        return applied
     finally:
         cur.close()
+    return int(res["components_count"])

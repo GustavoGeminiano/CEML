@@ -189,18 +189,29 @@ def test_report_fees_idempotent_billing_month(conn):
     from types import SimpleNamespace
 
     product(conn, 1, "Calça")
-    item(conn, 1, 1, revenue=1200)
+    item(conn, 1, 1, day="2026-01-29", revenue=1200)
     conn.execute("UPDATE itens_pedido SET anuncio_id_bruto='MLB1'")
     conn.row_factory = sqlite3.Row
-    row = SimpleNamespace(numero_venda="1", mes_tarifas="2026-02", eh_pacote=False,
-                          requer_revisao_troca=False, anuncio_id_bruto="MLB1", quantidade_pedida=1,
-                          tarifa_venda_centavos=120, tarifa_envio_centavos=None)
+    row = SimpleNamespace(
+        numero_venda="1",
+        data_venda="2026-01-29T10:00:00-03:00",
+        mes_tarifas="2026-02",
+        eh_pacote=False,
+        requer_revisao_troca=False,
+        anuncio_id_bruto="MLB1",
+        quantidade_pedida=1,
+        receita_produtos_centavos=1200,
+        tarifa_venda_centavos=-120,
+        tarifa_envio_centavos=None,
+    )
     report = SimpleNamespace(items=[row])
-    assert import_fees(conn, report, "2026-01") == 0
-    assert import_fees(conn, report, "2026-02") == 1
-    assert import_fees(conn, report, "2026-02") == 1
+    assert import_fees(conn, report, "2026-02") == 0
+    assert import_fees(conn, report, "2026-01") == 1
+    assert import_fees(conn, report, "2026-01") == 1
+    jan = balance(conn, "2026-01")
     feb = balance(conn, "2026-02")
-    assert feb["fees"] == 120 and feb["payments"] == 0 and feb["pending"]
-    row.tarifa_venda_centavos = 100
-    import_fees(conn, report, "2026-02")
-    assert balance(conn, "2026-02")["fees"] == 100
+    assert jan["fees"] == 120 and jan["payments"] == 0 and jan["pending"]
+    assert feb["fees"] == 0
+    row.tarifa_venda_centavos = -100
+    import_fees(conn, report, "2026-01")
+    assert balance(conn, "2026-01")["fees"] == 100

@@ -271,10 +271,18 @@ def launch_app(
         shutdown = stop_event if stop_event is not None else threading.Event()
         server_ref: list[uvicorn.Server] = []
 
+        def _force_exit_watchdog() -> None:
+            for srv in server_ref:
+                srv.force_exit = True
+            shutdown.set()
+
         def _request_shutdown() -> None:
             for srv in server_ref:
                 srv.should_exit = True
             shutdown.set()
+            watchdog = threading.Timer(5.0, _force_exit_watchdog)
+            watchdog.daemon = True
+            watchdog.start()
 
         app = create_app(
             resolved_db,
@@ -289,6 +297,7 @@ def launch_app(
             port=actual_port,
             log_config=None,  # Required for PyInstaller --noconsole where sys.stderr is None
             access_log=False,
+            timeout_graceful_shutdown=3,
             headers=[(INSTANCE_HEADER, instance_id)],
         )
         server = uvicorn.Server(config)
@@ -367,7 +376,10 @@ def launch_app(
             try:
                 if server_thread is not None and server_thread.is_alive():
                     server.should_exit = True
-                    server_thread.join()
+                    server_thread.join(timeout=6.0)
+                    if server_thread.is_alive():
+                        server.force_exit = True
+                        server_thread.join(timeout=2.0)
                 if sock is not None:
                     sock.close()
             finally:

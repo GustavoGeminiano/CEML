@@ -537,3 +537,42 @@ SCHEMA_V10_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX idx_pf_entries_category ON pf_entries(category)
     """,
 )
+
+SCHEMA_V11_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE finance_vendas_br (
+        chave_financeira TEXT PRIMARY KEY,
+        numero_venda TEXT NOT NULL,
+        pacote_id TEXT,
+        data_venda TEXT NOT NULL,
+        competencia TEXT NOT NULL,
+        mes_tarifas_ml TEXT,
+        canal TEXT NOT NULL CHECK (canal IN ('CASA', 'FULL')),
+        unidades INTEGER NOT NULL DEFAULT 0 CHECK (unidades >= 0),
+        estado_ml_bruto TEXT,
+        cancelada_integral INTEGER NOT NULL DEFAULT 0 CHECK (cancelada_integral IN (0, 1)),
+        receita_produtos_centavos INTEGER NOT NULL DEFAULT 0,
+        acrescimo_liquido_centavos INTEGER NOT NULL DEFAULT 0,
+        tarifa_venda_centavos INTEGER NOT NULL DEFAULT 0,
+        receita_envio_centavos INTEGER NOT NULL DEFAULT 0,
+        tarifa_envio_centavos INTEGER NOT NULL DEFAULT 0,
+        descontos_bonus_centavos INTEGER NOT NULL DEFAULT 0,
+        cancelamentos_reembolsos_centavos INTEGER NOT NULL DEFAULT 0,
+        total_centavos INTEGER,
+        importacao_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_finance_vendas_br_comp
+        ON finance_vendas_br(competencia)
+    """,
+    """
+    CREATE INDEX idx_finance_vendas_br_venda
+        ON finance_vendas_br(numero_venda)
+    """,
+    """
+    CREATE INDEX idx_finance_vendas_br_pkg
+        ON finance_vendas_br(pacote_id)
+    """,
+)

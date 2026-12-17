@@ -19,6 +19,9 @@
 
   <div class="tabs">
     <a href="/pendencias?status=ABERTA" class="btn btn-sm {% if status_filter == 'ABERTA' %}btn-primary{% endif %}">Abertas</a>
+    <a href="/pendencias?status=FORA_ESCOPO" class="btn btn-sm {% if status_filter == 'FORA_ESCOPO' %}btn-primary{% endif %}">
+      Fora de escopo{% if oos_links_count %} ({{ oos_links_count }}){% endif %}
+    </a>
     <a href="/pendencias?status=RESOLVIDA" class="btn btn-sm {% if status_filter == 'RESOLVIDA' %}btn-primary{% endif %}">Resolvidas</a>
     <a href="/pendencias?status=IGNORADA" class="btn btn-sm {% if status_filter == 'IGNORADA' %}btn-primary{% endif %}">Ignoradas</a>
     <a href="/pendencias?status=TODAS" class="btn btn-sm {% if status_filter == 'TODAS' %}btn-primary{% endif %}">Todas</a>
@@ -274,6 +277,62 @@
   </details>
   {% endif %}
 
+{% elif status_filter == "FORA_ESCOPO" %}
+  <section class="card">
+    <p class="subtitle mb-0">
+      Produtos marcados como <strong>Fora de escopo</strong> ficam de fora do controle de estoque de calças e entram apenas no Financeiro da Loja.
+      Se você marcou algum item por engano, clique em <strong>Voltar para pendências</strong> para vinculá-lo normalmente na aba Abertas.
+    </p>
+  </section>
+
+  {% if oos_links %}
+    {% for lnk in oos_links %}
+    <section class="card">
+      <div class="section-head mb-2">
+        <div class="inline-form">
+          <span class="badge badge-muted">FORA DE ESCOPO</span>
+          <span class="badge badge-info">{{ lnk.tipo_identificador }}</span>
+          {% if lnk.vendas_count %}
+          <span class="badge badge-ok">{{ lnk.vendas_count }} venda(s)</span>
+          {% endif %}
+          <strong>{{ lnk.titulo }}</strong>
+        </div>
+        {% if lnk.updated_at %}
+        <span class="muted">Atualizado em {{ lnk.updated_at | fmt_dt }}</span>
+        {% endif %}
+      </div>
+
+      <div class="muted pendencia-group-meta mb-2">
+        {% if lnk.anuncio_id %}<span>Anúncio: <code>{{ lnk.anuncio_id }}</code> · </span>{% endif %}
+        {% if lnk.variacao %}<span>Variação: <code>{{ lnk.variacao }}</code> · </span>{% endif %}
+        {% if lnk.sku %}<span>SKU: <code>{{ lnk.sku }}</code> · </span>{% endif %}
+        {% if lnk.codigo_ml %}<span>Código ML: <code>{{ lnk.codigo_ml }}</code> · </span>{% endif %}
+        <span>Chave: <code>{{ lnk.valor_identificador }}</code></span>
+      </div>
+
+      <div class="inline-form" style="justify-content: space-between; width: 100%;">
+        <form method="post" action="/pendencias/fora-de-escopo/{{ lnk.id }}/voltar" class="inline-form">
+          <input type="hidden" name="return_to" value="/pendencias?status=ABERTA">
+          <button type="submit" class="btn btn-primary">Voltar para pendências</button>
+        </form>
+        {% if lnk.anuncio_id and lnk.listing_oos_count > 1 %}
+        <form method="post" action="/pendencias/fora-de-escopo/anuncio/voltar" class="inline-form">
+          <input type="hidden" name="anuncio_id" value="{{ lnk.anuncio_id }}">
+          <input type="hidden" name="return_to" value="/pendencias?status=ABERTA">
+          <button type="submit" class="btn btn-sm">
+            Voltar anúncio {{ lnk.anuncio_id }} inteiro ({{ lnk.listing_oos_count }} var.)
+          </button>
+        </form>
+        {% endif %}
+      </div>
+    </section>
+    {% endfor %}
+  {% else %}
+    <section class="card">
+      <p class="muted mb-0">Nenhum produto está marcado como fora de escopo no momento.</p>
+    </section>
+  {% endif %}
+
 {% else %}
   {% if pendencias %}
     {% if pendencias_truncated %}
@@ -295,14 +354,22 @@
         <span class="muted">Criada em {{ p.created_at | fmt_dt }}</span>
       </div>
       <p class="mb-2"><strong>Descrição:</strong> {{ p.descricao }}</p>
-      <div class="muted mb-0">
-        {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
-        {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
-        {% if p.anuncio_id %}<span>Anúncio: <code>{{ p.anuncio_id }}</code> · </span>{% endif %}
-        {% if p.variacao_bruta or p.variacao_normalizada %}<span>Variação: <code>{{ p.variacao_bruta or p.variacao_normalizada }}</code> · </span>{% endif %}
-        {% if p.sku_bruto %}<span>SKU: <code>{{ p.sku_bruto }}</code> · </span>{% endif %}
-        {% if p.codigo_ml_bruto %}<span>Código ML: <code>{{ p.codigo_ml_bruto }}</code> · </span>{% endif %}
-        {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a></span>{% endif %}
+      <div class="inline-form" style="justify-content: space-between; width: 100%;">
+        <div class="muted mb-0">
+          {% if p.numero_venda %}<span>Pedido: <strong>{{ p.numero_venda }}</strong> · </span>{% endif %}
+          {% if p.quantidade_pedida %}<span>Qtd.: <strong>{{ p.quantidade_pedida }}</strong> · </span>{% endif %}
+          {% if p.anuncio_id %}<span>Anúncio: <code>{{ p.anuncio_id }}</code> · </span>{% endif %}
+          {% if p.variacao_bruta or p.variacao_normalizada %}<span>Variação: <code>{{ p.variacao_bruta or p.variacao_normalizada }}</code> · </span>{% endif %}
+          {% if p.sku_bruto %}<span>SKU: <code>{{ p.sku_bruto }}</code> · </span>{% endif %}
+          {% if p.codigo_ml_bruto %}<span>Código ML: <code>{{ p.codigo_ml_bruto }}</code> · </span>{% endif %}
+          {% if p.produto_nome %}<span>Peça: <a href="/produtos/{{ p.produto_id }}"><strong>{{ p.produto_nome }}</strong></a></span>{% endif %}
+        </div>
+        {% if p.oos_link_id %}
+        <form method="post" action="/pendencias/fora-de-escopo/{{ p.oos_link_id }}/voltar" class="inline-form">
+          <input type="hidden" name="return_to" value="/pendencias?status=ABERTA">
+          <button type="submit" class="btn btn-sm">Voltar ao escopo</button>
+        </form>
+        {% endif %}
       </div>
     </section>
     {% endfor %}

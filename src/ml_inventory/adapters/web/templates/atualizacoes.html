@@ -124,6 +124,13 @@
 </script>
 {% endif %}
 
+{% if last_update_error and not updating_in_progress %}
+<div class="alert alert-warning mb-3" role="status">
+  <strong>Registro da última tentativa de atualização:</strong> {{ last_update_error }}
+  Você pode tentar novamente ou usar o botão <strong>Baixar ControleEstoqueML.exe verificado</strong> abaixo para substituir manualmente.
+</div>
+{% endif %}
+
 {% if last_check %}
 <section class="card {% if last_check.update_available %}card-warning{% else %}card-success{% endif %}">
   {% if last_check.update_available %}
@@ -140,10 +147,17 @@
           {% endif %}
         </p>
       </div>
-      {% if can_apply_automatically and last_check.has_windows_assets and not updating_in_progress %}
-      <div class="toolbar-actions">
-        <form method="post" action="/atualizacoes/aplicar">
-          <button type="submit" class="btn btn-primary">Baixar e atualizar agora</button>
+      {% if last_check.has_windows_assets and not updating_in_progress %}
+      <div class="toolbar-actions inline-form">
+        {% if can_apply_automatically %}
+        <form method="post" action="/atualizacoes/aplicar" id="update-apply-form">
+          <button type="submit" class="btn btn-primary" id="update-apply-btn">Baixar e atualizar agora</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/atualizacoes/baixar">
+          <button type="submit" class="btn {% if not can_apply_automatically %}btn-primary{% endif %}">
+            Baixar ControleEstoqueML.exe verificado
+          </button>
         </form>
       </div>
       {% endif %}
@@ -153,9 +167,24 @@
       <p class="subtitle mb-2">
         Ao clicar em <strong>Baixar e atualizar agora</strong>, o CEFML salva automaticamente uma cópia de segurança (backup) do seu estoque antes de baixar e reiniciar com a nova versão.
       </p>
+      <script>
+      (function () {
+        var form = document.getElementById("update-apply-form");
+        var btn = document.getElementById("update-apply-btn");
+        if (form && btn) {
+          form.addEventListener("submit", function () {
+            btn.disabled = true;
+            btn.textContent = "Baixando e verificando (~20 MB)… aguarde";
+          });
+        }
+      })();
+      </script>
     {% elif not can_apply_automatically %}
       <div class="alert alert-warning">
         <strong>Auto-atualização indisponível aqui:</strong> {{ cannot_apply_reason }}
+        {% if last_check.has_windows_assets %}
+        Você ainda pode usar o botão <strong>Baixar ControleEstoqueML.exe verificado</strong> para baixar o novo executável já conferido por SHA-256.
+        {% endif %}
       </div>
     {% else %}
       <div class="alert alert-warning">

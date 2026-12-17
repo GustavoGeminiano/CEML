@@ -282,10 +282,11 @@ def test_download_and_verify_exe_validation_and_cleanup(tmp_path: Path) -> None:
 
 
 def test_build_windows_swap_script_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    target = tmp_path / "Minha Pasta" / "ControleEstoqueML.exe"
+    target = tmp_path / "Área de Trabalho" / "Minha 100% Pasta" / "ControleEstoqueML.exe"
     target.parent.mkdir(parents=True)
     new_exe = target.with_name("ControleEstoqueML.exe.new")
     old_exe = target.with_name("ControleEstoqueML.exe.old")
+    log_path = tmp_path / "logs" / "updater.log"
     new_exe.write_bytes(b"MZ")
     old_exe.write_bytes(b"MZ")
 
@@ -293,17 +294,63 @@ def test_build_windows_swap_script_and_cleanup(tmp_path: Path, monkeypatch: pyte
         4242,
         target,
         new_exe,
+        parent_pid=3131,
+        log_path=log_path,
         launch_args=["--no-browser", "--piloto", "--port", "8766", "--data-dir", "8766", "--no-browser"],
     )
+    assert "chcp 65001 >nul 2>&1" in script
+    assert 'set "PYINSTALLER_RESET_ENVIRONMENT=1"' in script
+    assert 'set "_MEIPASS2="' in script
+    assert 'set "_PYI_ARCHIVE_FILE="' in script
     assert 'tasklist /FI "PID eq %PID%" /NH 2>nul | find "%PID%" >nul' in script
+    assert 'set "PPID=3131"' in script
+    assert 'tasklist /FI "PID eq %PPID%" /NH 2>nul | find "%PPID%" >nul' in script
     assert "ping -n 2 127.0.0.1 >nul" in script
-    assert f'set "OLD={old_exe}"' in script
+    assert "Minha 100%% Pasta" in script
     assert 'move /y "%TARGET%" "%OLD%"' in script
+    assert ":install_new" in script
+    assert "MOVE_NEW_TRIES" in script
     assert 'move /y "%NEW%" "%TARGET%"' in script
+    assert 'copy /y "%NEW%" "%TARGET%"' in script
     assert 'if exist "%OLD%" move /y "%OLD%" "%TARGET%"' in script
     assert 'start "" "%TARGET%" "--no-browser" "--piloto" "--port" "8766" "--data-dir" "8766"' in script
     assert script.count('"--no-browser"') == 2  # once in happy path, once in abort_keep_current
     assert 'del /f /q "%~f0"' in script
+
+    # Schedule spawns cmd.exe with clean PyInstaller env and CREATE_NO_WINDOW (without DETACHED_PROCESS)
+    popen_calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", "stale.exe")
+    monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
+    monkeypatch.setenv("_MEIPASS2", "C:\\Temp\\_MEI123")
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(updater.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(updater.subprocess, "DETACHED_PROCESS", 0x8, raising=False)
+    monkeypatch.setattr(updater.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda cmd, **kw: popen_calls.append((list(cmd), dict(kw))) or object(),
+    )
+    cmd_path = updater.schedule_windows_self_update(
+        new_exe,
+        target_exe=target,
+        pid=4242,
+        parent_pid=3131,
+        log_path=log_path,
+    )
+    assert cmd_path.exists()
+    assert len(popen_calls) == 1
+    cmd_argv, popen_kw = popen_calls[0]
+    assert cmd_argv == ["cmd.exe", "/d", "/c", str(cmd_path)]
+    assert (popen_kw["creationflags"] & 0x8) == 0  # NO DETACHED_PROCESS
+    assert popen_kw["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_PYI_ARCHIVE_FILE" not in popen_kw["env"]
+    assert "_MEIPASS2" not in popen_kw["env"]
+
+    # Error log reader surfaces actionable failure if batch wrote ERROR line
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("[10:00] ERROR: Antivirus bloqueou.\n", encoding="utf-8")
+    assert updater.read_last_update_log(log_path) == "Antivirus bloqueou."
 
     updater.cleanup_old_executable(target_exe=target)
     assert not old_exe.exists()
@@ -411,6 +458,20 @@ def test_atualizacoes_web_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert "Atualizando o CEFML" in resp_ok.text
         assert "http://" not in resp_ok.text and "https://" not in resp_ok.text
         assert shutdown_called is False  # only scheduled via detached timer
+
+        # Fallback verified .exe download endpoint returns verified attachment & cleans up temp file
+        dl_bytes = b"MZ" + (b"\x01" * 1024)
+
+        def _fake_download_to(check_arg, *, target_exe=None, **_kw):  # noqa: ANN001
+            out = Path(target_exe)
+            out.write_bytes(dl_bytes)
+            return out
+
+        monkeypatch.setattr(updater, "download_and_verify_exe", _fake_download_to)
+        resp_dl = client.post("/atualizacoes/baixar")
+        assert resp_dl.status_code == 200
+        assert resp_dl.content == dl_bytes
+        assert "ControleEstoqueML.exe" in resp_dl.headers.get("content-disposition", "")
 
 
 def test_encerrar_route_and_spec_hardening(tmp_path: Path) -> None:
