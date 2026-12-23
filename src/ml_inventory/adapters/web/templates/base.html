@@ -88,7 +88,7 @@
     </div>
 
     <nav class="drawer-nav">
-      <div class="nav-section-title">Dia a dia</div>
+      <div class="nav-section-title">Operação diária</div>
       <div class="drawer-links">
         <a href="/resumo" class="drawer-link {% if active_nav == 'resumo' %}active{% endif %}" {% if active_nav == 'resumo' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
@@ -102,6 +102,31 @@
             <span>Estoque (Calças)</span>
           </span>
         </a>
+        <a href="/contagem" class="drawer-link {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+            <span>Conferir estoque</span>
+          </span>
+        </a>
+        <a href="/reposicao" class="drawer-link {% if active_nav == 'reposicao' %}active{% endif %}" {% if active_nav == 'reposicao' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><path d="m9 14 2 2 4-4"></path></svg>
+            <span>Planejar Reposição</span>
+          </span>
+        </a>
+        <a href="/pendencias" class="drawer-link {% if active_nav == 'pendencias' %}active{% endif %}" {% if active_nav == 'pendencias' %}aria-current="page"{% endif %}>
+          <span class="drawer-link-main">
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            <span>Pendências</span>
+          </span>
+          {% if open_pendencias_count %}
+          <span class="nav-badge">{{ open_pendencias_count }}</span>
+          {% endif %}
+        </a>
+      </div>
+
+      <div class="nav-section-title">Finanças</div>
+      <div class="drawer-links">
         <a href="/financeiro" class="drawer-link {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
             <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 1.5 2.5 2 2.5 2s2.5.5 2.5 2a2.5 2.5 0 0 1-5 0"></path><path d="M12 6v12"></path></svg>
@@ -120,16 +145,14 @@
             <span>Gráficos</span>
           </span>
         </a>
-        <a href="/reposicao" class="drawer-link {% if active_nav == 'reposicao' %}active{% endif %}" {% if active_nav == 'reposicao' %}aria-current="page"{% endif %}>
+      </div>
+
+      <div class="nav-section-title">Organização</div>
+      <div class="drawer-links">
+        <a href="/importacao" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}" {% if active_nav == 'importar' %}aria-current="page"{% endif %}>
           <span class="drawer-link-main">
-            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><path d="m9 14 2 2 4-4"></path></svg>
-            <span>Planejar Reposição</span>
-          </span>
-        </a>
-        <a href="/contagem" class="drawer-link {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>
-          <span class="drawer-link-main">
-            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
-            <span>Conferir estoque</span>
+            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M12 18v-6"></path><path d="m9 15 3-3 3 3"></path></svg>
+            <span>Importação</span>
           </span>
         </a>
         <a href="/grupos" class="drawer-link {% if active_nav == 'grupos' %}active{% endif %}" {% if active_nav == 'grupos' %}aria-current="page"{% endif %}>
@@ -138,23 +161,7 @@
             <span>Grupos</span>
           </span>
         </a>
-        <a href="/pendencias" class="drawer-link {% if active_nav == 'pendencias' %}active{% endif %}" {% if active_nav == 'pendencias' %}aria-current="page"{% endif %}>
-          <span class="drawer-link-main">
-            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-            <span>Pendências</span>
-          </span>
-          {% if open_pendencias_count %}
-          <span class="nav-badge">{{ open_pendencias_count }}</span>
-          {% endif %}
-        </a>
       </div>
-
-        <a href="/importacao" class="drawer-link {% if active_nav == 'importar' %}active{% endif %}" {% if active_nav == 'importar' %}aria-current="page"{% endif %}>
-          <span class="drawer-link-main">
-            <svg class="drawer-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M12 18v-6"></path><path d="m9 15 3-3 3 3"></path></svg>
-            <span>Importação</span>
-          </span>
-        </a>
       <details class="nav-options" id="navigation-options" data-disclosure {% if active_nav in ['mercadolivre', 'cadastros_api', 'movimentacoes', 'cadastros', 'estorno', 'backup'] %}open{% endif %}>
       <summary>Mais opções</summary>
       <div class="drawer-links">
@@ -249,8 +256,8 @@
   <dialog id="page-help-dialog" class="help-dialog" aria-labelledby="page-help-title">
     <div class="help-dialog-head">
       <div>
-        <span class="help-dialog-eyebrow">Mini tutorial desta aba</span>
         <h2 id="page-help-title" class="help-dialog-title">{{ _help.title }}</h2>
+        <p class="help-dialog-subtitle">Mini tutorial desta aba</p>
       </div>
       <button type="button" class="btn btn-sm" data-help-close aria-label="Fechar tutorial">Fechar</button>
     </div>
@@ -272,6 +279,29 @@
     <p class="help-dialog-tip"><strong>Dica:</strong> {{ _help.tip }}</p>
     {% endif %}
   </dialog>
+
+  <nav class="mobile-bottom-nav" aria-label="Navegação rápida">
+    <a href="/resumo" class="mobile-nav-item {% if active_nav == 'resumo' %}active{% endif %}" {% if active_nav == 'resumo' %}aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"></rect><rect x="14" y="3" width="7" height="5" rx="1"></rect><rect x="14" y="12" width="7" height="9" rx="1"></rect><rect x="3" y="16" width="7" height="5" rx="1"></rect></svg>
+      <span>Resumo</span>
+    </a>
+    <a href="/estoque" class="mobile-nav-item {% if active_nav == 'estoque' %}active{% endif %}" {% if active_nav == 'estoque' %}aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
+      <span>Estoque</span>
+    </a>
+    <a href="/contagem" class="mobile-nav-item {% if active_nav == 'contagem' %}active{% endif %}" {% if active_nav == 'contagem' %}aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+      <span>Conferir</span>
+    </a>
+    <a href="/financeiro" class="mobile-nav-item {% if active_nav == 'financeiro' %}active{% endif %}" {% if active_nav == 'financeiro' %}aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 1.5 2.5 2 2.5 2s2.5.5 2.5 2a2.5 2.5 0 0 1-5 0"></path><path d="M12 6v12"></path></svg>
+      <span>Financeiro</span>
+    </a>
+    <a href="/pessoal" class="mobile-nav-item {% if active_nav == 'pessoal' %}active{% endif %}" {% if active_nav == 'pessoal' %}aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"></path><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"></path></svg>
+      <span>Pessoal</span>
+    </a>
+  </nav>
 
   <script>
     (function () {
@@ -304,8 +334,9 @@
       backdrop.addEventListener("click", function () { setOpen(false, true); });
       document.addEventListener("keydown", function (ev) {
         if (ev.key === "Tab" && drawer.classList.contains("open")) {
-          const focusable = Array.from(drawer.querySelectorAll('a[href], button, summary')).filter(el => el.getClientRects().length);
+          const focusable = Array.from(drawer.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary')).filter(el => el.getClientRects().length);
           const first = focusable[0], last = focusable[focusable.length - 1];
+          if (!first || !last) return;
           if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
           else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
         }

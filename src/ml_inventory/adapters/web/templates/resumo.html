@@ -21,9 +21,18 @@
   <div class="pillar-grid">
     <article class="pillar-card">
       <div>
-        <h2>1. Estoque (Calças)</h2>
+        <div class="pillar-head">
+          <span class="pillar-icon-wrap" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
+          </span>
+          <h2>Estoque (Calças)</h2>
+        </div>
+        <div class="pillar-hero">
+          <span class="pillar-hero-label">Disponível em Casa</span>
+          <strong class="pillar-hero-value">{{ stock.casa_disponivel }} pç</strong>
+        </div>
         <div class="pillar-stats">
-          <div class="pillar-stat-line"><span>Disponível em Casa</span><strong>{{ stock.casa_disponivel }} pç ({{ stock.casa_fisico }} físico)</strong></div>
+          <div class="pillar-stat-line"><span>Físico em Casa</span><strong>{{ stock.casa_fisico }} pç</strong></div>
           <div class="pillar-stat-line"><span>No Full + Em Trânsito</span><strong>{{ stock.full_aptas }} Full · {{ stock.em_transito }} indo</strong></div>
           <div class="pillar-stat-line"><span>Devoluções em trânsito</span><strong>{{ stock.devolucoes_transito }}</strong></div>
           <div class="pillar-stat-line"><span>Pendências abertas</span><strong>{{ open_pendencias_count }}</strong></div>
@@ -31,33 +40,49 @@
         </div>
       </div>
       <div class="inline-form">
-        <a href="/estoque" class="btn btn-sm btn-primary">Abrir Estoque</a>
+        <a href="/estoque" class="btn btn-sm btn-soft">Abrir Estoque</a>
         <a href="/reposicao" class="btn btn-sm">Reposição</a>
       </div>
     </article>
 
     <article class="pillar-card">
       <div>
-        <h2>2. Financeiro da Loja ({{ month }})</h2>
+        <div class="pillar-head">
+          <span class="pillar-icon-wrap" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 1.5 2.5 2 2.5 2s2.5.5 2.5 2a2.5 2.5 0 0 1-5 0"></path><path d="M12 6v12"></path></svg>
+          </span>
+          <h2>Financeiro da Loja ({{ month }})</h2>
+        </div>
+        <div class="pillar-hero">
+          <span class="pillar-hero-label">Lucro Líquido (DRE)</span>
+          <strong class="pillar-hero-value{% if fin.result is not none %}{% if fin.result > 0 %} val-positive{% elif fin.result < 0 %} val-negative{% endif %}{% endif %}">{{ money(fin.result) }}</strong>
+        </div>
         <div class="pillar-stats">
           <div class="pillar-stat-line"><span>Faturamento da loja</span><strong>{{ money(fin.revenue) }}</strong></div>
           <div class="pillar-stat-line"><span>Publicidade (ML Ads)</span><strong>{{ money(fin.ads_expenses) }}</strong></div>
           <div class="pillar-stat-line"><span>Sobra Pós-Ads</span><strong>{{ money(fin.post_ads_result) }}</strong></div>
-          <div class="pillar-stat-line"><span>Lucro Líquido (DRE)</span><strong>{{ money(fin.result) }}</strong></div>
           <div class="pillar-stat-line"><span>Contas do mês</span><strong>{{ checklist.filled }}/{{ checklist.total }} preenchidas</strong></div>
         </div>
       </div>
       <div class="inline-form">
-        <a href="/financeiro?month={{ month }}" class="btn btn-sm btn-primary">Abrir Financeiro</a>
+        <a href="/financeiro?month={{ month }}" class="btn btn-sm btn-soft">Abrir Financeiro</a>
         <a href="/financeiro?month={{ month }}#checklist-contas" class="btn btn-sm">Checklist</a>
       </div>
     </article>
 
     <article class="pillar-card">
       <div>
-        <h2>3. Finanças Pessoais ({{ month }})</h2>
+        <div class="pillar-head">
+          <span class="pillar-icon-wrap" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"></path><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"></path></svg>
+          </span>
+          <h2>Finanças Pessoais ({{ month }})</h2>
+        </div>
+        <div class="pillar-hero">
+          <span class="pillar-hero-label">Gastos pessoais no mês</span>
+          <strong class="pillar-hero-value">{{ money(pf.total_expenses) }}</strong>
+        </div>
         <div class="pillar-stats">
-          <div class="pillar-stat-line"><span>Gastos pessoais no mês</span><strong>{{ money(pf.total_expenses) }}</strong></div>
           <div class="pillar-stat-line"><span>Mês anterior ({{ pf.previous_month }})</span><strong>{{ money(pf.prev_expenses) }}</strong></div>
           {% for cat in pf.top_categories %}
           <div class="pillar-stat-line"><span>{{ cat.category }}</span><strong>{{ money(cat.cents) }}</strong></div>
@@ -68,7 +93,7 @@
         </div>
       </div>
       <div class="inline-form">
-        <a href="/pessoal?month={{ month }}" class="btn btn-sm btn-primary">Abrir Pessoal</a>
+        <a href="/pessoal?month={{ month }}" class="btn btn-sm btn-soft">Abrir Pessoal</a>
       </div>
     </article>
   </div>

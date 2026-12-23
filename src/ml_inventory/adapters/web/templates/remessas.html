@@ -111,9 +111,9 @@
 <section class="card">
   <div class="section-head">
     <h2>Lista de remessas</h2>
-    <div class="inline-form">
-      <a href="/remessas?filtro=ABERTAS" class="btn btn-sm {% if filtro == 'ABERTAS' %}btn-primary{% endif %}">Em aberto / Parciais</a>
-      <a href="/remessas?filtro=TODAS" class="btn btn-sm {% if filtro == 'TODAS' %}btn-primary{% endif %}">Todas</a>
+    <div class="segmented-tabs">
+      <a href="/remessas?filtro=ABERTAS" class="segmented-tab {% if filtro == 'ABERTAS' %}active{% endif %}">Em aberto / Parciais</a>
+      <a href="/remessas?filtro=TODAS" class="segmented-tab {% if filtro == 'TODAS' %}active{% endif %}">Todas</a>
     </div>
   </div>
 

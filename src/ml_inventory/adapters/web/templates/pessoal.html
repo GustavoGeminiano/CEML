@@ -165,9 +165,9 @@
           <td class="num" data-label="Valor"><strong>{{ money(e.cents) }}</strong></td>
           <td data-label="Ações">
             <div class="inline-form">
-              <details class="subpanel">
+              <details class="inline-edit-disclosure">
                 <summary class="details-summary-btn btn btn-sm">Editar</summary>
-                <div class="disclosure-body mt-2">
+                <div class="inline-edit-panel">
                   <form method="post" action="/pessoal/{{ e.id }}/editar" class="inline-form">
                     <input type="hidden" name="month" value="{{ month }}">
                     <input type="date" name="day" value="{{ e.day }}" required>
@@ -196,7 +196,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted mb-0">Nenhum lançamento pessoal registrado neste filtro.</p>
+  <div class="empty-state"><p>Nenhum lançamento pessoal registrado neste filtro.</p></div>
   {% endif %}
 </section>
 

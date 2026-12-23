@@ -105,7 +105,7 @@
     </div>
 
     <div class="group-picker-header">
-      <div class="form-group mb-0" style="flex: 1 1 240px;">
+      <div class="form-group mb-0 flex-grow-field">
         <label for="filtro-sem-grupo">Filtrar peças sem grupo</label>
         <input id="filtro-sem-grupo" type="search" placeholder="Digite nome, cor, tamanho ou código...">
       </div>
@@ -172,7 +172,7 @@
       </div>
 
       <form method="post" action="/grupos/{{ g.id }}/renomear" class="group-inline-form mt-3">
-        <div class="form-group mb-0" style="flex: 1 1 240px;">
+        <div class="form-group mb-0 flex-grow-field">
           <label for="renomear-grupo-{{ g.id }}">Nome do grupo no estoque</label>
           <input id="renomear-grupo-{{ g.id }}" type="text" name="nome" value="{{ g.nome }}" required>
         </div>
@@ -201,7 +201,7 @@
 
       {% if ungrouped_products %}
       <form method="post" action="/grupos/{{ g.id }}/adicionar" class="group-inline-form mt-3">
-        <div class="form-group mb-0" style="flex: 1 1 240px;">
+        <div class="form-group mb-0 flex-grow-field">
           <label for="add-membro-{{ g.id }}">Adicionar peça ao grupo</label>
           <select id="add-membro-{{ g.id }}" name="produto_id" required>
             <option value="">— Escolha uma peça sem grupo —</option>

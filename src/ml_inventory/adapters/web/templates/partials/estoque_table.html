@@ -1,6 +1,6 @@
 {% if visao == "grade" %}
   {% if matrix.color_rows %}
-  <div class="matrix-wrap">
+  <div class="matrix-wrap" tabindex="0" role="region" aria-label="Grade de estoque por cor e tamanho">
     <table class="matrix-table">
       <thead>
         <tr>
@@ -94,7 +94,7 @@
   </div>
   {% endif %}
 {% elif rows %}
-<div class="table-wrap">
+<div class="table-wrap" tabindex="0" role="region" aria-label="Tabela de estoque atual">
   <table class="responsive-table">
     <thead>
       <tr>

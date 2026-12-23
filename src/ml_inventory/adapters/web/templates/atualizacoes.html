@@ -194,7 +194,7 @@
 
     {% if last_check.release_notes %}
       <h3 class="mt-2">Novidades desta versão</h3>
-      <div class="card" style="white-space: pre-wrap; margin-top: 0.5rem;">{{ last_check.release_notes }}</div>
+      <div class="release-notes-box">{{ last_check.release_notes }}</div>
     {% endif %}
   {% else %}
     <h2>Seu aplicativo está atualizado</h2>
