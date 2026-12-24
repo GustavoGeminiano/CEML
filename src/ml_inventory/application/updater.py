@@ -24,9 +24,10 @@ from ml_inventory.domain.normalization import SAO_PAULO_TZ
 logger = logging.getLogger("ml_inventory.updater")
 
 DEFAULT_UPDATE_REPO = "GustavoGeminiano/CEML"
+GITHUB_WEB_HOST = "github.com"
 ALLOWED_DOWNLOAD_HOSTS = frozenset(
     {
-        "github.com",
+        GITHUB_WEB_HOST,
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     }
@@ -36,6 +37,7 @@ WINDOWS_EXE_ASSET = "ControleEstoqueML.exe"
 WINDOWS_SHA256_ASSET = "ControleEstoqueML.exe.sha256"
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _SHA256_RE = re.compile(r"^([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?$")
 
 
@@ -116,14 +118,98 @@ def is_newer_version(latest: str, current: str) -> bool:
     return l_norm > c_norm
 
 
-def _validate_https_host(url: str, *, allowed_hosts: frozenset[str]) -> str:
-    parsed = urllib.parse.urlparse(url)
+def _has_unsafe_url_chars(url: str) -> bool:
+    return not url or "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url)
+
+
+def _validate_repo(repo: str) -> str:
+    clean_repo = repo.strip()
+    if not _REPO_RE.fullmatch(clean_repo):
+        raise UpdateError(f"Repositório de atualização inválido: {repo!r}")
+    owner, name = clean_repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise UpdateError(f"Repositório de atualização inválido: {repo!r}")
+    return clean_repo
+
+
+def _validate_release_tag(tag_name: str) -> str:
+    if (
+        not isinstance(tag_name, str)
+        or not tag_name
+        or tag_name != tag_name.strip()
+        or not _TAG_RE.fullmatch(tag_name)
+        or ".." in tag_name
+    ):
+        raise UpdateError(f"Tag de release inválida para atualização: {tag_name!r}")
+    return tag_name
+
+
+def _parse_and_validate_https_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+) -> urllib.parse.SplitResult:
+    if _has_unsafe_url_chars(url):
+        raise UpdateError(f"Host não permitido para atualização: {url}")
+    parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
-    host_allowed = host in allowed_hosts or (
-        allowed_hosts is ALLOWED_DOWNLOAD_HOSTS and host.endswith(".githubusercontent.com")
-    )
-    if parsed.scheme != "https" or not host_allowed or parsed.port not in (None, 443):
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise UpdateError(f"Credenciais não permitidas na URL de atualização: {parsed.netloc or url}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateError(f"Porta inválida na URL de atualização: {parsed.netloc or url}") from exc
+    if parsed.scheme != "https" or host not in allowed_hosts:
         raise UpdateError(f"Host não permitido para atualização: {parsed.netloc or url}")
+    if port not in (None, 443) or parsed.netloc.lower() not in (host, f"{host}:443"):
+        raise UpdateError(f"Porta não permitida na URL de atualização: {parsed.netloc or url}")
+    return parsed
+
+
+def _validate_https_host(url: str, *, allowed_hosts: frozenset[str]) -> str:
+    _parse_and_validate_https_url(url, allowed_hosts=allowed_hosts)
+    return url
+
+
+def _validate_release_asset_url(
+    url: str,
+    *,
+    repo: str,
+    tag_name: str,
+    asset_name: str,
+) -> str:
+    clean_repo = _validate_repo(repo)
+    clean_tag = _validate_release_tag(tag_name)
+    if asset_name not in (WINDOWS_EXE_ASSET, WINDOWS_SHA256_ASSET):
+        raise UpdateError(f"Asset de atualização inesperado: {asset_name!r}")
+
+    parsed = _parse_and_validate_https_url(url, allowed_hosts=frozenset({GITHUB_WEB_HOST}))
+    if parsed.query or parsed.fragment:
+        raise UpdateError(f"Caminho ambíguo na URL do asset '{asset_name}': query ou fragmento não permitido.")
+
+    segments = parsed.path.split("/")
+    owner, repo_name = clean_repo.split("/", 1)
+    if len(segments) != 7 or segments[0] != "":
+        raise UpdateError(
+            f"Caminho inválido na URL do asset '{asset_name}': esperado /{clean_repo}/releases/download/{clean_tag}/{asset_name}."
+        )
+    _, seg_owner, seg_repo, seg_releases, seg_download, seg_tag, seg_asset = segments
+    for segment in (seg_owner, seg_repo, seg_releases, seg_download, seg_asset):
+        if "%" in segment:
+            raise UpdateError(f"Caminho ambíguo na URL do asset '{asset_name}': codificação não permitida.")
+
+    allowed_tags = (clean_tag, urllib.parse.quote(clean_tag, safe="A-Za-z0-9._-"))
+    if (
+        seg_owner.lower() != owner.lower()
+        or seg_repo.lower() != repo_name.lower()
+        or seg_releases != "releases"
+        or seg_download != "download"
+        or seg_tag not in allowed_tags
+        or seg_asset != asset_name
+    ):
+        raise UpdateError(
+            f"URL do asset '{asset_name}' não corresponde ao repositório/tag esperado ({clean_repo} @ {clean_tag})."
+        )
     return url
 
 
@@ -134,9 +220,11 @@ class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._allowed_hosts = allowed_hosts
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if _has_unsafe_url_chars(newurl):
+            raise UpdateError(f"Redirecionamento inválido para atualização: {newurl}")
         absolute = urllib.parse.urljoin(req.full_url, newurl)
         _validate_https_host(absolute, allowed_hosts=self._allowed_hosts)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, absolute)
 
 
 def _default_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDirector:
@@ -207,9 +295,7 @@ def check_for_update(
     opener: Any | None = None,
 ) -> UpdateCheckResult:
     """Query GitHub Releases latest endpoint for ``repo`` and compare against ``current_version``."""
-    clean_repo = repo.strip()
-    if not _REPO_RE.match(clean_repo):
-        raise UpdateError(f"Repositório de atualização inválido: {repo!r}")
+    clean_repo = _validate_repo(repo)
 
     api_url = f"https://api.github.com/repos/{clean_repo}/releases/latest"
     headers = {
@@ -261,18 +347,28 @@ def check_for_update(
     for asset in payload.get("assets") or []:
         if not isinstance(asset, dict):
             continue
-        name = str(asset.get("name") or "").strip()
-        download_url = str(asset.get("browser_download_url") or "").strip()
-        if not download_url:
+        raw_name = asset.get("name")
+        if not isinstance(raw_name, str) or raw_name not in (WINDOWS_EXE_ASSET, WINDOWS_SHA256_ASSET):
             continue
-        if name == WINDOWS_EXE_ASSET:
-            _validate_https_host(download_url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS)
-            exe_url = download_url
+        raw_url = asset.get("browser_download_url")
+        if not isinstance(raw_url, str) or not raw_url:
+            continue
+        _validate_release_asset_url(
+            raw_url,
+            repo=clean_repo,
+            tag_name=tag_name,
+            asset_name=raw_name,
+        )
+        if raw_name == WINDOWS_EXE_ASSET:
+            if exe_url is not None:
+                raise UpdateError(f"Release contém asset '{WINDOWS_EXE_ASSET}' duplicado.")
+            exe_url = raw_url
             raw_size = asset.get("size")
             exe_size = int(raw_size) if raw_size is not None else None
-        elif name == WINDOWS_SHA256_ASSET:
-            _validate_https_host(download_url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS)
-            sha_url = download_url
+        elif raw_name == WINDOWS_SHA256_ASSET:
+            if sha_url is not None:
+                raise UpdateError(f"Release contém asset '{WINDOWS_SHA256_ASSET}' duplicado.")
+            sha_url = raw_url
 
     try:
         newer = (not is_draft) and (not is_prerelease) and is_newer_version(latest_version, current_version)
@@ -330,6 +426,19 @@ def download_and_verify_exe(
         raise UpdateError(
             "Os arquivos desta versão ainda não terminaram de ser publicados no GitHub. Aguarde alguns minutos e tente novamente."
         )
+
+    _validate_release_asset_url(
+        check.sha256_download_url,
+        repo=check.repo,
+        tag_name=check.tag_name,
+        asset_name=WINDOWS_SHA256_ASSET,
+    )
+    _validate_release_asset_url(
+        check.exe_download_url,
+        repo=check.repo,
+        tag_name=check.tag_name,
+        asset_name=WINDOWS_EXE_ASSET,
+    )
 
     resolved_target = Path(target_exe) if target_exe is not None else Path(sys.executable)
     if not resolved_target.parent.exists() or not _probe_dir_writable(resolved_target.parent):

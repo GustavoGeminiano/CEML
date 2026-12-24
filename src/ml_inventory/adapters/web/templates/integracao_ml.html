@@ -19,6 +19,8 @@
         Status da conexão:
         {% if ml_status.connected %}
         <span class="badge badge-ok">Conectada</span>
+        {% elif ml_status.credentials_unavailable %}
+        <span class="badge badge-warn">Credenciais indisponíveis</span>
         {% elif ml_status.configured %}
         <span class="badge badge-warn">Pronta para autorizar</span>
         {% else %}
@@ -101,7 +103,7 @@
           placeholder="Ex.: https://seu-endereco.ngrok-free.app/integracoes/mercadolivre/callback"
           required
         >
-        <span class="muted">O Mercado Livre exige que esta URL comece com <code>https://</code> e seja idêntica à do DevCenter.</span>
+        <span class="muted">O Mercado Livre exige uma URL <code>https://</code> válida (sem credenciais, fragmentos <code>#</code> ou porta inválida), idêntica à cadastrada no DevCenter.</span>
       </div>
 
       <div class="grid-2">
@@ -145,7 +147,7 @@
   <details class="card disclosure" id="options-integracao_ml-2" data-disclosure><summary>Passo 2 — Autorizar a conta da loja</summary><div class="disclosure-body">
     {% if ml_status.configured %}
     <p class="muted">
-      Clique no botão abaixo para abrir a tela oficial do Mercado Livre, autorize o acesso e depois cole aqui o link (ou código <code>TG-...</code>) de retorno.
+      Clique no botão abaixo para abrir a tela oficial do Mercado Livre, autorize o acesso e depois cole aqui o link completo de retorno (com <code>code</code> e <code>state</code>). O código puro <code>TG-...</code> só é aceito nesta etapa manual enquanto houver uma autorização pendente nesta sessão.
     </p>
     <form method="post" action="/integracoes/mercadolivre/iniciar" class="mb-2">
       <button type="submit" class="btn btn-primary">1. Gerar link de autorização</button>
@@ -168,7 +170,7 @@
           type="text"
           id="codigo_ou_url"
           name="codigo_ou_url"
-          placeholder="Ex.: https://.../?code=TG-12345&state=... ou só TG-12345"
+          placeholder="Ex.: https://.../?code=TG-12345&state=... (preferencial) ou TG-12345 com autorização pendente"
           required
         >
       </div>

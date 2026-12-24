@@ -15,6 +15,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 15
+    outputs:
+      signed: ${{ steps.sign-windows.outputs.signed || 'false' }}
+      exe_sha256: ${{ steps.verify-integrity.outputs.exe_sha256 }}
     defaults:
       run:
         shell: pwsh
@@ -44,6 +47,128 @@ jobs:
           uv run --frozen --extra dev --extra build pyinstaller --noconfirm ControleEstoqueML.spec
           if (-not (Test-Path "dist\ControleEstoqueML.exe")) {
             throw "Expected executable dist\ControleEstoqueML.exe was not generated."
+          }
+
+      - name: Optional Authenticode code signing (releases)
+        id: sign-windows
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+          WINDOWS_SIGN_REQUIRED: ${{ vars.WINDOWS_SIGN_REQUIRED || 'false' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exePath = (Resolve-Path "dist\ControleEstoqueML.exe").Path
+
+          $signRequiredRaw = ($env:WINDOWS_SIGN_REQUIRED ?? "false").Trim().ToLowerInvariant()
+          if ($signRequiredRaw -notin @("true", "false")) {
+            throw "Invalid WINDOWS_SIGN_REQUIRED value '$env:WINDOWS_SIGN_REQUIRED'. Expected 'true' or 'false'."
+          }
+          $signRequired = $signRequiredRaw -eq "true"
+
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)
+          $hasPassword = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)
+
+          if ($hasPfx -xor $hasPassword) {
+            throw "Partial Authenticode configuration detected. Configure both WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD together."
+          }
+
+          if (-not $hasPfx -and -not $hasPassword) {
+            if ($signRequired) {
+              throw "Authenticode signing is required (WINDOWS_SIGN_REQUIRED=true), but WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD are not configured."
+            }
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "::notice::Authenticode secrets are not configured; continuing with an unsigned Windows executable."
+            exit 0
+          }
+
+          $timestampUrl = ($env:WINDOWS_TIMESTAMP_URL ?? "").Trim()
+          $timestampUri = $null
+          if (
+            [string]::IsNullOrWhiteSpace($timestampUrl) -or
+            $timestampUrl -match '\s' -or
+            -not [Uri]::TryCreate($timestampUrl, [UriKind]::Absolute, [ref]$timestampUri) -or
+            $timestampUri.Scheme -notin @("http", "https")
+          ) {
+            throw "Invalid WINDOWS_TIMESTAMP_URL '$timestampUrl'. Expected a valid http:// or https:// RFC 3161 URL."
+          }
+
+          $signtool = $null
+          $signtoolCmd = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
+          if ($signtoolCmd) {
+            $signtool = $signtoolCmd.Source
+          } else {
+            $sdkBinRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+            if (Test-Path -LiteralPath $sdkBinRoot) {
+              $candidate = Get-ChildItem -LiteralPath $sdkBinRoot -Directory |
+                Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" } |
+                Where-Object { Test-Path -LiteralPath $_ } |
+                Select-Object -First 1
+              if ($candidate) {
+                $signtool = $candidate
+              }
+            }
+          }
+          if (-not $signtool) {
+            throw "signtool.exe was not found on PATH or in Windows Kits\10\bin."
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP ("ceml_signing_{0}.pfx" -f [guid]::NewGuid().ToString("N"))
+          try {
+            try {
+              $pfxBytes = [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64.Trim())
+            } catch {
+              throw "Failed to decode WINDOWS_CERT_PFX_BASE64 as valid Base64."
+            }
+            if ($pfxBytes.Length -eq 0) {
+              throw "WINDOWS_CERT_PFX_BASE64 decoded to an empty file."
+            }
+            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+            $pfxBytes = $null
+
+            $signArgs = @(
+              "sign",
+              "/fd", "SHA256",
+              "/tr", $timestampUrl,
+              "/td", "SHA256",
+              "/f", $pfxPath,
+              "/p", $env:WINDOWS_CERT_PASSWORD,
+              "/d", "CEFML - Controle de Estoque e Financas Mercado Livre",
+              "/du", ("https://github.com/{0}" -f $env:GITHUB_REPOSITORY),
+              $exePath
+            )
+            & $signtool @signArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool sign failed with exit code $LASTEXITCODE."
+            }
+
+            $verifyArgs = @("verify", "/pa", "/tw", "/v", $exePath)
+            & $signtool @verifyArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool verify failed with exit code $LASTEXITCODE (expected 0: valid Authenticode chain and RFC 3161 timestamp)."
+            }
+
+            $sig = Get-AuthenticodeSignature -FilePath $exePath
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode signature status is '$($sig.Status)': $($sig.StatusMessage)"
+            }
+            if ($null -eq $sig.SignerCertificate) {
+              throw "Authenticode verification failed: SignerCertificate is missing."
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Authenticode verification failed: TimeStamperCertificate is missing."
+            }
+
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "Authenticode signature verified: $($sig.SignerCertificate.Subject) (Thumbprint: $($sig.SignerCertificate.Thumbprint))"
+          } finally {
+            if (Test-Path -LiteralPath $pfxPath) {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
           }
 
       - name: Smoke test packaged Windows binary
@@ -142,6 +267,42 @@ jobs:
             }
           }
 
+      - name: Verify and record Windows executable integrity
+        id: verify-integrity
+        env:
+          SIGNED: ${{ steps.sign-windows.outputs.signed || 'false' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exePath = (Resolve-Path "dist\ControleEstoqueML.exe").Path
+          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "exe_sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          $sig = Get-AuthenticodeSignature -FilePath $exePath
+          if ($env:SIGNED -eq "true") {
+            if ($sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate -or $null -eq $sig.TimeStamperCertificate) {
+              throw "Signed executable failed post-smoke-test Authenticode verification (Status: $($sig.Status))."
+            }
+          }
+
+          $summary = @(
+            "### Windows Executable Integrity",
+            "",
+            "- **File:** ``dist\ControleEstoqueML.exe``",
+            "- **SHA-256:** ``$hash``",
+            "- **Authenticode status:** ``$($sig.Status)``"
+          )
+          if ($sig.Status -eq "Valid" -and $null -ne $sig.SignerCertificate) {
+            $summary += "- **Signer:** ``$($sig.SignerCertificate.Subject)``"
+            $summary += "- **Thumbprint:** ``$($sig.SignerCertificate.Thumbprint)``"
+            $summary += "- **Valid until:** ``$($sig.SignerCertificate.NotAfter.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC``"
+            if ($null -ne $sig.TimeStamperCertificate) {
+              $summary += "- **Timestamp authority:** ``$($sig.TimeStamperCertificate.Subject)``"
+            }
+          } else {
+            $summary += "- **Note:** Executable is unsigned. See ``docs/ASSINATURA_E_DIAGNOSTICO_WINDOWS.md`` for optional Authenticode setup and false-positive reporting."
+          }
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Upload Windows bundle artifact
         uses: actions/upload-artifact@v4
         with:
@@ -166,9 +327,30 @@ jobs:
 
       - name: Verify executable and generate SHA-256 checksum
         working-directory: release-assets
+        env:
+          EXPECTED_SHA256: ${{ needs.build-windows.outputs.exe_sha256 }}
+          SIGNED: ${{ needs.build-windows.outputs.signed }}
         run: |
+          set -euo pipefail
           test -f ControleEstoqueML.exe
+          ACTUAL_SHA256="$(sha256sum ControleEstoqueML.exe | awk '{print tolower($1)}')"
+          EXPECTED_LOWER="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$EXPECTED_LOWER" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid or missing expected SHA-256 from build-windows job: '$EXPECTED_SHA256'" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_LOWER" ]; then
+            echo "SHA-256 mismatch between build-windows ($EXPECTED_LOWER) and downloaded artifact ($ACTUAL_SHA256)." >&2
+            exit 1
+          fi
           sha256sum ControleEstoqueML.exe > ControleEstoqueML.exe.sha256
+          {
+            echo "### Release Asset Verification"
+            echo ""
+            echo "- **File:** \`ControleEstoqueML.exe\`"
+            echo "- **SHA-256 (verified against build-windows):** \`$ACTUAL_SHA256\`"
+            echo "- **Authenticode signed:** \`${SIGNED:-false}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create or update GitHub Release
         env:

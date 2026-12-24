@@ -41,6 +41,85 @@ def generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
+def validate_redirect_uri(redirect_uri: str) -> str:
+    """Validate that an OAuth redirect URI is a well-formed HTTPS URL without credentials, fragment, or invalid port."""
+    cleaned = (redirect_uri or "").strip()
+    if not cleaned:
+        raise ValidationError("Informe a URL de redirecionamento (HTTPS) do aplicativo no Mercado Livre.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém espaços ou caracteres de controle inválidos."
+        )
+    if "#" in cleaned:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) não pode conter fragmentos (#)."
+        )
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) está malformada."
+        ) from exc
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValidationError(
+            "A URL de redirecionamento precisa começar com https:// (exigência do Mercado Livre)."
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) não pode conter credenciais (usuário/senha)."
+        )
+    if "\\" in parsed.netloc:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém caracteres inválidos no domínio."
+        )
+    if parsed.netloc.endswith(":"):
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém uma porta vazia ou inválida."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém uma porta inválida."
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém uma porta inválida (use de 1 a 65535)."
+        )
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValidationError(
+            "A URL de redirecionamento (https://) precisa informar um domínio válido."
+        )
+    if (
+        hostname.startswith(".")
+        or hostname.endswith(".")
+        or ".." in hostname
+        or any(ch in hostname for ch in ("%", ";", ","))
+    ):
+        raise ValidationError(
+            "A URL de redirecionamento (https://) contém um domínio inválido."
+        )
+    return cleaned
+
+
+def _looks_like_url_or_query(value: str) -> bool:
+    lowered = value.lower()
+    return any(
+        token in lowered
+        for token in ("://", "?", "#", "&", "/", "code=", "state=", "error=")
+    )
+
+
+def _validate_bare_code(value: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ValidationError("Código de autorização ausente ou vazio.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValidationError("Código de autorização inválido (contém espaços ou caracteres inválidos).")
+    return cleaned
+
+
 def build_authorization_url(
     *,
     client_id: str,
@@ -49,11 +128,12 @@ def build_authorization_url(
     state: str,
 ) -> str:
     """Build the Mercado Livre Brazil OAuth2 authorization URL with PKCE."""
+    validated_redirect = validate_redirect_uri(redirect_uri)
     query = urllib.parse.urlencode(
         {
             "response_type": "code",
             "client_id": client_id.strip(),
-            "redirect_uri": redirect_uri.strip(),
+            "redirect_uri": validated_redirect,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
             "state": state,
@@ -62,33 +142,79 @@ def build_authorization_url(
     return f"{ML_AUTH_URL}?{query}"
 
 
-def extract_code_from_input(raw_input: str, *, expected_state: str | None = None) -> str:
-    """Extract an OAuth authorization code from either a full redirect URL or a bare `TG-...` code."""
+def extract_code_from_input(
+    raw_input: str,
+    *,
+    expected_state: str | None = None,
+    allow_bare_code: bool = True,
+) -> str:
+    """Extract an OAuth authorization code from a callback URL/query (requiring unique valid `state`) or a bare code."""
     cleaned = (raw_input or "").strip()
     if not cleaned:
         raise ValidationError("Cole o link de retorno ou o código (TG-...) recebido do Mercado Livre.")
 
-    if "://" in cleaned or "?" in cleaned or "code=" in cleaned:
-        parsed = urllib.parse.urlparse(cleaned if "://" in cleaned else f"https://dummy.local/?{cleaned.lstrip('?')}")
-        params = urllib.parse.parse_qs(parsed.query)
+    expected = (expected_state or "").strip()
+    if _looks_like_url_or_query(cleaned):
+        candidate = cleaned if "://" in cleaned else f"https://dummy.local/?{cleaned.lstrip('?')}"
+        try:
+            parsed = urllib.parse.urlsplit(candidate)
+        except ValueError as exc:
+            raise ValidationError(
+                "A URL de retorno colada é inválida. Verifique o link copiado e tente novamente."
+            ) from exc
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         if "error" in params:
-            err_desc = params.get("error_description", params["error"])[0]
+            err_values = params["error"]
+            if len(err_values) != 1:
+                raise MercadoLivreAPIError("Mercado Livre retornou parâmetros 'error' duplicados.")
+            err_desc = (
+                (params.get("error_description", err_values)[0] or "").strip()
+                or err_values[0].strip()
+                or "erro desconhecido"
+            )
             raise MercadoLivreAPIError(f"Mercado Livre recusou a autorização: {err_desc}")
-        if expected_state:
-            returned_state = params.get("state", [None])[0]
-            if returned_state is not None and returned_state != expected_state:
-                raise ValidationError(
-                    "O código de verificação (state) da URL não confere com esta tentativa. "
-                    "Clique em abrir a autorização novamente e cole o link novo."
-                )
-        code_list = params.get("code")
-        if not code_list or not code_list[0].strip():
+        if not expected:
+            raise ValidationError(
+                "Não há uma tentativa de autorização pendente com state válido. "
+                "Gere um novo link de autorização e tente novamente."
+            )
+        state_values = params.get("state")
+        if not state_values:
+            raise ValidationError(
+                "O link de retorno não contém o parâmetro de verificação (state). "
+                "Cole a URL completa de retorno com 'code' e 'state' ou gere um novo link de autorização."
+            )
+        if len(state_values) != 1:
+            raise ValidationError(
+                "O link de retorno contém parâmetros 'state' duplicados. "
+                "Gere um novo link de autorização e cole apenas o link novo."
+            )
+        returned_state = state_values[0].strip()
+        if not returned_state or not secrets.compare_digest(returned_state, expected):
+            raise ValidationError(
+                "O código de verificação (state) da URL não confere com esta tentativa. "
+                "Clique em abrir a autorização novamente e cole o link novo."
+            )
+        code_values = params.get("code")
+        if not code_values:
             raise ValidationError("Não foi encontrado o parâmetro 'code=' no link colado.")
-        return code_list[0].strip()
+        if len(code_values) != 1:
+            raise ValidationError(
+                "O link de retorno contém parâmetros 'code' duplicados. "
+                "Gere um novo link de autorização e cole apenas o link novo."
+            )
+        return _validate_bare_code(code_values[0])
 
-    if any(ch.isspace() for ch in cleaned):
-        raise ValidationError("Código de autorização inválido (contém espaços).")
-    return cleaned
+    if not allow_bare_code:
+        raise ValidationError(
+            "Cole a URL completa de retorno com os parâmetros 'code' e 'state' válidos."
+        )
+    if not expected:
+        raise ValidationError(
+            "Não há uma tentativa de autorização pendente com state válido. "
+            "Gere um novo link de autorização antes de informar o código."
+        )
+    return _validate_bare_code(cleaned)
 
 
 class MercadoLivreClient:
@@ -170,38 +296,69 @@ class MercadoLivreClient:
                 "Salve primeiro App ID, Client Secret e URL de redirecionamento (HTTPS) do aplicativo."
             )
         assert state.client_id and state.redirect_uri
+        validated_redirect_uri = validate_redirect_uri(state.redirect_uri)
         verifier, challenge = generate_pkce_pair()
         oauth_state = secrets.token_urlsafe(24)
         self.store.update(pkce_verifier=verifier, oauth_state=oauth_state)
         return build_authorization_url(
             client_id=state.client_id,
-            redirect_uri=state.redirect_uri,
+            redirect_uri=validated_redirect_uri,
             code_challenge=challenge,
             state=oauth_state,
         )
 
-    def exchange_code(self, code_or_url: str, *, state_param: str | None = None) -> MercadoLivreState:
+    def exchange_code(
+        self,
+        code_or_url: str,
+        *,
+        state_param: str | None = None,
+        allow_bare_code: bool = False,
+    ) -> MercadoLivreState:
         """Exchange an authorization code (or full callback URL) for OAuth tokens and seller profile."""
         cfg = self.store.load()
         if not cfg.configured:
             raise ValidationError("Configure App ID, Client Secret e URL de redirecionamento primeiro.")
         assert cfg.client_id and cfg.client_secret and cfg.redirect_uri
+        validated_redirect_uri = validate_redirect_uri(cfg.redirect_uri)
 
-        if state_param is not None and cfg.oauth_state and state_param != cfg.oauth_state:
+        expected_state = (cfg.oauth_state or "").strip()
+        pkce_verifier = (cfg.pkce_verifier or "").strip()
+        if not expected_state or not pkce_verifier:
             raise ValidationError(
-                "O estado de segurança (state) da autorização não confere. Tente conectar novamente."
+                "Não há uma sessão de autorização pendente válida (state/PKCE). "
+                "Gere um novo link de autorização e tente novamente."
             )
 
-        code = extract_code_from_input(code_or_url, expected_state=cfg.oauth_state)
+        if state_param is not None:
+            provided_state = state_param.strip()
+            if not provided_state or not secrets.compare_digest(provided_state, expected_state):
+                raise ValidationError(
+                    "O estado de segurança (state) da autorização não confere ou está vazio. "
+                    "Tente conectar novamente."
+                )
+            if _looks_like_url_or_query(code_or_url):
+                code = extract_code_from_input(
+                    code_or_url,
+                    expected_state=expected_state,
+                    allow_bare_code=False,
+                )
+            else:
+                code = _validate_bare_code(code_or_url)
+        else:
+            code = extract_code_from_input(
+                code_or_url,
+                expected_state=expected_state,
+                allow_bare_code=allow_bare_code,
+            )
+
         form = {
             "grant_type": "authorization_code",
             "client_id": cfg.client_id,
             "client_secret": cfg.client_secret,
             "code": code,
-            "redirect_uri": cfg.redirect_uri,
+            "redirect_uri": validated_redirect_uri,
+            "code_verifier": pkce_verifier,
         }
-        if cfg.pkce_verifier:
-            form["code_verifier"] = cfg.pkce_verifier
 
         token_data = self._post_form_json("/oauth/token", form)
         access_token = str(token_data.get("access_token") or "").strip()

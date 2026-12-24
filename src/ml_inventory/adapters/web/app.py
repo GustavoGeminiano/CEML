@@ -35,6 +35,7 @@ from ml_inventory.adapters.mercadolivre import (
     MercadoLivreClient,
     MercadoLivreConfigStore,
     MercadoLivreSyncService,
+    validate_redirect_uri,
 )
 from ml_inventory.adapters.mercadolivre.client import HttpTransport
 from ml_inventory.adapters.mercadolivre.catalog import CatalogResult, fetch_catalog
@@ -93,6 +94,17 @@ from ml_inventory.domain.normalization import (
     format_color_label,
     parse_portuguese_datetime_sao_paulo,
 )
+
+MAX_BACKUP_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _format_upload_limit(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024 and num_bytes % (1024 * 1024) == 0:
+        return f"{num_bytes // (1024 * 1024)} MB"
+    if num_bytes >= 1024 and num_bytes % 1024 == 0:
+        return f"{num_bytes // 1024} KB"
+    return f"{num_bytes} bytes"
+
 
 _MOV_LABELS = {
     TipoMovimentacao.ABERTURA.value: "Abertura",
@@ -363,7 +375,11 @@ def create_app(
                         async with write_lock:
                             try:
                                 await run_in_threadpool(sync_svc.sync_all)
-                            except (InventoryError, OSError, ValueError) as exc:
+                            except OSError:
+                                logging.getLogger("ml_inventory.launcher").warning(
+                                    "Credenciais do Mercado Livre indisponíveis durante a sincronização automática."
+                                )
+                            except (InventoryError, ValueError) as exc:
                                 logging.getLogger("ml_inventory.launcher").warning(
                                     "Falha na sincronização automática do Mercado Livre: %s", exc
                                 )
@@ -437,12 +453,17 @@ def create_app(
             if request.headers.get("sec-fetch-site") == "cross-site" or (
                 origin and origin != str(request.base_url).rstrip("/")
             ):
-                return HTMLResponse("Abra o CEFML e tente novamente.", status_code=403)
-            async with write_lock:
-                return await call_next(request)
-        response = await call_next(request)
-        if request.url.path.startswith("/static/"):
-            response.headers["Cache-Control"] = "no-cache"
+                response = HTMLResponse("Abra o CEFML e tente novamente.", status_code=403)
+            else:
+                async with write_lock:
+                    response = await call_next(request)
+        else:
+            response = await call_next(request)
+            if request.url.path.startswith("/static/"):
+                response.headers["Cache-Control"] = "no-cache"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
 
     static_dir = resource_dir / "static"
@@ -504,6 +525,41 @@ def create_app(
             "has_multiple_counts": any(bool(s.get("has_multiple_counts")) for s in pending),
         }
 
+    _ml_credentials_unavailable_msg = (
+        "Não foi possível acessar as credenciais do Mercado Livre neste ambiente "
+        "(arquivo indisponível ou falha na proteção DPAPI). "
+        "As funções locais continuam disponíveis e o arquivo de configuração não foi alterado."
+    )
+
+    def _safe_ml_public_status(store: MercadoLivreConfigStore) -> tuple[dict[str, Any], str | None]:
+        try:
+            return store.get_public_status(), None
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning(
+                "Credenciais do Mercado Livre indisponíveis ao montar contexto web."
+            )
+            return (
+                {
+                    "configured": False,
+                    "connected": False,
+                    "has_client_secret": False,
+                    "client_id_masked": None,
+                    "client_id": "",
+                    "redirect_uri": "",
+                    "seller_id": None,
+                    "seller_nickname": None,
+                    "auto_sync_enabled": False,
+                    "sync_interval_minutes": 30,
+                    "sync_lookback_days": 14,
+                    "last_sync_at": None,
+                    "last_sync_status": None,
+                    "last_sync_summary": None,
+                    "last_sync_error": None,
+                    "credentials_unavailable": True,
+                },
+                _ml_credentials_unavailable_msg,
+            )
+
     def _base_ctx(
         request: Request,
         inv: InventoryService,
@@ -518,7 +574,11 @@ def create_app(
         pend_summary = ImportService(db_path_obj).get_open_pendencias_summary()
         open_count = int(pend_summary["actionable_badge_count"])
         ml_store, _, _ = _ml_services()
-        ml_status = ml_store.get_public_status()
+        ml_status, ml_warn = _safe_ml_public_status(ml_store)
+        resolved_error = error_msg or request.query_params.get("err")
+        resolved_warn = warn_msg or request.query_params.get("warn")
+        if ml_warn and ml_warn != resolved_error:
+            resolved_warn = f"{resolved_warn} {ml_warn}" if resolved_warn else ml_warn
         return {
             "request": request,
             "active_nav": active_nav,
@@ -534,8 +594,8 @@ def create_app(
             "ml_connected": bool(ml_status.get("connected")),
             "now_local": _now_local_input(),
             "ok_msg": ok_msg or request.query_params.get("ok"),
-            "warn_msg": warn_msg or request.query_params.get("warn"),
-            "error_msg": error_msg or request.query_params.get("err"),
+            "warn_msg": resolved_warn,
+            "error_msg": resolved_error,
         }
 
     @app.exception_handler(RequestValidationError)
@@ -1404,9 +1464,14 @@ def create_app(
     ) -> HTMLResponse:
         inv, imp, _ = _services()
         try:
-            content = arquivo.file.read()
+            content = arquivo.file.read(MAX_FILE_BYTES + 1)
             if not content:
                 raise ValidationError("Selecione um arquivo .xlsx válido para enviar.")
+            if len(content) > MAX_FILE_BYTES:
+                raise ValidationError(
+                    f"A planilha enviada excede o limite máximo de {_format_upload_limit(MAX_FILE_BYTES)}. "
+                    "Nenhum dado foi alterado."
+                )
             ref_dt: datetime | None = None
             if referencia_em.strip():
                 ref_dt = _parse_form_datetime(referencia_em, field_label="Data de referência")
@@ -3243,14 +3308,19 @@ def create_app(
     @app.post("/cadastros/api/buscar", response_class=HTMLResponse)
     def catalogo_api_buscar(request: Request) -> HTMLResponse:
         store, client, _ = _ml_services()
-        state = store.load()
+        try:
+            state = store.load()
+        except OSError:
+            return _render_catalogo_api(request, error_msg=_ml_credentials_unavailable_msg, status_code=400)
         if not state.connected:
             return _render_catalogo_api(request, error_msg="Conecte sua conta do Mercado Livre.", status_code=400)
         try:
             catalog = fetch_catalog(client)
             if catalog.seller_id != state.seller_id:
                 raise ValidationError("A conta do catálogo é diferente da conta conectada. Reconecte o Mercado Livre.")
-        except (InventoryError, ValueError, OSError) as exc:
+        except OSError:
+            return _render_catalogo_api(request, error_msg=_ml_credentials_unavailable_msg, status_code=400)
+        except (InventoryError, ValueError) as exc:
             return _render_catalogo_api(request, error_msg=str(exc), status_code=400)
         return _render_catalogo_api(request, catalog=catalog, token=catalog_previews.put(catalog))
 
@@ -3259,7 +3329,10 @@ def create_app(
         request: Request, token: str = Form(...), selecao: str = Form(...),
     ) -> Response:
         store, _, _ = _ml_services()
-        state = store.load()
+        try:
+            state = store.load()
+        except OSError:
+            return _render_catalogo_api(request, error_msg=_ml_credentials_unavailable_msg, status_code=400)
         catalog = catalog_previews.get(token)
         if not state.connected or catalog is None or catalog.seller_id != state.seller_id:
             return _render_catalogo_api(
@@ -3572,7 +3645,14 @@ def create_app(
     ) -> Response:
         _, _, bak = _services()
         try:
-            content = arquivo.file.read()
+            content = arquivo.file.read(MAX_BACKUP_UPLOAD_BYTES + 1)
+            if not content:
+                raise ValidationError("Arquivo de backup enviado está vazio.")
+            if len(content) > MAX_BACKUP_UPLOAD_BYTES:
+                raise ValidationError(
+                    f"O arquivo de backup enviado excede o limite máximo de {_format_upload_limit(MAX_BACKUP_UPLOAD_BYTES)}. "
+                    "Nenhum dado foi alterado."
+                )
             res = bak.restore_from_uploaded_bytes(content)
             safety_note = (
                 f" Backup de segurança salvo em {res.pre_restore_backup.name}."
@@ -3632,10 +3712,7 @@ def create_app(
             ruri = redirect_uri.strip()
             if not cid:
                 raise ValidationError("Informe o App ID (Client ID) do aplicativo no Mercado Livre.")
-            if not ruri.startswith("https://"):
-                raise ValidationError(
-                    "A URL de redirecionamento precisa começar com https:// (exigência do Mercado Livre)."
-                )
+            ruri = validate_redirect_uri(ruri)
             cur = store.load()
             secret_to_save = client_secret.strip() or cur.client_secret
             if not secret_to_save:
@@ -3654,7 +3731,13 @@ def create_app(
                 "/integracoes/mercadolivre",
                 ok="Configurações da conta do Mercado Livre salvas com segurança.",
             )
-        except (InventoryError, OSError, ValueError) as exc:
+        except OSError:
+            return _render_integracao_ml(
+                request,
+                error_msg=_ml_credentials_unavailable_msg,
+                status_code=400,
+            )
+        except (InventoryError, ValueError) as exc:
             return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
 
     @app.post("/integracoes/mercadolivre/iniciar")
@@ -3666,6 +3749,12 @@ def create_app(
                 request,
                 auth_url=auth_url,
                 ok_msg="Link de autorização gerado. Abra a página do Mercado Livre, autorize e cole o retorno abaixo.",
+            )
+        except OSError:
+            return _render_integracao_ml(
+                request,
+                error_msg=_ml_credentials_unavailable_msg,
+                status_code=400,
             )
         except (InventoryError, ValueError) as exc:
             return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
@@ -3679,17 +3768,49 @@ def create_app(
         error_description: str = "",
     ) -> Response:
         _, client, _ = _ml_services()
-        if error:
+        errors = request.query_params.getlist("error")
+        if any(e.strip() for e in errors):
+            err_val = next(e.strip() for e in errors if e.strip())
             return _render_integracao_ml(
                 request,
-                error_msg=f"Autorização cancelada ou recusada: {error_description or error}",
+                error_msg=f"Autorização cancelada ou recusada: {error_description or err_val}",
+                status_code=400,
+            )
+        states = request.query_params.getlist("state")
+        if len(states) != 1 or not states[0].strip():
+            return _render_integracao_ml(
+                request,
+                error_msg=(
+                    "Parâmetro de segurança (state) ausente, vazio ou duplicado no retorno do Mercado Livre. "
+                    "Gere um novo link de autorização e tente novamente."
+                ),
+                status_code=400,
+            )
+        codes = request.query_params.getlist("code")
+        if len(codes) != 1 or not codes[0].strip():
+            return _render_integracao_ml(
+                request,
+                error_msg=(
+                    "Parâmetro de autorização (code) ausente, vazio ou duplicado no retorno do Mercado Livre. "
+                    "Gere um novo link de autorização e tente novamente."
+                ),
                 status_code=400,
             )
         try:
-            ml_state = client.exchange_code(code, state_param=state or None)
+            ml_state = client.exchange_code(
+                codes[0],
+                state_param=states[0],
+                allow_bare_code=False,
+            )
             return _redirect_with_msg(
                 "/integracoes/mercadolivre",
                 ok=f"Conta {ml_state.seller_nickname} conectada com sucesso!",
+            )
+        except OSError:
+            return _render_integracao_ml(
+                request,
+                error_msg=_ml_credentials_unavailable_msg,
+                status_code=400,
             )
         except (InventoryError, ValueError) as exc:
             return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
@@ -3701,10 +3822,16 @@ def create_app(
     ) -> Response:
         _, client, _ = _ml_services()
         try:
-            ml_state = client.exchange_code(codigo_ou_url)
+            ml_state = client.exchange_code(codigo_ou_url, allow_bare_code=True)
             return _redirect_with_msg(
                 "/integracoes/mercadolivre",
                 ok=f"Conta {ml_state.seller_nickname} conectada com sucesso! Agora você já pode sincronizar.",
+            )
+        except OSError:
+            return _render_integracao_ml(
+                request,
+                error_msg=_ml_credentials_unavailable_msg,
+                status_code=400,
             )
         except (InventoryError, ValueError) as exc:
             return _render_integracao_ml(request, error_msg=str(exc), status_code=400)
@@ -3735,6 +3862,8 @@ def create_app(
                 safe_redirect,
                 ok=f"Sincronização concluída: {res.summary}",
             )
+        except OSError:
+            return _redirect_with_msg(safe_redirect, err=_ml_credentials_unavailable_msg)
         except (MercadoLivreAPIError, InventoryError, ValueError) as exc:
             try:
                 store.update(last_sync_status="erro", last_sync_error=str(exc))
@@ -3745,7 +3874,14 @@ def create_app(
     @app.post("/integracoes/mercadolivre/desconectar")
     def integracao_ml_desconectar(request: Request) -> Response:
         store, _, _ = _ml_services()
-        store.disconnect(clear_app_credentials=False)
+        try:
+            store.disconnect(clear_app_credentials=False)
+        except OSError:
+            return _render_integracao_ml(
+                request,
+                error_msg=_ml_credentials_unavailable_msg,
+                status_code=400,
+            )
         return _redirect_with_msg(
             "/integracoes/mercadolivre",
             ok="Conta do Mercado Livre desconectada.",

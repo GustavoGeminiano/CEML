@@ -94,7 +94,7 @@ uv sync --extra build
 .venv\Scripts\pyinstaller.exe --noconfirm ControleEstoqueML.spec
 ```
 
-Abra `dist\ControleEstoqueML.exe`. O aplicativo abre no navegador sem uma janela de terminal. O GitHub Actions também publica o executável após rodar os testes no Windows. [Guia do piloto no Windows](./GUIA_PILOTO_WINDOWS.md)
+Abra `dist\ControleEstoqueML.exe`. O aplicativo abre no navegador sem uma janela de terminal. O GitHub Actions também publica o executável após rodar os testes no Windows, com suporte opcional a assinatura Authenticode para releases. [Guia do piloto no Windows](./GUIA_PILOTO_WINDOWS.md) · [Assinatura Authenticode e diagnóstico de bloqueio no Windows](./docs/ASSINATURA_E_DIAGNOSTICO_WINDOWS.md)
 
 Os dados ficam em `%LOCALAPPDATA%\ControleEstoqueML`. Se clicar no executável novamente, ele abre o aplicativo no navegador usando a instância que já está rodando. Na tela **Backup**, você pode configurar uma segunda pasta, por exemplo no OneDrive ou no Google Drive, e criar ou restaurar cópias.
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 import hashlib
+import http.client
 import io
 import json
 import sys
 import threading
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -221,7 +223,7 @@ def test_download_and_verify_exe_validation_and_cleanup(tmp_path: Path) -> None:
         cannot_apply_reason=None,
         exe_download_url="https://github.com/GustavoGeminiano/CEML/releases/download/v1.0.1/ControleEstoqueML.exe",
         exe_size_bytes=len(valid_bytes),
-        sha256_download_url="https://objects.githubusercontent.com/abc/ControleEstoqueML.exe.sha256",
+        sha256_download_url="https://github.com/GustavoGeminiano/CEML/releases/download/v1.0.1/ControleEstoqueML.exe.sha256",
         checked_at="2026-12-15T12:00:00-03:00",
     )
 
@@ -506,3 +508,340 @@ def test_encerrar_route_and_spec_hardening(tmp_path: Path) -> None:
     )
     assert "upx=False" in spec_text
     assert "VSVersionInfo" in spec_text
+
+
+class _OfflineRedirectMockHandler(urllib.request.BaseHandler):
+    """Serve scripted HTTP responses and 302 redirects completely offline."""
+
+    handler_order = 100
+
+    def __init__(self, routes: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
+        self._routes = routes
+        self.requested_urls: list[str] = []
+
+    def https_open(self, req: urllib.request.Request):  # noqa: ANN201
+        url = req.full_url
+        self.requested_urls.append(url)
+        entry = self._routes.get(url)
+        if entry is None:
+            raise urllib.error.HTTPError(url, 404, "Not Found", http.client.HTTPMessage(), None)
+        status, raw_headers, body = entry
+        msg = http.client.HTTPMessage()
+        for key, value in raw_headers.items():
+            msg[key] = value
+        resp = urllib.response.addinfourl(io.BytesIO(body), msg, url, code=status)
+        if 300 <= status < 400:
+            # Delegate redirect handling to OpenerDirector -> _RestrictedRedirectHandler
+            return self.parent.error("https", req, resp, status, "Found", msg)
+        return resp
+
+    def http_open(self, req: urllib.request.Request):  # noqa: ANN201
+        raise AssertionError(f"Unexpected plain HTTP request in offline test: {req.full_url}")
+
+
+def _build_offline_opener(mock_handler: _OfflineRedirectMockHandler) -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(mock_handler)
+    opener.add_handler(updater._RestrictedRedirectHandler(updater.ALLOWED_DOWNLOAD_HOSTS))
+    return opener
+
+
+def test_asset_provenance_validation_in_check_and_download(tmp_path: Path) -> None:
+    api_url = "https://api.github.com/repos/GustavoGeminiano/CEML/releases/latest"
+    valid_exe_url = (
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe"
+    )
+    valid_sha_url = (
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe.sha256"
+    )
+
+    def _release_payload(assets: list[dict[str, object]], *, tag_name: str = "v1.2.0") -> bytes:
+        return json.dumps(
+            {
+                "tag_name": tag_name,
+                "name": f"CEML {tag_name}",
+                "body": "Notas",
+                "draft": False,
+                "prerelease": False,
+                "assets": assets,
+            }
+        ).encode("utf-8")
+
+    # Repo case-insensitivity and explicit :443 stay compatible with official GitHub URLs
+    compat_payload = _release_payload(
+        [
+            {
+                "name": "ControleEstoqueML.exe",
+                "browser_download_url": (
+                    "https://github.com:443/gustavogeminiano/ceml/releases/download/v1.2.0/ControleEstoqueML.exe"
+                ),
+                "size": 128,
+            },
+            {
+                "name": "ControleEstoqueML.exe.sha256",
+                "browser_download_url": valid_sha_url,
+                "size": 90,
+            },
+        ]
+    )
+    compat_res = updater.check_for_update("1.0.0", opener=_FakeOpener({api_url: compat_payload}))
+    assert compat_res.has_windows_assets is True
+
+    # Build-metadata tag with '+' accepts literal '+' or RFC 3986 '%2B'
+    for encoded_tag in ("v1.2.0+build.1", "v1.2.0%2Bbuild.1"):
+        plus_payload = _release_payload(
+            [
+                {
+                    "name": "ControleEstoqueML.exe",
+                    "browser_download_url": (
+                        f"https://github.com/GustavoGeminiano/CEML/releases/download/{encoded_tag}/ControleEstoqueML.exe"
+                    ),
+                    "size": 128,
+                },
+                {
+                    "name": "ControleEstoqueML.exe.sha256",
+                    "browser_download_url": (
+                        f"https://github.com/GustavoGeminiano/CEML/releases/download/{encoded_tag}/ControleEstoqueML.exe.sha256"
+                    ),
+                    "size": 90,
+                },
+            ],
+            tag_name="v1.2.0+build.1",
+        )
+        plus_res = updater.check_for_update("1.0.0", opener=_FakeOpener({api_url: plus_payload}))
+        assert plus_res.has_windows_assets is True
+
+    # Invalid initial URLs rejected for both assets
+    bad_exe_urls = [
+        "http://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://objects.githubusercontent.com/abc/ControleEstoqueML.exe",
+        "https://release-assets.githubusercontent.com/abc/ControleEstoqueML.exe",
+        "https://evil.githubusercontent.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://raw.githubusercontent.com/GustavoGeminiano/CEML/main/ControleEstoqueML.exe",
+        "https://github.com/OtherOwner/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/OtherRepo/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.1.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/Other.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe.sha256",
+        "https://user:pass@github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://user@github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://@github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com:8443/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com:80/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com:/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com:0443/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com:abc/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com./GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases//download/v1.2.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe/",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/../v1.1.0/ControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/..%2FControleEstoqueML.exe",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe;v=2",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe?raw=1",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe#frag",
+        "https://evil.com\\@github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        " https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+    ]
+
+    target = tmp_path / "ControleEstoqueML.exe"
+    target.write_bytes(b"MZold")
+    base_check = updater.UpdateCheckResult(
+        current_version="1.0.0",
+        latest_version="1.2.0",
+        tag_name="v1.2.0",
+        release_name="v1.2.0",
+        release_notes="",
+        published_at=None,
+        html_url="",
+        update_available=True,
+        can_apply_automatically=True,
+        cannot_apply_reason=None,
+        exe_download_url=valid_exe_url,
+        exe_size_bytes=512,
+        sha256_download_url=valid_sha_url,
+        checked_at="2026-12-15T12:00:00-03:00",
+    )
+
+    for bad_url in bad_exe_urls:
+        # Rejected by check_for_update
+        payload = _release_payload(
+            [
+                {"name": "ControleEstoqueML.exe", "browser_download_url": bad_url, "size": 512},
+                {"name": "ControleEstoqueML.exe.sha256", "browser_download_url": valid_sha_url, "size": 90},
+            ]
+        )
+        with pytest.raises(updater.UpdateError):
+            updater.check_for_update("1.0.0", opener=_FakeOpener({api_url: payload}))
+
+        # Rejected by download_and_verify_exe before ANY HTTP request
+        opener = _FakeOpener({})
+        with pytest.raises(updater.UpdateError):
+            updater.download_and_verify_exe(
+                replace(base_check, exe_download_url=bad_url),
+                target_exe=target,
+                min_size_bytes=128,
+                opener=opener,
+            )
+        assert opener.requested_urls == [], f"Unexpected request for {bad_url}"
+
+    # Invalid sha256 URL rejected before fetching either asset
+    for bad_sha_url in (
+        "https://objects.githubusercontent.com/abc/ControleEstoqueML.exe.sha256",
+        "https://release-assets.githubusercontent.com/abc/ControleEstoqueML.exe.sha256",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.1.0/ControleEstoqueML.exe.sha256",
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "https://user:pass@github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe.sha256",
+    ):
+        opener = _FakeOpener({})
+        with pytest.raises(updater.UpdateError):
+            updater.download_and_verify_exe(
+                replace(base_check, sha256_download_url=bad_sha_url),
+                target_exe=target,
+                min_size_bytes=128,
+                opener=opener,
+            )
+        assert opener.requested_urls == []
+
+    # Duplicate matching asset names rejected
+    dup_payload = _release_payload(
+        [
+            {"name": "ControleEstoqueML.exe", "browser_download_url": valid_exe_url, "size": 512},
+            {"name": "ControleEstoqueML.exe", "browser_download_url": valid_exe_url, "size": 512},
+            {"name": "ControleEstoqueML.exe.sha256", "browser_download_url": valid_sha_url, "size": 90},
+        ]
+    )
+    with pytest.raises(updater.UpdateError, match="duplicado"):
+        updater.check_for_update("1.0.0", opener=_FakeOpener({api_url: dup_payload}))
+
+    # Asset name with surrounding whitespace is NOT treated as exact match
+    padded_payload = _release_payload(
+        [
+            {"name": " ControleEstoqueML.exe ", "browser_download_url": valid_exe_url, "size": 512},
+            {"name": "ControleEstoqueML.exe.sha256", "browser_download_url": valid_sha_url, "size": 90},
+        ]
+    )
+    padded_res = updater.check_for_update("1.0.0", opener=_FakeOpener({api_url: padded_payload}))
+    assert padded_res.exe_download_url is None
+    assert padded_res.has_windows_assets is False
+
+    # Ambiguous repo names and malformed tags rejected
+    for bad_repo in ("../evil", "owner/..", "owner/.", "owner/repo\n"):
+        with pytest.raises(updater.UpdateError):
+            updater.check_for_update("1.0.0", repo=bad_repo, opener=_FakeOpener({}))
+
+    for bad_tag in (" v1.2.0 ", "v1.2.0/../v1.0.0", "v1.2.0?x=1", "v1.2.0\nv1"):
+        opener = _FakeOpener({})
+        with pytest.raises(updater.UpdateError):
+            updater.download_and_verify_exe(
+                replace(base_check, tag_name=bad_tag),
+                target_exe=target,
+                min_size_bytes=128,
+                opener=opener,
+            )
+        assert opener.requested_urls == []
+
+
+def test_redirect_handler_exact_github_hosts_and_offline_flow(tmp_path: Path) -> None:
+    handler = updater._RestrictedRedirectHandler(updater.ALLOWED_DOWNLOAD_HOSTS)
+    origin_url = (
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe"
+    )
+    req = urllib.request.Request(origin_url)
+
+    # Allowed official GitHub hosts over HTTPS (with presigned query strings)
+    allowed_targets = [
+        "https://objects.githubusercontent.com/github-production-release-asset-1/2?sp=r&sig=abc",
+        "https://release-assets.githubusercontent.com/github-production-release-asset-1/2?jwt=xyz",
+        "https://github.com:443/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+        "/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe",
+    ]
+    for target_url in allowed_targets:
+        redirected = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", http.client.HTTPMessage(), target_url
+        )
+        assert redirected is not None
+        assert redirected.full_url.startswith("https://")
+
+    # Rejected redirects (including removed *.githubusercontent.com wildcard)
+    blocked_targets = [
+        "https://evil.githubusercontent.com/payload.exe",
+        "https://raw.githubusercontent.com/GustavoGeminiano/CEML/main/ControleEstoqueML.exe",
+        "https://gist.githubusercontent.com/user/id/raw/ControleEstoqueML.exe",
+        "http://objects.githubusercontent.com/github-production-release-asset-1/2",
+        "https://objects.githubusercontent.com:8443/github-production-release-asset-1/2",
+        "https://objects.githubusercontent.com:/github-production-release-asset-1/2",
+        "https://user:pass@objects.githubusercontent.com/github-production-release-asset-1/2",
+        "https://@release-assets.githubusercontent.com/github-production-release-asset-1/2",
+        "https://evil.example.com/ControleEstoqueML.exe",
+        "//evil.githubusercontent.com/payload.exe",
+        "https://objects.githubusercontent.com\\@evil.example.com/payload.exe",
+        "https://objects.githubusercontent.com/a\r\nX-Injected: 1",
+    ]
+    for bad_target in blocked_targets:
+        with pytest.raises(updater.UpdateError):
+            handler.redirect_request(
+                req, io.BytesIO(b""), 302, "Found", http.client.HTTPMessage(), bad_target
+            )
+
+    # Full offline download_and_verify_exe through 302 redirects to both official CDN hosts
+    exe_bytes = b"MZ" + (b"\x90" * 510)
+    exe_sha = hashlib.sha256(exe_bytes).hexdigest()
+    sha_bytes = f"{exe_sha}  ControleEstoqueML.exe\n".encode("utf-8")
+
+    sha_initial = (
+        "https://github.com/GustavoGeminiano/CEML/releases/download/v1.2.0/ControleEstoqueML.exe.sha256"
+    )
+    sha_cdn = "https://objects.githubusercontent.com/github-production-release-asset-99/1?sp=r&sig=ok"
+    exe_cdn = "https://release-assets.githubusercontent.com/github-production-release-asset-99/2?jwt=ok"
+
+    mock_handler = _OfflineRedirectMockHandler(
+        {
+            sha_initial: (302, {"Location": sha_cdn}, b""),
+            sha_cdn: (200, {}, sha_bytes),
+            origin_url: (302, {"Location": exe_cdn}, b""),
+            exe_cdn: (200, {}, exe_bytes),
+        }
+    )
+    offline_opener = _build_offline_opener(mock_handler)
+
+    target_exe = tmp_path / "ControleEstoqueML.exe"
+    target_exe.write_bytes(b"MZold")
+    check = updater.UpdateCheckResult(
+        current_version="1.0.0",
+        latest_version="1.2.0",
+        tag_name="v1.2.0",
+        release_name="v1.2.0",
+        release_notes="",
+        published_at=None,
+        html_url="",
+        update_available=True,
+        can_apply_automatically=True,
+        cannot_apply_reason=None,
+        exe_download_url=origin_url,
+        exe_size_bytes=len(exe_bytes),
+        sha256_download_url=sha_initial,
+        checked_at="2026-12-15T12:00:00-03:00",
+    )
+
+    downloaded = updater.download_and_verify_exe(
+        check, target_exe=target_exe, min_size_bytes=128, opener=offline_opener
+    )
+    assert downloaded.read_bytes() == exe_bytes
+    assert mock_handler.requested_urls == [sha_initial, sha_cdn, origin_url, exe_cdn]
+    downloaded.unlink()
+
+    # Offline redirect to disallowed wildcard subdomain fails cleanly and leaves no .new file
+    blocked_handler = _OfflineRedirectMockHandler(
+        {
+            sha_initial: (302, {"Location": sha_cdn}, b""),
+            sha_cdn: (200, {}, sha_bytes),
+            origin_url: (302, {"Location": "https://raw.githubusercontent.com/attacker/repo/main/x.exe"}, b""),
+        }
+    )
+    blocked_opener = _build_offline_opener(blocked_handler)
+    with pytest.raises(updater.UpdateError, match="Host"):
+        updater.download_and_verify_exe(
+            check, target_exe=target_exe, min_size_bytes=128, opener=blocked_opener
+        )
+    assert not target_exe.with_name("ControleEstoqueML.exe.new").exists()
+    assert blocked_handler.requested_urls == [sha_initial, sha_cdn, origin_url]

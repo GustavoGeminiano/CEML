@@ -6,6 +6,7 @@ from ml_inventory.adapters.mercadolivre.client import (
     build_authorization_url,
     extract_code_from_input,
     generate_pkce_pair,
+    validate_redirect_uri,
 )
 from ml_inventory.adapters.mercadolivre.credentials import (
     MercadoLivreConfigStore,
@@ -26,4 +27,5 @@ __all__ = [
     "build_authorization_url",
     "extract_code_from_input",
     "generate_pkce_pair",
+    "validate_redirect_uri",
 ]

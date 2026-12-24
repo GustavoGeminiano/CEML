@@ -109,3 +109,11 @@ No topo da tela, o botão **`☰ Menu`** abre todas as opções de forma organiz
 - **Exportar listas (.xlsx)** na barra inicial gera uma planilha com o estoque em casa, pedidos reservados, devoluções em trânsito e remessas em aberto.
 - **Lançamentos** (no menu `☰`) permite registrar entrada de compra de fornecedor, retirada de peça do Full para casa e devolução física (**Chegou certo** ou **Chegou com avaria**).
 - **Estorno** (no menu `☰`) corrige algum lançamento feito por engano mantendo todo o histórico registrado.
+
+---
+
+## 6. Se o Windows bloquear o `ControleEstoqueML.exe`
+
+Executáveis novos sem assinatura Authenticode podem acionar avisos do SmartScreen ou falsos positivos do antivírus. **Não desative** o Microsoft Defender nem o SmartScreen e **não execute** arquivos cujo hash `SHA-256` divirja da release oficial.
+
+Consulte o guia completo para verificar o hash e a assinatura, coletar diagnóstico e submeter um eventual falso positivo à Microsoft (além de como configurar a assinatura Authenticode opcional nas releases): [Assinatura Authenticode e diagnóstico de bloqueio no Windows](./docs/ASSINATURA_E_DIAGNOSTICO_WINDOWS.md).
