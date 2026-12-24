@@ -58,7 +58,7 @@ from ml_inventory.adapters.web.view_helpers import (
 from ml_inventory.application.batch_status import latest_batch_status
 from ml_inventory.application.backups import BackupService
 from ml_inventory.application.catalog_setup import CatalogGroup, CatalogSetupService
-from ml_inventory.application import finance, personal_finance
+from ml_inventory.application import finance, ml_finance, personal_finance
 from ml_inventory.application.finance_balance import balance as finance_balance_calc
 from ml_inventory.application.imports import IdenticalReportError, ImportService
 from ml_inventory.application.replenishment import (
@@ -748,21 +748,129 @@ def create_app(
         "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
         "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
     )
+    _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    _MAX_FINANCE_PERIOD_DAYS = 366
+
+    def _parse_finance_iso_date(raw: str, label: str) -> date:
+        if not _ISO_DATE_RE.fullmatch(raw):
+            raise ValueError(f"Informe a data {label} no formato AAAA-MM-DD.")
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            raise ValueError(f"Informe uma data {label} válida.") from None
 
     @app.get("/financeiro", response_class=HTMLResponse)
-    def financeiro(request: Request, month: str | None = None):
+    def financeiro(
+        request: Request,
+        month: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ):
         today = datetime.now(SAO_PAULO_TZ).date()
-        month = month or today.strftime("%Y-%m")
+        start_raw = (start or "").strip()
+        end_raw = (end or "").strip()
+        period_mode = bool(start_raw or end_raw)
         ctx = _base_ctx(request, InventoryService(db_path_obj), active_nav="financeiro", page_title="Financeiro")
+
+        if period_mode:
+            try:
+                if not start_raw or not end_raw:
+                    raise ValueError("Informe as datas inicial (De) e final (Até).")
+                start_date = _parse_finance_iso_date(start_raw, "inicial")
+                end_date = _parse_finance_iso_date(end_raw, "final")
+                if start_date > end_date:
+                    raise ValueError("A data inicial deve ser igual ou anterior à data final.")
+                period_days = (end_date - start_date).days + 1
+                if period_days > _MAX_FINANCE_PERIOD_DAYS:
+                    raise ValueError("O período máximo permitido é de 366 dias.")
+                with closing(connect_sqlite(db_path_obj)) as conn:
+                    period_data = finance.period_page(conn, start_date, end_date)
+            except (ValueError, OverflowError) as exc:
+                ctx.update(
+                    error_title="Período inválido",
+                    error_message=str(exc) or "Escolha um intervalo de datas válido.",
+                    back_url="/financeiro",
+                )
+                return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
+
+            ctx.update(period_data)
+            ctx.setdefault("kinds", finance.KINDS)
+            raw_anchor_month = str(ctx.get("month") or "")
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}", raw_anchor_month):
+                anchor_month = raw_anchor_month
+                selected_year = int(anchor_month[:4])
+                selected_month = int(anchor_month[5:7])
+            else:
+                selected_year = end_date.year
+                selected_month = end_date.month
+                anchor_month = f"{selected_year:04d}-{selected_month:02d}"
+            if not 1 <= selected_month <= 12:
+                selected_year = end_date.year
+                selected_month = end_date.month
+                anchor_month = f"{selected_year:04d}-{selected_month:02d}"
+
+            period_label = (
+                start_date.strftime("%d/%m/%Y")
+                if start_date == end_date
+                else f"{start_date.strftime('%d/%m/%Y')} a {end_date.strftime('%d/%m/%Y')}"
+            )
+            prev_start = start_date - timedelta(days=period_days)
+            prev_end = start_date - timedelta(days=1)
+            prev_fallback_label = (
+                prev_start.strftime("%d/%m/%Y")
+                if prev_start == prev_end
+                else f"{prev_start.strftime('%d/%m/%Y')} a {prev_end.strftime('%d/%m/%Y')}"
+            )
+            ctx.setdefault("previous_month", prev_fallback_label)
+            ctx.update(
+                period_mode=True,
+                month=anchor_month,
+                period_start=start_date.isoformat(),
+                period_end=end_date.isoformat(),
+                period_days=period_days,
+                period_label=period_label,
+                prev_period_start=prev_start.isoformat(),
+                prev_period_end=prev_end.isoformat(),
+                today=today.isoformat(),
+                token=secrets.token_hex(12),
+                selected_year=selected_year,
+                selected_month=selected_month,
+                selected_month_name=_PT_MONTH_NAMES[selected_month - 1],
+            )
+            return templates.TemplateResponse(request, "financeiro.html", ctx)
+
+        month = month or today.strftime("%Y-%m")
         try:
             with closing(connect_sqlite(db_path_obj)) as conn, transaction(conn):
                 ctx.update(finance.page(conn, month))
+                if ml_finance.api_finance_available(conn):
+                    charges = ml_finance.charges_summary(conn, month)
+                    ctx["ml_charges"] = charges
+                    ctx["ml_charges_total"] = sum(
+                        c["centavos"] for c in charges if c["categoria"] not in ("parcelamento", "juros")
+                    )
         except (ValueError, OverflowError):
             ctx.update(error_title="Competência inválida", error_message="Escolha um mês válido.", back_url="/financeiro")
             return templates.TemplateResponse(request, "erro.html", ctx, status_code=400)
         selected_year = int(month[:4])
         selected_month = int(month[5:7])
+        default_start = date(selected_year, selected_month, 1)
+        last_of_month = (
+            date(selected_year, 12, 31)
+            if selected_month == 12
+            else date(selected_year, selected_month + 1, 1) - timedelta(days=1)
+        )
+        default_end = (
+            min(today, last_of_month)
+            if (selected_year, selected_month) == (today.year, today.month)
+            else last_of_month
+        )
         ctx.update(
+            period_mode=False,
+            period_start=default_start.isoformat(),
+            period_end=default_end.isoformat(),
+            period_days=None,
+            period_label="",
             today=today.isoformat(),
             token=secrets.token_hex(12),
             selected_year=selected_year,
@@ -3848,7 +3956,7 @@ def create_app(
             else "/integracoes/mercadolivre"
         )
         try:
-            res = sync_svc.sync_all()
+            res = sync_svc.sync_all(force_finance=True)
             if res.skipped_sales_no_abertura:
                 return _redirect_with_msg(safe_redirect, warn=res.summary)
             if res.status == "parcial":

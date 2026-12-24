@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ml_inventory.adapters.mercadolivre.billing import iter_period_charges, recent_period_keys
 from ml_inventory.adapters.mercadolivre.catalog import fetch_item_details
 from ml_inventory.adapters.mercadolivre.client import (
     MercadoLivreAPIError,
@@ -16,6 +17,8 @@ from ml_inventory.adapters.mercadolivre.client import (
 )
 from ml_inventory.adapters.mercadolivre.credentials import MercadoLivreConfigStore
 from ml_inventory.adapters.spreadsheets.xlsx_reports import parse_brl_cents
+from ml_inventory.adapters.sqlite.connection import connect_sqlite, transaction
+from ml_inventory.application import ml_finance
 from ml_inventory.application.imports import ImportService
 from ml_inventory.application.services import InventoryService
 from ml_inventory.domain.enums import (
@@ -80,6 +83,8 @@ class MercadoLivreSyncResult:
     vendas_pending: int = 0
     skipped_sales_no_abertura: bool = False
     errors: tuple[str, ...] = ()
+    cobrancas_novas: int = 0
+    financeiro_atualizado: bool = False
 
 
 def _extract_item_sku(payload: dict[str, Any]) -> str | None:
@@ -317,7 +322,9 @@ class MercadoLivreSyncService:
         self.inventory = InventoryService(self.db_path)
         self.imports = ImportService(self.db_path)
 
-    def sync_all(self, *, lookback_days: int | None = None) -> MercadoLivreSyncResult:
+    def sync_all(
+        self, *, lookback_days: int | None = None, force_finance: bool = False
+    ) -> MercadoLivreSyncResult:
         """Fetch official Full stock + recent sales from ML API and import atomically."""
         state = self.store.load()
         if not state.connected:
@@ -685,7 +692,33 @@ class MercadoLivreSyncService:
             except MercadoLivreAPIError as exc:
                 errors.append(f"Falha ao buscar vendas: {exc}")
 
-        parts = [p for p in (full_note, sales_note) if p]
+        # ------------------------------------------------------------------
+        # 3. Finance: charges from the billing API + sales not covered by Vendas BR
+        # ------------------------------------------------------------------
+        finance_note = ""
+        cobrancas_novas = 0
+        financeiro_atualizado = False
+        try:
+            finance_out = self._sync_finance(seller_id, now_dt, force=force_finance)
+            if finance_out is not None:
+                cobrancas_novas, vendas_fin, lancamentos = finance_out
+                financeiro_atualizado = True
+                finance_note = (
+                    f"Financeiro: {cobrancas_novas} cobrança(s) nova(s), "
+                    f"{vendas_fin} venda(s) e {lancamentos} lançamento(s) atualizados"
+                )
+        except MercadoLivreAPIError as exc:
+            if exc.status_code in (401, 403):
+                finance_note = (
+                    "Financeiro: o Mercado Livre ainda não liberou o acesso ao faturamento "
+                    "(confira se o aplicativo foi aprovado e reconecte a conta)."
+                )
+            elif exc.status_code == 404:
+                finance_note = "Financeiro: relatório de faturamento indisponível para esta conta."
+            else:
+                errors.append(f"Falha ao buscar cobranças: {exc}")
+
+        parts = [p for p in (full_note, sales_note, finance_note) if p]
         if errors and not full_synced and vendas_applied == 0 and not skipped_sales_no_abertura:
             status = "erro"
             success = False
@@ -721,4 +754,61 @@ class MercadoLivreSyncService:
             vendas_pending=vendas_pending,
             skipped_sales_no_abertura=skipped_sales_no_abertura,
             errors=tuple(errors),
+            cobrancas_novas=cobrancas_novas,
+            financeiro_atualizado=financeiro_atualizado,
         )
+
+    # Billing reports change slowly; the docs ask for about one call per day.
+    _FINANCE_MIN_INTERVAL = timedelta(hours=3)
+
+    def _sync_finance(
+        self, seller_id: str, now_dt: datetime, *, force: bool
+    ) -> tuple[int, int, int] | None:
+        """Pull charges and month-to-date orders into the finance tables.
+
+        Returns `(new_charges, sales_rows_changed, entries_changed)` or None when skipped.
+        """
+        conn = connect_sqlite(self.db_path)
+        try:
+            if not ml_finance.api_finance_available(conn):
+                return None
+            row = conn.execute("SELECT valor FROM ml_sync_meta WHERE chave = 'financeiro_em'").fetchone()
+            if row and row[0] and not force:
+                try:
+                    if now_dt - ensure_aware_sao_paulo(row[0]) < self._FINANCE_MIN_INTERVAL:
+                        return None
+                except ValueError:
+                    pass
+        finally:
+            conn.close()
+
+        charges = []
+        for key in recent_period_keys(now_dt.date()):
+            try:
+                charges.extend(iter_period_charges(self.client, key))
+            except MercadoLivreAPIError as exc:
+                # A future period that does not exist yet answers 404.
+                if exc.status_code == 404:
+                    continue
+                raise
+
+        first_of_prev = (now_dt.replace(day=1) - timedelta(days=1)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        orders = self.client.search_orders(seller_id, date_from_iso=_format_api_iso(first_of_prev))
+
+        now_iso = now_dt.isoformat()
+        conn = connect_sqlite(self.db_path)
+        try:
+            with transaction(conn):
+                novas, _alteradas = ml_finance.store_charges(conn, charges, now=now_iso)
+                vendas = ml_finance.apply_order_finance(conn, orders, now=now_iso)
+                lancamentos = ml_finance.sync_monthly_entries(conn)
+                conn.execute(
+                    "INSERT INTO ml_sync_meta(chave, valor) VALUES ('financeiro_em', ?) "
+                    "ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                    (now_iso,),
+                )
+        finally:
+            conn.close()
+        return novas, vendas, lancamentos

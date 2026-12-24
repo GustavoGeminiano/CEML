@@ -520,6 +520,27 @@ class MercadoLivreClient:
                 break
         return all_orders
 
+    def get_billing_details(
+        self,
+        period_key: str,
+        *,
+        document_type: str = "BILL",
+        from_id: int | str = 0,
+        limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Fetch one page of Mercado Livre charges and bonuses for a billing period."""
+        data = self._api_get_json(
+            f"/billing/integration/periods/key/{period_key}/group/ML/details",
+            params={
+                "document_type": document_type,
+                "limit": limit,
+                "from_id": from_id,
+            },
+        )
+        if not isinstance(data, dict):
+            raise MercadoLivreAPIError("Formato inesperado no relatório de faturamento.")
+        return data
+
     def get_shipment(self, shipping_id: str | int) -> dict[str, Any]:
         """Fetch shipment logistics & delivery status (`GET /shipments/{id}`)."""
         data = self._api_get_json(f"/shipments/{shipping_id}")

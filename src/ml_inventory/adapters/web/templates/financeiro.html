@@ -2,17 +2,36 @@
 {% macro money(n) -%}
 {% if n is none %}Pendente{% else %}R$ {{ "{:,}".format((n|abs)//100).replace(",",".") if n >= 0 else "-" ~ "{:,}".format((n|abs)//100).replace(",",".") }},{{ "%02d"|format((n|abs)%100) }}{% endif %}
 {%- endmacro %}
+{% macro signed_money(n) -%}
+{% if n is none %}Pendente{% else %}{% if n > 0 %}+{% endif %}{{ money(n) }}{% endif %}
+{%- endmacro %}
 {% macro input_money(n) -%}
 {% if n is not none %}{{ "-" if n < 0 else "" }}{{ "%d,%02d"|format((n|abs)//100, (n|abs)%100) }}{% endif %}
 {%- endmacro %}
 {% macro competence() %}<input type="hidden" name="month" value="{{ month }}">{% endmacro %}
 
 {% block content %}
+{% set is_period_mode = period_mode if period_mode is defined else false %}
+{% set active_period_label = period_label if is_period_mode and period_label is defined and period_label else month %}
+{% set disc_val = b.get('discounts') if b is mapping else (b.discounts if b.discounts is defined else 0) %}
+{% set disc_val = disc_val if disc_val is not none else 0 %}
+{% set adj_val = b.get('report_adjustment') if b is mapping else (b.report_adjustment if b.report_adjustment is defined else 0) %}
+{% set adj_val = adj_val if adj_val is not none else 0 %}
+{% set canc_count = b.get('cancelled_count') if b is mapping else (b.cancelled_count if b.cancelled_count is defined else 0) %}
+{% set canc_count = canc_count if canc_count else 0 %}
+{% set canc_rev = b.get('cancelled_revenue') if b is mapping else (b.cancelled_revenue if b.cancelled_revenue is defined else 0) %}
+{% set canc_rev = canc_rev if canc_rev is not none else 0 %}
+{% set gross_rev_field = b.get('gross_revenue') if b is mapping else (b.gross_revenue if b.gross_revenue is defined else none) %}
+{% set gross_revenue = gross_rev_field if gross_rev_field is not none else ((b.revenue or 0) + canc_rev) %}
 <section class="card page-sheet">
   <div class="page-header">
     <div>
       <h1 class="page-title">Financeiro da Loja (PJ)</h1>
+      {% if is_period_mode %}
+      <p class="subtitle">Resultados de {{ active_period_label }}.</p>
+      {% else %}
       <p class="subtitle">Resultado da loja inteira, custo separado Casa e Full, conferência Pós-Ads, contas do mês e patrimônio.</p>
+      {% endif %}
     </div>
     {% set pt_months = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'] %}
     {% set raw_month_str = month if month is defined and month and '-' in month else (today[:7] if today is defined and today else '2026-01') %}
@@ -21,7 +40,7 @@
     {% set sel_month = raw_sel_month if 1 <= raw_sel_month <= 12 else 1 %}
     {% set sel_month_name = selected_month_name if selected_month_name is defined and selected_month_name else pt_months[sel_month - 1] %}
     {% set sel_month_code = month if month is defined and month else ('%04d-%02d' | format(sel_year, sel_month)) %}
-    <form method="get" action="/financeiro" class="inline-form fin-period-form" id="fin-period-form">
+    <form method="get" action="/financeiro" class="inline-form fin-period-form{% if not is_period_mode %} is-active{% endif %}" id="fin-period-form">
       <input id="fin-competencia" type="hidden" name="month" value="{{ sel_month_code }}">
       <div class="fin-period-stepper fin-period-stepper-month" data-fin-stepper="month" data-value="{{ sel_month }}" role="group" aria-label="Selecionar mês">
         <button type="button" class="fin-period-arrow" data-fin-step="-1" aria-label="Mês anterior">‹</button>
@@ -33,26 +52,58 @@
         <span class="fin-period-value" data-fin-label>{{ sel_year }}</span>
         <button type="button" class="fin-period-arrow" data-fin-step="1" aria-label="Próximo ano">›</button>
       </div>
-      <button type="submit" class="btn btn-primary">Consultar</button>
+      <button type="submit" class="btn {% if is_period_mode %}btn-soft{% else %}btn-primary{% endif %}">Consultar</button>
     </form>
+  </div>
+
+  <div class="fin-range-bar{% if is_period_mode %} is-active{% endif %}" role="region" aria-label="Consulta por período personalizado">
+    <form method="get" action="/financeiro" class="fin-range-form" id="fin-date-range-form">
+      <div class="fin-range-field">
+        <label for="fin-start">De</label>
+        <input id="fin-start" type="date" name="start" value="{{ period_start if period_start is defined else '' }}" required>
+      </div>
+      <div class="fin-range-field">
+        <label for="fin-end">Até</label>
+        <input id="fin-end" type="date" name="end" value="{{ period_end if period_end is defined else '' }}" required>
+      </div>
+      <button type="submit" class="btn {% if is_period_mode %}btn-primary{% else %}btn-soft{% endif %}">Consultar período</button>
+    </form>
+    <div class="fin-range-meta">
+      {% if is_period_mode %}
+      <span class="badge badge-info">{{ period_days }} dia{{ 's' if period_days != 1 else '' }} · somente leitura</span>
+      <span class="muted">Comparado ao período anterior: <strong>{{ previous_month }}</strong></span>
+      <a href="/financeiro?month={{ sel_month_code }}" class="btn btn-sm btn-ghost">Voltar ao mês</a>
+      {% else %}
+      <span class="muted">Datas inclusivas (dia único ou entre meses, máx. 366 dias · somente leitura).</span>
+      {% endif %}
+    </div>
   </div>
 
   <hr class="sheet-divider">
 
   {% if b.before_start_month %}
   <div class="alert alert-info mb-3" role="status">
+    {% if is_period_mode %}
+    Este período inclui datas anteriores ao início configurado do CEFML (<strong>{{ b.finance_start_month }}</strong>).
+    {% else %}
     Este mês é anterior ao início configurado do CEFML (<strong>{{ b.finance_start_month }}</strong>). Você pode consultar ou lançar normalmente se precisar.
+    {% endif %}
   </div>
   {% endif %}
 
   <div class="finance-status-row" aria-label="Situação do balanço">
+    {% if is_period_mode %}
+    <span class="badge badge-info">Consulta por datas (somente leitura)</span>
+    <span class="badge badge-muted">{{ active_period_label }}</span>
+    {% else %}
     <span class="badge {% if closed %}badge-ok{% else %}badge-info{% endif %}">
       {{ 'Mês fechado' if closed else 'Mês aberto' }}
     </span>
+    {% endif %}
     <span class="badge {% if b.pending %}badge-warn{% else %}badge-ok{% endif %}">
       {{ 'Resultado parcial' if b.pending else 'Resultado gerencial estimado' }}
     </span>
-    {% if stale %}
+    {% if not is_period_mode and stale %}
     <span class="badge badge-danger">Revisão necessária</span>
     {% endif %}
     <span class="muted">
@@ -65,6 +116,22 @@
     </span>
   </div>
 
+  {% if is_period_mode %}
+  <div class="fin-tabs-wrap">
+    <div class="fin-tabs-bar" role="tablist" aria-label="Seções do financeiro" data-fin-tablist>
+      <button type="button" role="tab" id="fin-tab-resumo" aria-selected="true" aria-controls="fin-panel-resumo" data-fin-tab="resumo" class="fin-tab">
+        <span>Resumo do período</span>
+      </button>
+      <button type="button" role="tab" id="fin-tab-lancamentos" aria-selected="false" aria-controls="fin-panel-lancamentos" tabindex="-1" data-fin-tab="lancamentos" class="fin-tab">
+        <span>Lançamentos</span>
+        {% if entries %}
+        <span class="fin-tab-badge">{{ entries | length }}</span>
+        {% endif %}
+      </button>
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost" data-fin-show-all aria-pressed="false">Ver tudo</button>
+  </div>
+  {% else %}
   {% set pending_costs_count = (b.external_items_missing_cost | length) + (patrimony.stock_valuation.unpriced_units or 0) %}
   <div class="fin-tabs-wrap">
     <div class="fin-tabs-bar" role="tablist" aria-label="Seções do financeiro" data-fin-tablist>
@@ -95,17 +162,27 @@
     </div>
     <button type="button" class="btn btn-sm btn-ghost" data-fin-show-all aria-pressed="false">Ver tudo</button>
   </div>
+  {% endif %}
 </section>
 
 <div id="fin-panel-resumo" role="tabpanel" aria-labelledby="fin-tab-resumo" data-fin-panel="resumo" class="fin-tab-panel">
 <section class="card" id="balanco-dre">
-  <div class="equation-box">
-    Vendas − reembolsos + créditos − custo das peças vendidas − taxas e demais despesas = resultado estimado
+  {% if is_period_mode %}
+  <div class="alert alert-info mb-3" role="status">
+    <strong>Modo somente leitura por datas ({{ active_period_label }}):</strong>
+    exibe apenas o resumo financeiro, pendências e lançamentos do intervalo inclusivo comparado ao período anterior de mesma duração (<strong>{{ previous_month }}</strong>). Fechamentos, edição de lançamentos, contas do mês, custos e patrimônio ficam disponíveis no modo mensal.
   </div>
+  {% endif %}
+
+  <div class="equation-box">
+    Repasse estimado − custo das peças − publicidade − demais despesas = resultado estimado
+  </div>
+
+  {% include 'finance_conferencia.html' %}
 
   <div class="finance-hero-grid" aria-label="Principais indicadores">
     {% for key, label in [
-      ('revenue', 'Faturamento conhecido'),
+      ('revenue', 'Faturamento sem cancelamentos'),
       ('ml_net_payout', 'Repasse líquido estimado do ML'),
       ('post_ads_result', 'Sobra Pós-Ads'),
       ('result', 'Resultado estimado'),
@@ -120,8 +197,8 @@
     <div class="finance-metric finance-metric-hero{% if key == 'result' %} finance-metric-highlight{% endif %}">
       <span class="finance-metric-label">{{ label }}</span>
       <strong class="{{ signed_cls | trim }}">{{ 'Pendente' if is_pending_zero else money(b[key]) }}</strong>
-      {% if key == 'revenue' and b.cancelled_count %}
-      <small class="muted">{{ b.cancelled_count }} cancelamento(s) integral(is) excluído(s) · {{ money(b.cancelled_revenue) }}</small>
+      {% if key == 'revenue' and canc_count %}
+      <small class="muted">{{ canc_count }} cancelamento(s) integral(is) excluído(s) · {{ money(canc_rev) }}</small>
       {% elif is_partial_item %}
       <small class="finance-partial-tag">Valor parcial</small>
       {% endif %}
@@ -132,42 +209,66 @@
     {% endfor %}
   </div>
 
-  <div class="finance-detail-grid" aria-label="Composição de custos e ajustes">
+  <div class="finance-revenue-breakdown" aria-label="Diferenciação de faturamento">
+    <div class="finance-revenue-pill">
+      <span class="finance-revenue-pill-label">Cancelamentos integrais identificados</span>
+      <strong>{{ money(canc_rev) }}</strong>
+      <small class="muted">Já descontados do faturamento.</small>
+    </div>
+    <div class="finance-revenue-pill">
+      <span class="finance-revenue-pill-label">Bruto (com cancelamentos integrais)</span>
+      <strong>{{ money(gross_revenue) }}</strong>
+      <small class="muted">
+        {% if canc_count %}{{ canc_count }} cancelamento(s) integral(is) · {{ money(canc_rev) }} excluído(s){% else %}Sem cancelamentos integrais excluídos no recorte.{% endif %}
+      </small>
+    </div>
+    <div class="finance-revenue-pill">
+      <span class="finance-revenue-pill-label">Concluídas do ML</span>
+      <small class="muted">Consulte a tela Custos do Mercado Livre. A planilha não identifica todas as vendas que entraram nesse cálculo.</small>
+    </div>
+  </div>
+
+  <div class="finance-detail-grid" aria-label="Composição de custos, repasse e ajustes">
     {% for key, label in [
       ('refunds', 'Reembolsos confirmados'),
       ('fees', 'Taxas e fretes líquidos ML'),
       ('credits', 'Créditos e bônus ML'),
+      ('discounts', 'Descontos (Vendas BR)'),
+      ('report_adjustment', 'Ajuste não classificado (Vendas BR)'),
       ('cogs', 'Custo das peças vendidas'),
       ('ads_expenses', 'Publicidade (ML Ads)'),
       ('operating_expenses', 'Despesas da loja (fixas + var.)'),
     ] %}
-    {% set is_partial_item = (key in b.incomplete and b[key]) %}
-    {% set is_pending_zero = (key in b.incomplete and not b[key]) %}
-    {% set is_prev_pending_zero = (key in previous.incomplete and not previous[key]) %}
+    {% set val = b.get(key) if b is mapping else b[key] %}
+    {% set prev_val = previous.get(key) if previous is mapping else previous[key] %}
+    {% set val = 0 if val is none and key in ('discounts', 'report_adjustment') else val %}
+    {% set prev_val = 0 if prev_val is none and key in ('discounts', 'report_adjustment') else prev_val %}
+    {% set is_partial_item = (key in b.incomplete and val) %}
+    {% set is_pending_zero = (key in b.incomplete and not val) %}
+    {% set is_prev_pending_zero = (key in previous.incomplete and not prev_val) %}
     <div class="finance-metric">
       <span class="finance-metric-label">{{ label }}</span>
-      <strong>{{ 'Pendente' if is_pending_zero else money(b[key]) }}</strong>
+      <strong>{{ 'Pendente' if is_pending_zero else (signed_money(val) if key == 'report_adjustment' else money(val)) }}</strong>
       {% if is_partial_item %}
       <small class="finance-partial-tag">Valor parcial</small>
       {% endif %}
       <span class="finance-prev">
-        {{ previous_month }}: {{ 'Pendente' if is_prev_pending_zero else money(previous[key]) }}
+        {{ previous_month }}: {{ 'Pendente' if is_prev_pending_zero else (signed_money(prev_val) if key == 'report_adjustment' else money(prev_val)) }}
       </span>
     </div>
     {% endfor %}
   </div>
 
-  <div class="cefml-cascade" aria-label="Cascata do Lucro da Loja">
-    <div class="cefml-cascade-row"><span>(+) Faturamento da loja inteira</span><strong>{{ money(b.revenue) }}</strong></div>
+  <div class="cefml-cascade" aria-label="Cascata do Lucro da Loja e decomposição de repasse">
+    <div class="cefml-cascade-row"><span>(+) Faturamento sem cancelamentos</span><strong>{{ money(b.revenue) }}</strong></div>
+    {% if canc_count %}
+    <div class="cefml-cascade-row cefml-cascade-note"><span>Referência bruto: {{ money(gross_revenue) }} − {{ canc_count }} cancelamento(s) integral(is)</span><span>{{ money(canc_rev) }}</span></div>
+    {% endif %}
     <div class="cefml-cascade-row"><span>(−) Reembolsos e cancelamentos</span><strong>{{ money(b.refunds) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) Taxas e fretes líquidos ML</span><strong>{{ money(b.fees) }}</strong></div>
     <div class="cefml-cascade-row"><span>(+) Créditos, bônus e estornos positivos</span><strong>{{ money(b.credits) }}</strong></div>
-    {% if b.discounts %}
-    <div class="cefml-cascade-row"><span>(−) Descontos da Vendas BR</span><strong>{{ money(b.discounts) }}</strong></div>
-    {% endif %}
-    {% if b.report_adjustment %}
-    <div class="cefml-cascade-row"><span>Diferença não classificada da Vendas BR</span><strong>{{ money(b.report_adjustment) }}</strong></div>
-    {% endif %}
+    <div class="cefml-cascade-row"><span>(−) Descontos da Vendas BR</span><strong>{{ money(disc_val) }}</strong></div>
+    <div class="cefml-cascade-row"><span>(±) Ajuste / diferença não classificada da Vendas BR</span><strong>{{ signed_money(adj_val) }}</strong></div>
     <div class="cefml-cascade-row subtotal"><span>(=) Repasse líquido estimado do Mercado Livre</span><strong>{{ money(b.ml_net_payout) }}</strong></div>
     <div class="cefml-cascade-row"><span>(−) CMV das peças vendidas (Casa + Full)</span><strong>{{ money(b.cogs) }}</strong></div>
     <div class="cefml-cascade-row subtotal"><span>(=) Margem antes do Ads</span><strong>{{ money(b.margin_before_ads) }}</strong></div>
@@ -178,11 +279,11 @@
   </div>
 
   <details class="inline-disclosure" id="fin-canais-ads" data-disclosure>
-    <summary>Quebra Casa × Full, Pós-Ads mensal e despesas por categoria</summary>
+    <summary>{% if is_period_mode %}Quebra Casa × Full e despesas por categoria{% else %}Quebra Casa × Full, Pós-Ads mensal e despesas por categoria{% endif %}</summary>
     <div class="disclosure-body">
       <div class="grid-2">
         <div>
-          <h3>Vendas por canal ({{ month }})</h3>
+          <h3>Vendas por canal ({{ active_period_label }})</h3>
           <div class="table-wrap">
             <table class="responsive-table">
               <thead>
@@ -205,7 +306,7 @@
         </div>
 
         <div>
-          <h3>Despesas por categoria ({{ month }})</h3>
+          <h3>Despesas por categoria ({{ active_period_label }})</h3>
           {% if b.expenses_by_category %}
           <div class="table-wrap">
             <table class="responsive-table">
@@ -224,12 +325,12 @@
             </table>
           </div>
           {% else %}
-          <p class="muted">Nenhuma despesa registrada nesta competência.</p>
+          <p class="muted">{{ 'Nenhuma despesa registrada neste período.' if is_period_mode else 'Nenhuma despesa registrada nesta competência.' }}</p>
           {% endif %}
         </div>
       </div>
 
-      {% if ads_history %}
+      {% if not is_period_mode and ads_history %}
       <h3 class="mt-3">Acompanhamento Pós-Ads (últimos meses)</h3>
       <div class="table-wrap">
         <table class="responsive-table">
@@ -265,8 +366,13 @@
 <section class="card">
   <div class="section-head">
     <div>
+      {% if is_period_mode %}
+      <h2>Pendências, caixa e produtos do período</h2>
+      <p class="subtitle">Atrasos e itens pendentes identificados no intervalo {{ active_period_label }}. Sem fechamento nem edição no modo por datas.</p>
+      {% else %}
       <h2>Conferir mês, caixa e fechamento</h2>
       <p class="subtitle">Confirme pendências antes de fechar a competência. Compras ao fornecedor LOOK entram no Caixa e nunca duplicam no Lucro.</p>
+      {% endif %}
     </div>
   </div>
 
@@ -281,10 +387,11 @@
   </div>
   {% else %}
   <div class="alert alert-success" role="status">
-    Sem pendências identificadas nesta competência.
+    {{ 'Sem pendências identificadas neste período.' if is_period_mode else 'Sem pendências identificadas nesta competência.' }}
   </div>
   {% endif %}
 
+  {% if not is_period_mode %}
   <details class="inline-disclosure" id="fin-conferencia" data-disclosure>
     <summary>Confirmar conferência do extrato</summary>
     <div class="disclosure-body">
@@ -304,6 +411,7 @@
       </div>
     </div>
   </details>
+  {% endif %}
 
   <details class="inline-disclosure" id="fin-caixa" data-disclosure>
     <summary>Fluxo de caixa confirmado</summary>
@@ -362,11 +470,12 @@
         </table>
       </div>
       {% else %}
-      <p class="muted mb-0">Sem produtos com movimento nesta competência.</p>
+      <p class="muted mb-0">{{ 'Sem produtos com movimento neste período.' if is_period_mode else 'Sem produtos com movimento nesta competência.' }}</p>
       {% endif %}
     </div>
   </details>
 
+  {% if not is_period_mode %}
   <details class="inline-disclosure" id="fin-fechamento" data-disclosure>
     <summary>Fechamento e histórico ({{ versions|length }})</summary>
     <div class="disclosure-body">
@@ -417,9 +526,45 @@
       {% endfor %}
     </div>
   </details>
+  {% endif %}
 </section>
+
+{% if not is_period_mode and ml_charges %}
+<section class="card" id="cobrancas-ml">
+  <div class="section-head">
+    <div>
+      <h2>Cobranças do Mercado Livre</h2>
+      <p class="subtitle">Buscadas automaticamente pela conta conectada, pela data de cada cobrança, com os estornos já descontados. Use o total para comparar com “Tarifas e investimentos” do painel.</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="responsive-table">
+      <thead>
+        <tr><th>Tipo</th><th class="num">Quantidade</th><th class="num">Valor</th></tr>
+      </thead>
+      <tbody>
+        {% for row in ml_charges %}
+        <tr>
+          <td data-label="Tipo">{{ row.rotulo }}{% if row.categoria == 'parcelamento' %} <span class="muted">(fora do total)</span>{% endif %}</td>
+          <td class="num" data-label="Quantidade">{{ row.quantidade }}</td>
+          <td class="num" data-label="Valor">{{ money(row.centavos) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td data-label="Tipo"><strong>Tarifas e investimentos</strong></td>
+          <td></td>
+          <td class="num" data-label="Valor"><strong>{{ money(ml_charges_total) }}</strong></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+{% endif %}
 </div>
 
+{% if not is_period_mode %}
 <div id="fin-panel-contas" role="tabpanel" aria-labelledby="fin-tab-contas" data-fin-panel="contas" class="fin-tab-panel" hidden>
 <section class="card" id="checklist-contas">
   <div class="section-head">
@@ -507,16 +652,23 @@
   </details>
 </section>
 </div>
+{% endif %}
 
 <div id="fin-panel-lancamentos" role="tabpanel" aria-labelledby="fin-tab-lancamentos" data-fin-panel="lancamentos" class="fin-tab-panel" hidden>
 <section class="card" id="gastos-lancamentos">
   <div class="section-head">
     <div>
+      {% if is_period_mode %}
+      <h2>Lançamentos no período ({{ active_period_label }})</h2>
+      <p class="subtitle">Consulta somente leitura dos lançamentos por competência ou pagamento no intervalo selecionado.</p>
+      {% else %}
       <h2>Gastos, fornecedor e tarifas Vendas BR</h2>
       <p class="subtitle">Importe tarifas/bonificações da planilha Vendas BR ou registre compras de estoque (LOOK), publicidade (ML Ads), despesas e recebimentos.</p>
+      {% endif %}
     </div>
   </div>
 
+  {% if not is_period_mode %}
   <datalist id="pj-categories">
     {% for cat in category_suggestions %}
     <option value="{{ cat }}">
@@ -612,10 +764,11 @@
     </div>
   </details>
   {% endif %}
+  {% endif %}
 
-  <h3 class="mt-3">Lançamentos na competência ({{ entries|length }})</h3>
+  <h3 class="mt-3">{{ 'Lançamentos no período' if is_period_mode else 'Lançamentos na competência' }} ({{ entries|length }})</h3>
   {% if entries %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="Lançamentos financeiros na competência">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="{{ 'Lançamentos financeiros no período' if is_period_mode else 'Lançamentos financeiros na competência' }}">
     <table class="responsive-table">
       <thead>
         <tr>
@@ -625,7 +778,7 @@
           <th class="num">Valor</th>
           <th>Pagamento / Recebimento</th>
           <th>Referência</th>
-          {% if not closed %}<th>Ação</th>{% endif %}
+          {% if not is_period_mode and not closed %}<th>Ação</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -648,7 +801,7 @@
             {% endif %}
           </td>
           <td data-label="Referência"><code>{{ e.origin }}</code></td>
-          {% if not closed %}
+          {% if not is_period_mode and not closed %}
           <td data-label="Ação">
             <form method="post" action="/financeiro/excluir-lancamento">
               {{ competence() }}
@@ -663,11 +816,12 @@
     </table>
   </div>
   {% else %}
-  <div class="empty-state"><p>Nenhum lançamento nesta competência.</p></div>
+  <div class="empty-state"><p>{{ 'Nenhum lançamento neste período.' if is_period_mode else 'Nenhum lançamento nesta competência.' }}</p></div>
   {% endif %}
 </section>
 </div>
 
+{% if not is_period_mode %}
 <div id="fin-panel-custos" role="tabpanel" aria-labelledby="fin-tab-custos" data-fin-panel="custos" class="fin-tab-panel" hidden>
 <section class="card" id="custos-pecas">
   <div class="section-head">
@@ -957,6 +1111,7 @@
   </details>
 </section>
 </div>
+{% endif %}
 
 <script src="{{ static_url('finance-tabs.js') if static_url is defined else '/static/finance-tabs.js' }}" defer></script>
 <script>

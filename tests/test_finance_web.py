@@ -182,7 +182,7 @@ def test_finance_invalid_month_post_redirects_cleanly_and_renders_formula(tmp_pa
         assert 'id="fin-competencia" type="month"' not in page_resp.text
         assert 'type="month" name="month"' not in page_resp.text
         assert ">Competência</label>" not in page_resp.text
-        assert "Vendas − reembolsos + créditos − custo das peças vendidas − taxas e demais despesas = resultado estimado" in page_resp.text
+        assert "Repasse estimado − custo das peças − publicidade − demais despesas = resultado estimado" in page_resp.text
         assert 'name="product" value="1"' in page_resp.text
         assert "http://" not in page_resp.text and "https://" not in page_resp.text
 

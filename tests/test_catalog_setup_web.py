@@ -64,6 +64,8 @@ class _CatalogTransport:
             payload = self.shipments[parsed.path.split("/")[2]]
         elif parsed.path.startswith("/user-products/"):
             payload = self.user_products[parsed.path.split("/")[2]]
+        elif parsed.path.startswith("/billing/integration/"):
+            payload = {"results": []}
         else:
             pytest.fail(f"Unexpected API path {parsed.path}")
         return code, json.dumps(payload).encode()

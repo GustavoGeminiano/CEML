@@ -6,11 +6,14 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 
 from ml_inventory.domain.normalization import normalize_whitespace, strip_accents
 
 _OUTFLOWS = {"expense": "expenses", "purchase": "purchases", "fee": "fees", "refund": "refunds"}
+_LEGACY_VENDAS_PARTS = frozenset(("venda", "envio", "bonus_envio", "receita_envio", "reembolso"))
+_ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
+_MONTH_RE = re.compile(r"[0-9]{4}-[0-9]{2}")
 ADS_CANONICAL_CATEGORY = "Publicidade (ML Ads)"
 
 # Legacy in-scope receipts referenced the order item directly. Current movements
@@ -98,6 +101,75 @@ def _cost_rule_for_day(cursor: sqlite3.Cursor, day: str, has_rules_table: bool) 
     return int(row["casa_extra_cents"]), int(row["full_extra_cents"])
 
 
+def _parse_iso_day(value: object) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _sale_order_key(
+    pkg_id: object,
+    numero_venda: object,
+    fallback: str,
+    known_pkg_ids: set[str],
+) -> str:
+    clean_pkg = str(pkg_id or "").strip()
+    if clean_pkg:
+        return f"pkg:{clean_pkg}"
+    clean_num = str(numero_venda or "").strip()
+    if clean_num and clean_num in known_pkg_ids:
+        return f"pkg:{clean_num}"
+    if clean_num:
+        return f"order:{clean_num}"
+    return f"row:{fallback}"
+
+
+def _fee_label_for_entry(category: str | None, origin: str | None) -> str:
+    orig = str(origin or "")
+    if orig.startswith("ML:"):
+        part = orig.rsplit(":", 1)[-1]
+        if part == "venda":
+            return "Tarifa de venda"
+        if part in ("envio", "bonus_envio", "receita_envio"):
+            return "Frete líquido"
+    cat = normalize_whitespace(category)
+    if cat and cat.casefold() not in {"vendas br", "taxa ou frete"}:
+        return cat
+    return "Outras tarifas e fretes"
+
+
+def _is_legacy_vendas_entry_covered(
+    category: str | None,
+    origin: str | None,
+    *,
+    all_fvb_pkg_ids: set[str],
+    covered_item_ids: set[int],
+) -> bool:
+    if not (all_fvb_pkg_ids or covered_item_ids):
+        return False
+    if normalize_whitespace(category) != "Vendas BR":
+        return False
+    orig = str(origin or "")
+    if not orig.startswith("ML:"):
+        return False
+    if orig.startswith("ML:pkg:"):
+        rest = orig[7:]
+        if ":" not in rest:
+            return False
+        pkg_id, part = rest.rsplit(":", 1)
+        return part in _LEGACY_VENDAS_PARTS and pkg_id in all_fvb_pkg_ids
+    parts = orig.split(":")
+    if len(parts) != 3 or parts[2] not in _LEGACY_VENDAS_PARTS or not parts[1].isdigit():
+        return False
+    return int(parts[1]) in covered_item_ids
+
+
 def balance(conn: sqlite3.Connection, month: str) -> dict:
     """Calculate store-wide accrual (DRE + Pós-Ads) and cash totals in integer cents.
 
@@ -108,7 +180,7 @@ def balance(conn: sqlite3.Connection, month: str) -> dict:
     Sellable returns reverse Casa cost when returning home, or Full cost only when
     confirmed back to Full without a home receipt.
     """
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+    if not _MONTH_RE.fullmatch(month):
         raise ValueError("Informe o mês no formato AAAA-MM.")
     start = date.fromisoformat(f"{month}-01").isoformat()
     # ISO dates/timestamps sort by local calendar day; day 32 is an exclusive bound.
@@ -116,13 +188,44 @@ def balance(conn: sqlite3.Connection, month: str) -> dict:
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
     try:
-        return _calculate(cursor, start, end)
+        return _calculate(cursor, start, end, month_str=month)
     finally:
         cursor.close()
 
 
-def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
-    month_str = start[:7]
+def balance_period(conn: sqlite3.Connection, start: date, end: date) -> dict:
+    """Calculate store-wide accrual (DRE + Pós-Ads) and cash totals for an inclusive date range.
+
+    Supports single-day, sub-month, and multi-month ranges by reusing `_calculate`.
+    `finance_vendas_br` rows are filtered strictly by `data_venda` (no competencia fallback).
+    """
+    if (
+        not isinstance(start, date)
+        or isinstance(start, datetime)
+        or not isinstance(end, date)
+        or isinstance(end, datetime)
+    ):
+        raise ValueError("Informe datas válidas para o período.")
+    if start > end:
+        raise ValueError("Período inválido: a data inicial deve ser anterior ou igual à final.")
+    start_str = start.isoformat()
+    end_excl = (end + timedelta(days=1)).isoformat()
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    try:
+        return _calculate(cursor, start_str, end_excl, month_str=None)
+    finally:
+        cursor.close()
+
+
+def _calculate(cursor: sqlite3.Cursor, start: str, end: str, *, month_str: str | None = None) -> dict:
+    ref_month = month_str if month_str is not None else start[:7]
+    end_inclusive_day = (
+        f"{month_str}-31"
+        if month_str is not None
+        else (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    )
+    end_inclusive_month = end_inclusive_day[:7]
     totals = dict.fromkeys(
         (
             "revenue",
@@ -143,6 +246,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
     confirmed = set()
     ads_expenses = 0
     expense_cats: dict[str, dict] = {}
+    fee_breakdown_raw: dict[str, int] = defaultdict(int)
 
     has_rules_table = _table_exists(cursor, "finance_cost_rules")
     has_ext_cost_table = _table_exists(cursor, "finance_external_cost")
@@ -156,34 +260,121 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
     except sqlite3.OperationalError:
         finance_start_month = None
 
-    fvb_rows = (
-        cursor.execute(
-            "SELECT * FROM finance_vendas_br WHERE competencia = ? ORDER BY chave_financeira",
-            (month_str,),
-        ).fetchall()
-        if has_fvb_table
-        else []
-    )
+    all_fvb_item_keys: set[str] = set()
+    all_fvb_pkg_ids: set[str] = set()
+    all_fvb_pkg_total_ids: set[str] = set()
+    unassigned_fvb_count = 0
+    fvb_rows: list[sqlite3.Row] = []
+
+    if has_fvb_table:
+        for meta in cursor.execute(
+            "SELECT chave_financeira, data_venda, competencia, total_centavos FROM finance_vendas_br"
+        ).fetchall():
+            ckey = str(meta["chave_financeira"])
+            if ckey.startswith("item:"):
+                all_fvb_item_keys.add(ckey[5:])
+            elif ckey.startswith("pkg:"):
+                pkg_id = ckey[4:]
+                all_fvb_pkg_ids.add(pkg_id)
+                if meta["total_centavos"] is not None:
+                    all_fvb_pkg_total_ids.add(pkg_id)
+            if _parse_iso_day(meta["data_venda"]) is None:
+                comp = str(meta["competencia"] or "").strip()
+                valid_comp = bool(_MONTH_RE.fullmatch(comp))
+                if month_str is not None:
+                    if not valid_comp:
+                        unassigned_fvb_count += 1
+                else:
+                    if not valid_comp or ref_month <= comp <= end_inclusive_month:
+                        unassigned_fvb_count += 1
+
+        if month_str is not None:
+            raw_fvb_rows = cursor.execute(
+                """
+                SELECT * FROM finance_vendas_br
+                WHERE (data_venda GLOB :iso_glob AND data_venda >= :start AND data_venda < :end)
+                   OR competencia = :month_str
+                ORDER BY chave_financeira
+                """,
+                {"iso_glob": _ISO_DATE_GLOB, "start": start, "end": end, "month_str": month_str},
+            ).fetchall()
+            for frow in raw_fvb_rows:
+                sale_day = _parse_iso_day(frow["data_venda"])
+                if sale_day is not None:
+                    if start <= sale_day < end:
+                        fvb_rows.append(frow)
+                elif str(frow["competencia"] or "").strip() == month_str:
+                    fvb_rows.append(frow)
+        else:
+            raw_fvb_rows = cursor.execute(
+                """
+                SELECT * FROM finance_vendas_br
+                WHERE data_venda GLOB :iso_glob AND data_venda >= :start AND data_venda < :end
+                ORDER BY chave_financeira
+                """,
+                {"iso_glob": _ISO_DATE_GLOB, "start": start, "end": end},
+            ).fetchall()
+            for frow in raw_fvb_rows:
+                sale_day = _parse_iso_day(frow["data_venda"])
+                if sale_day is not None and start <= sale_day < end:
+                    fvb_rows.append(frow)
+
+    covered_item_ids: set[int] = set()
+    if all_fvb_item_keys or all_fvb_pkg_total_ids:
+        for map_row in cursor.execute(
+            """
+            SELECT ip.id, ip.chave_item_externa, p.pacote_id
+            FROM itens_pedido ip
+            JOIN pedidos p ON p.id = ip.pedido_id
+            """
+        ).fetchall():
+            if map_row["chave_item_externa"] in all_fvb_item_keys or (
+                map_row["pacote_id"] is not None and str(map_row["pacote_id"]) in all_fvb_pkg_total_ids
+            ):
+                covered_item_ids.add(int(map_row["id"]))
+
+    if unassigned_fvb_count > 0:
+        if month_str is not None:
+            pending.append(
+                f"Conferir {unassigned_fvb_count} venda(s) na Vendas BR sem data de venda nem competência válida."
+            )
+        else:
+            pending.append(
+                f"Conferir {unassigned_fvb_count} venda(s) na Vendas BR sem data de venda válida (não incluídas no período)."
+            )
+
     has_fvb = bool(fvb_rows)
     package_totals = {
         row["pacote_id"]: int(row["total_centavos"])
         for row in fvb_rows
-        if row["chave_financeira"].startswith("pkg:") and row["total_centavos"] is not None
+        if row["chave_financeira"].startswith("pkg:")
+        and row["pacote_id"] is not None
+        and row["total_centavos"] is not None
     }
     packages_with_revenue = {
         row["pacote_id"] for row in fvb_rows
-        if row["chave_financeira"].startswith("pkg:") and row["receita_informada"]
+        if row["chave_financeira"].startswith("pkg:")
+        and not row["cancelada_integral"]
+        and row["receita_informada"]
     }
     packages_with_units = {
         row["pacote_id"] for row in fvb_rows
-        if row["chave_financeira"].startswith("pkg:") and row["unidades"] > 0
+        if row["chave_financeira"].startswith("pkg:")
+        and not row["cancelada_integral"]
+        and row["unidades"] > 0
+    }
+    cancelled_packages_with_units = {
+        row["pacote_id"] for row in fvb_rows
+        if row["chave_financeira"].startswith("pkg:")
+        and row["cancelada_integral"]
+        and row["unidades"] > 0
     }
     package_components = defaultdict(int)
     report_adjustment = 0
     missing_report_revenue = 0
     totals["discounts"] = 0
 
-    for entry in cursor.execute(
+    finance_entries = cursor.execute(
         """
         SELECT id, kind, category, cents, origin, day >= :start AND day < :end AS accrual,
                paid_on >= :start AND paid_on < :end AS settled
@@ -192,7 +383,8 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         ORDER BY id
         """,
         {"start": start, "end": end},
-    ):
+    ).fetchall()
+    for entry in finance_entries:
         kind, amount_cents = entry["kind"], int(entry["cents"])
         if entry["settled"]:
             if kind == "receipt":
@@ -200,8 +392,17 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             elif kind in _OUTFLOWS:
                 totals["payments"] += amount_cents
         if entry["accrual"]:
+            if _is_legacy_vendas_entry_covered(
+                entry["category"],
+                entry["origin"],
+                all_fvb_pkg_ids=all_fvb_pkg_ids,
+                covered_item_ids=covered_item_ids,
+            ):
+                continue
             if kind in _OUTFLOWS:
                 totals[_OUTFLOWS[kind]] += amount_cents
+                if kind == "fee" and amount_cents > 0:
+                    fee_breakdown_raw[_fee_label_for_entry(entry["category"], entry["origin"])] += amount_cents
                 if amount_cents == 0 and not entry["origin"].startswith(("ML:", "item:")):
                     confirmed.add(kind)
                 if kind == "expense" and amount_cents > 0:
@@ -222,107 +423,24 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
     fvb_item_keys: set[str] = set()
     fvb_pkg_ids: set[str] = set()
     fvb_cancelled_keys: set[str] = set()
-    fvb_cancelled_pkgs: set[str] = set()
-    cancelled_count = 0
+    fvb_cancelled_with_units_keys: set[str] = set()
+    fvb_cancelled_pkgs: set[str] = {
+        str(row["chave_financeira"])[4:]
+        for row in fvb_rows
+        if str(row["chave_financeira"]).startswith("pkg:") and row["cancelada_integral"]
+    }
+    cancelled_order_keys: set[str] = set()
     cancelled_revenue = 0
+    gross_revenue = 0
+    gross_units = 0
+    last_sale_date: str | None = None
     fvb_mismatch_count = 0
+    mismatch_details: list[dict[str, object]] = []
     has_sales = has_returns = False
     by_channel = {
         "CASA": {"revenue": 0, "cogs": 0, "units": 0},
         "FULL": {"revenue": 0, "cogs": 0, "units": 0},
     }
-
-    for frow in fvb_rows:
-        ckey = str(frow["chave_financeira"])
-        is_canc = bool(frow["cancelada_integral"])
-        rp = int(frow["receita_produtos_centavos"])
-        ac = int(frow["acrescimo_liquido_centavos"])
-        tv = int(frow["tarifa_venda_centavos"])
-        re_env = int(frow["receita_envio_centavos"])
-        te = int(frow["tarifa_envio_centavos"])
-        db = int(frow["descontos_bonus_centavos"])
-        cr = int(frow["cancelamentos_reembolsos_centavos"])
-        tot = frow["total_centavos"]
-        calc_tot = rp + ac + tv + re_env + te + db + cr
-        canal_key = "FULL" if frow["canal"] == "FULL" else "CASA"
-        units_val = int(frow["unidades"])
-
-        if ckey.startswith("item:"):
-            ext_k = ckey[5:]
-            fvb_item_keys.add(ext_k)
-            if is_canc:
-                fvb_cancelled_keys.add(ext_k)
-        elif ckey.startswith("pkg:"):
-            pkg_k = ckey[4:]
-            if rp > 0 or units_val > 0 or is_canc:
-                fvb_pkg_ids.add(pkg_k)
-            if is_canc:
-                fvb_cancelled_pkgs.add(pkg_k)
-
-        if cr < 0 or is_canc:
-            has_returns = True
-
-        if is_canc:
-            cancelled_count += 1
-            cancelled_revenue += max(0, rp)
-        else:
-            if rp > 0 or units_val > 0:
-                has_sales = True
-            if not frow["receita_informada"] and frow["pacote_id"] not in packages_with_revenue:
-                missing_report_revenue += 1
-            totals["revenue"] += rp
-            by_channel[canal_key]["revenue"] += rp
-            if ckey.startswith("pkg:") or frow["pacote_id"] not in packages_with_units:
-                by_channel[canal_key]["units"] += units_val
-
-        # A full cancellation excludes product revenue from gross sales. Offset only
-        # the matching refund, retaining any charges or unclassified differences.
-        booked_revenue = 0 if is_canc else rp
-        booked_refund = min(0, cr + rp) if is_canc and cr < 0 else cr
-
-        if tv < 0:
-            totals["fees"] += abs(tv)
-        elif tv > 0:
-            totals["credits"] += tv
-
-        frete_liq = re_env + te
-        if frete_liq < 0:
-            totals["fees"] += abs(frete_liq)
-        elif frete_liq > 0:
-            totals["credits"] += frete_liq
-
-        if db < 0:
-            totals["discounts"] += abs(db)
-        elif db > 0:
-            totals["credits"] += db
-
-        if ac < 0:
-            totals["fees"] += abs(ac)
-        elif ac > 0:
-            totals["credits"] += ac
-
-        if booked_refund < 0:
-            totals["refunds"] += abs(booked_refund)
-        elif booked_refund > 0:
-            totals["credits"] += booked_refund
-
-        booked_total = booked_revenue + ac + tv + re_env + te + db + booked_refund
-        if frow["pacote_id"] in package_totals:
-            package_components[frow["pacote_id"]] += booked_total
-        else:
-            delta = (int(tot) if tot is not None else calc_tot) - booked_total
-            report_adjustment += delta
-            fvb_mismatch_count += delta != 0
-
-    for pkg_id, total in package_totals.items():
-        delta = total - package_components[pkg_id]
-        report_adjustment += delta
-        fvb_mismatch_count += delta != 0
-
-    if fvb_mismatch_count > 0:
-        pending.append(
-            f"Conferir {fvb_mismatch_count} venda(s) na Vendas BR com diferença entre as colunas e o Total (BRL)."
-        )
 
     params = {"start": start, "end": end}
     events = defaultdict(list)
@@ -364,6 +482,142 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         params,
     ).fetchall()
 
+    known_pkg_ids: set[str] = set()
+    for frow in fvb_rows:
+        ckey = str(frow["chave_financeira"])
+        if ckey.startswith("pkg:"):
+            known_pkg_ids.add(ckey[4:].strip())
+        if frow["pacote_id"]:
+            known_pkg_ids.add(str(frow["pacote_id"]).strip())
+    for item in items:
+        if item["sold"] and item["pacote_id"]:
+            known_pkg_ids.add(str(item["pacote_id"]).strip())
+    known_pkg_ids.discard("")
+
+    gross_order_keys: set[str] = set()
+
+    for frow in fvb_rows:
+        ckey = str(frow["chave_financeira"])
+        is_canc = bool(frow["cancelada_integral"])
+        rp = int(frow["receita_produtos_centavos"])
+        ac = int(frow["acrescimo_liquido_centavos"])
+        tv = int(frow["tarifa_venda_centavos"])
+        re_env = int(frow["receita_envio_centavos"])
+        te = int(frow["tarifa_envio_centavos"])
+        db = int(frow["descontos_bonus_centavos"])
+        cr = int(frow["cancelamentos_reembolsos_centavos"])
+        tot = frow["total_centavos"]
+        calc_tot = rp + ac + tv + re_env + te + db + cr
+        canal_key = "FULL" if frow["canal"] == "FULL" else "CASA"
+        units_val = int(frow["unidades"])
+        pkg_id_val = str(frow["pacote_id"]).strip() if frow["pacote_id"] else None
+
+        sale_day = _parse_iso_day(frow["data_venda"])
+        if sale_day is not None and (last_sale_date is None or sale_day > last_sale_date):
+            last_sale_date = sale_day
+
+        if ckey.startswith("pkg:"):
+            pkg_k = ckey[4:]
+            gross_order_keys.add(f"pkg:{(pkg_id_val or pkg_k).strip()}")
+            if rp > 0 or units_val > 0 or is_canc:
+                fvb_pkg_ids.add(pkg_k)
+        else:
+            gross_order_keys.add(_sale_order_key(pkg_id_val, frow["numero_venda"], ckey, known_pkg_ids))
+            if ckey.startswith("item:"):
+                ext_k = ckey[5:]
+                fvb_item_keys.add(ext_k)
+                if is_canc:
+                    fvb_cancelled_keys.add(ext_k)
+                    if units_val > 0:
+                        fvb_cancelled_with_units_keys.add(ext_k)
+
+        if cr < 0 or is_canc:
+            has_returns = True
+
+        if is_canc:
+            if ckey.startswith("pkg:"):
+                cancelled_order_keys.add(f"pkg:{(pkg_id_val or ckey[4:]).strip()}")
+            elif pkg_id_val and pkg_id_val in fvb_cancelled_pkgs:
+                cancelled_order_keys.add(f"pkg:{pkg_id_val}")
+            else:
+                cancelled_order_keys.add(ckey)
+            canc_rp = max(0, rp)
+            cancelled_revenue += canc_rp
+            gross_revenue += canc_rp
+            if ckey.startswith("pkg:") or frow["pacote_id"] not in cancelled_packages_with_units:
+                gross_units += units_val
+        else:
+            if rp > 0 or units_val > 0:
+                has_sales = True
+            if not frow["receita_informada"] and frow["pacote_id"] not in packages_with_revenue:
+                missing_report_revenue += 1
+            totals["revenue"] += rp
+            gross_revenue += rp
+            by_channel[canal_key]["revenue"] += rp
+            if ckey.startswith("pkg:") or frow["pacote_id"] not in packages_with_units:
+                by_channel[canal_key]["units"] += units_val
+                gross_units += units_val
+
+        # A full cancellation excludes product revenue from gross sales. Offset only
+        # the matching refund, retaining any charges or unclassified differences.
+        booked_revenue = 0 if is_canc else rp
+        booked_refund = min(0, cr + rp) if is_canc and cr < 0 else cr
+
+        if tv < 0:
+            fee_amt = abs(tv)
+            totals["fees"] += fee_amt
+            fee_breakdown_raw["Tarifa de venda"] += fee_amt
+        elif tv > 0:
+            totals["credits"] += tv
+
+        frete_liq = re_env + te
+        if frete_liq < 0:
+            fee_amt = abs(frete_liq)
+            totals["fees"] += fee_amt
+            fee_breakdown_raw["Frete líquido"] += fee_amt
+        elif frete_liq > 0:
+            totals["credits"] += frete_liq
+
+        if db < 0:
+            totals["discounts"] += abs(db)
+        elif db > 0:
+            totals["credits"] += db
+
+        if ac < 0:
+            fee_amt = abs(ac)
+            totals["fees"] += fee_amt
+            fee_breakdown_raw["Acréscimo / parcelamento"] += fee_amt
+        elif ac > 0:
+            totals["credits"] += ac
+
+        if booked_refund < 0:
+            totals["refunds"] += abs(booked_refund)
+        elif booked_refund > 0:
+            totals["credits"] += booked_refund
+
+        booked_total = booked_revenue + ac + tv + re_env + te + db + booked_refund
+        if frow["pacote_id"] is not None and frow["pacote_id"] in package_totals:
+            package_components[frow["pacote_id"]] += booked_total
+        else:
+            delta = (int(tot) if tot is not None else calc_tot) - booked_total
+            report_adjustment += delta
+            if delta != 0:
+                fvb_mismatch_count += 1
+                mismatch_details.append({"ref": ckey, "cents": delta})
+
+    for pkg_id, total in sorted(package_totals.items()):
+        delta = total - package_components[pkg_id]
+        report_adjustment += delta
+        if delta != 0:
+            fvb_mismatch_count += 1
+            mismatch_details.append({"ref": f"pkg:{pkg_id}", "cents": delta})
+
+    if fvb_mismatch_count > 0:
+        pending.append(
+            f"Conferir {fvb_mismatch_count} venda(s) na Vendas BR com diferença entre as colunas e o Total (BRL)."
+        )
+
+
     products: dict[tuple, dict] = {}
     item_details = []
     incomplete = set()
@@ -384,6 +638,11 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             item["chave_item_externa"] in fvb_cancelled_keys
             or (pkg_id_str is not None and pkg_id_str in fvb_cancelled_pkgs)
             or (str(item["numero_venda"]) in fvb_cancelled_pkgs)
+        )
+        has_fvb_cancelled_units = (
+            item["chave_item_externa"] in fvb_cancelled_with_units_keys
+            or (pkg_id_str is not None and pkg_id_str in cancelled_packages_with_units)
+            or (str(item["numero_venda"]) in cancelled_packages_with_units)
         )
 
         if item["produto_id"] is not None:
@@ -408,19 +667,23 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         state = item["estado_estoque"]
         canal_key = "FULL" if item["canal"] == "FULL" else "CASA"
 
+        exclude_cancelled_sale = False
         if state == "CANCELADO":
             pkg_refund_origin = f"ML:pkg:{pkg_id_str}:reembolso" if pkg_id_str else ""
             if (
                 item["sold"]
                 and not is_fvb_covered
                 and not cursor.execute(
-                    "SELECT 1 FROM finance_entry WHERE kind='refund' AND origin IN (?, ?, ?)",
+                    "SELECT 1 FROM finance_entry WHERE kind='refund' AND cents > 0 AND origin IN (?, ?, ?)",
                     (ref, f"ML:{item_id}:reembolso", pkg_refund_origin),
                 ).fetchone()
             ):
+                # No separate debit in the ledger: keep the cancelled price only
+                # in gross metrics. A separately recorded refund already offsets it.
+                exclude_cancelled_sale = True
+                cancelled_order_keys.add(ref)
                 pending.append(
-                    f"{label}: confira o cancelamento no extrato e registre o reembolso "
-                    f"na data efetiva com referência {ref}, inclusive zero se não houve débito."
+                    f"{label}: cancelamento fora do faturamento. Confira no extrato se houve cobrança residual."
                 )
             has_returns = True
 
@@ -434,6 +697,16 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
 
         revenue = None
         if item["sold"]:
+            sale_day = _parse_iso_day(item["data_venda"])
+            if sale_day is not None and (last_sale_date is None or sale_day > last_sale_date):
+                last_sale_date = sale_day
+            if not is_fvb_covered:
+                gross_order_keys.add(_sale_order_key(pkg_id_str, item["numero_venda"], ref, known_pkg_ids))
+                gross_units += int(item["quantidade_pedida"])
+            elif is_fvb_cancelled and not has_fvb_cancelled_units:
+                # Earlier imports stored zero units on fully cancelled orders.
+                gross_units += int(item["quantidade_pedida"])
+
             entries = manual_revenue.pop(ref, [])
             imported = item["receita_produtos_centavos"]
             if len(entries) > 1:
@@ -441,7 +714,14 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             revenue = imported
             if revenue is None and len(entries) == 1:
                 revenue = entries[0]["cents"]
-            if is_fvb_covered:
+            if exclude_cancelled_sale:
+                if revenue is not None:
+                    gross_revenue += revenue
+                    cancelled_revenue += revenue
+                else:
+                    incomplete.add("revenue")
+                    pending.append(f"{label}: preço bruto do cancelamento não informado.")
+            elif is_fvb_covered:
                 if not is_fvb_cancelled and revenue is not None:
                     product["revenue"] += revenue
             else:
@@ -454,6 +734,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
                     )
                 else:
                     totals["revenue"] += revenue
+                    gross_revenue += revenue
                     product["revenue"] += revenue
                     by_channel[canal_key]["revenue"] += revenue
 
@@ -473,7 +754,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         if state == "CANCELADO" and not (item["despachado_em"] or item["baixa_despacho_aplicada"]):
             continue
 
-        if item["sold"] and not is_fvb_covered:
+        if item["sold"] and not is_fvb_covered and not exclude_cancelled_sale:
             by_channel[canal_key]["units"] += int(item["quantidade_pedida"])
 
         before_cost = len(pending)
@@ -512,10 +793,18 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             payload = json.loads(unresolved["payload_json"] or "{}")
         except (ValueError, TypeError):
             continue
-        if isinstance(payload, dict) and start <= str(payload.get("data_venda", "")) < end:
+        if not isinstance(payload, dict):
+            continue
+        payload_day = _parse_iso_day(payload.get("data_venda"))
+        if payload_day is not None and start <= payload_day < end:
             p_ext = payload.get("chave_item_externa")
             p_pkg = str(payload["pacote_id"]) if payload.get("pacote_id") else None
-            covered_pending = (p_ext in fvb_item_keys) or (p_pkg is not None and p_pkg in fvb_pkg_ids)
+            p_num = str(payload["numero_venda"]) if payload.get("numero_venda") else None
+            covered_pending = (
+                (p_ext in fvb_item_keys)
+                or (p_pkg is not None and p_pkg in fvb_pkg_ids)
+                or (p_num is not None and p_num in fvb_pkg_ids)
+            )
             if covered_pending:
                 incomplete.add("cogs")
                 pending.append(
@@ -542,6 +831,13 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
         incomplete.add("refunds")
         pending.append("Confira os reembolsos do extrato. Registre os valores e confirme a conferência mensal.")
 
+    fee_breakdown = dict(
+        sorted(
+            ((label, cents) for label, cents in fee_breakdown_raw.items() if cents > 0),
+            key=lambda kv: (-kv[1], kv[0].casefold()),
+        )
+    )
+
     net_revenue = totals["revenue"] - totals["refunds"]
     ml_net_payout = net_revenue + totals["credits"] - totals["fees"] - totals["discounts"] + report_adjustment
     margin_before_ads = ml_net_payout - totals["cogs"]
@@ -552,12 +848,18 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
 
     return {
         **totals,
+        "gross_revenue": gross_revenue,
+        "gross_units": gross_units,
+        "gross_orders": len(gross_order_keys),
+        "last_sale_date": last_sale_date,
+        "fee_breakdown": fee_breakdown,
+        "mismatch_details": mismatch_details,
         "items": item_details,
         "incomplete": sorted(incomplete),
         "net_revenue": net_revenue,
         "ml_net_payout": ml_net_payout,
         "report_adjustment": report_adjustment,
-        "cancelled_count": cancelled_count,
+        "cancelled_count": len(cancelled_order_keys),
         "cancelled_revenue": cancelled_revenue,
         "has_vendas_br_finance": has_fvb,
         "margin_before_ads": margin_before_ads,
@@ -579,7 +881,7 @@ def _calculate(cursor: sqlite3.Cursor, start: str, end: str) -> dict:
             external_missing_map.values(),
             key=lambda row: row["label"].casefold(),
         ),
-        "before_start_month": bool(finance_start_month and month_str < finance_start_month),
+        "before_start_month": bool(finance_start_month and ref_month < finance_start_month),
         "finance_start_month": finance_start_month,
     }
 

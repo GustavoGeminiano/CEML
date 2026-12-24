@@ -494,3 +494,93 @@ def test_reimport_reconciles_package_total_and_preserves_other_legacy_charges(tm
     imp.recover_confirmed_vendas_finance(report)
     with closing(connect_sqlite(db_path)) as conn:
         assert balance(conn, "2026-12")["ml_net_payout"] == 6100 + 2000 - 200 - 300
+
+
+def test_partially_priced_package_uses_only_verified_residual(tmp_path):
+    path = tmp_path / "partial.db"
+    migrate_database(path)
+    day = "5 de dezembro de 2026 14:00 hs."
+    rows = [
+        {"N.º de venda": "PACK", "Data de venda": day, "Estado": "Pacote de 2 produtos",
+         "Receita por produtos (BRL)": 90, "Tarifas de envio (BRL)": -10, "Total (BRL)": 80},
+        {"N.º de venda": "A", "Data de venda": day, "Estado": "Entregue",
+         "Pacote de diversos produtos": "Sim", "Unidades": 1, "# de anúncio": "MLB1",
+         "Receita por produtos (BRL)": 50},
+        {"N.º de venda": "B", "Data de venda": day, "Estado": "Entregue",
+         "Pacote de diversos produtos": "Sim", "Unidades": 2, "# de anúncio": "MLB2"},
+    ]
+    with closing(connect_sqlite(path)) as conn:
+        report = parse_xlsx_bytes(_build_full_vendas_xlsx(rows), filename="parcial.xlsx")
+        finance.sync_vendas_br_finance(conn, report)
+        b = balance(conn, "2026-12")
+        assert b["revenue"] == 9000
+        assert b["ml_net_payout"] == 8000
+        assert b["report_adjustment"] == 0
+        assert sum(ch["units"] for ch in b["by_channel"].values()) == 3
+
+
+def test_order_sync_cannot_erase_spreadsheet_charges_and_reimport_can_repair(tmp_path):
+    from dataclasses import replace
+
+    path = tmp_path / "api.db"
+    migrate_database(path)
+    report = parse_xlsx_bytes(_build_full_vendas_xlsx([{
+        "N.º de venda": "ABC", "Data de venda": "5 de dezembro de 2026 14:00 hs.",
+        "Estado": "Entregue", "Unidades": 1, "# de anúncio": "MLB1",
+        "Receita por produtos (BRL)": 60, "Tarifa de venda e impostos (BRL)": -10,
+        "Total (BRL)": 50,
+    }]), filename="vendas.xlsx")
+    api = replace(report, nome_arquivo="API_ML_VENDAS_20261224", arquivo_hash="api",
+                  data_referencia="2026-12-24T12:00:00-03:00",
+                  items=(replace(report.items[0], receita_fonte="API_ML",
+                                 tarifa_venda_centavos=None, total_centavos=None),))
+    with closing(connect_sqlite(path)) as conn:
+        finance.sync_vendas_br_finance(conn, report)
+        result = finance.sync_vendas_br_finance(conn, api)
+        assert result["rows_changed"] == 0
+        assert balance(conn, "2026-12")["ml_net_payout"] == 5000
+        # Simulate an older build overwriting the report with an order-only response.
+        row_id = conn.execute("""INSERT INTO importacoes
+            (tipo, nome_arquivo, arquivo_hash, status, data_referencia, created_at)
+            VALUES ('VENDAS_BR', ?, 'api', 'CONFIRMADA', ?, ?)""",
+            (api.nome_arquivo, api.data_referencia, api.data_referencia)).lastrowid
+        conn.execute("""UPDATE finance_vendas_br SET tarifa_venda_centavos=0,
+                      total_centavos=NULL, importacao_id=?""", (row_id,))
+        finance.sync_vendas_br_finance(conn, report)
+        assert balance(conn, "2026-12")["ml_net_payout"] == 5000
+
+
+def test_listing_metrics_separate_returned_package_processing_and_exchange(tmp_path):
+    from datetime import date
+    path = tmp_path / "listings.db"
+    migrate_database(path, target_version=12)
+    assert migrate_database(path).backup_path.is_file()
+    day = "6 de dezembro de 2026 10:00 hs."
+    def line(sale, status, **extra):
+        return {"N.º de venda": sale, "Data de venda": day, "Estado": status, **extra}
+
+    def child(sale, status, price):
+        return line(sale, status, **{"Pacote de diversos produtos": "Sim", "Unidades": 1,
+                                     "# de anúncio": "MLB1", "Preço unitário de venda do anúncio (BRL)": price})
+
+    rows = [
+        line("P", "Pacote de 2 produtos", **{"Receita por produtos (BRL)": 100,
+            "Cancelamentos e reembolsos (BRL)": -80, "Tarifas de envio (BRL)": -20, "Total (BRL)": 0}),
+        child("A", "Devolução a caminho", 50), child("B", "Devolução a caminho", 50),
+        line("C", "Processando no centro de distribuição", **{"Unidades": 1, "# de anúncio": "MLB2",
+            "Preço unitário de venda do anúncio (BRL)": 40, "Receita por produtos (BRL)": 40, "Total (BRL)": 35}),
+        line("EX", "Venda com solicitação de alteração", **{"Receita por produtos (BRL)": 60, "Total (BRL)": 50}),
+        child("D", "Troca entregue. Devolução finalizada.", 60),
+        child("E", "Troca entregue. Devolução finalizada.", 60),
+    ]
+    report = parse_xlsx_bytes(_build_full_vendas_xlsx(rows), filename="linhas.xlsx")
+    with closing(connect_sqlite(path)) as conn:
+        finance.sync_vendas_br_finance(conn, report)
+        assert finance.sync_vendas_br_finance(conn, report)["rows_changed"] == 0
+        ctx = finance.period_page(conn, date(2026,12,6), date(2026,12,6))
+        metrics = ctx["listing_metrics"]
+        assert (metrics["sales"], metrics["units"], metrics["gross"], metrics["average"]) == (5, 5, 26000, 5200)
+        assert ctx["b"]["gross_revenue"] == 20000
+        assert ctx["b"]["revenue"] == 10000
+        assert ctx["b"]["ml_net_payout"] == 8500
+        assert ctx["cost_comparison"] == dict(revenue=6000, units=1, processing=4000, processing_units=1)

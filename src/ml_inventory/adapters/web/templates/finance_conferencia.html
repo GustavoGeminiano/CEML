@@ -1,0 +1,67 @@
+<section aria-label="Conferência com o Mercado Livre">
+  <h2>Conferência com o Mercado Livre</h2>
+  {% if listing_metrics %}
+  <div class="finance-detail-grid">
+    {% for label, value in [('Vendas brutas registradas', money(listing_metrics.gross)),
+                            ('Unidades vendidas', listing_metrics.units),
+                            ('Quantidade de vendas', listing_metrics.sales),
+                            ('Preço médio por unidade', money(listing_metrics.average))] %}
+      <div class="finance-metric">
+        <span class="finance-metric-label">{{ label }}</span><strong>{{ value }}</strong>
+      </div>
+    {% endfor %}
+  </div>
+  <p class="muted">Vendas BR · {{ listing_metrics.first_day.split('-')|reverse|join('/') }} a {{ listing_metrics.last_day.split('-')|reverse|join('/') }} (primeira e última venda).
+    O bruto soma preço unitário × unidades, incluindo linhas de troca. A receita financeira conta o valor do pacote uma única vez.</p>
+  {% if listing_metrics.missing %}
+    <p class="alert alert-info">Falta preço unitário em {{ listing_metrics.missing }} linha(s). O bruto e a média estão pendentes.</p>
+  {% endif %}
+  {% if b.last_sale_date and listing_metrics.last_day < b.last_sale_date %}
+    <p class="alert alert-info">Há pedidos mais recentes que as vendas da planilha. Atualize a Vendas BR para conferir tarifas e reembolsos.</p>
+  {% endif %}
+  {% else %}
+  <p class="alert alert-info">Vendas brutas registradas por anúncio indisponíveis. Importe novamente a Vendas BR do período para conferir as métricas.</p>
+  {% endif %}
+  {% if cost_comparison and cost_comparison.processing_units %}
+    <p><strong>Simulação para comparar com Custos</strong> · {{ money(cost_comparison.revenue) }} em {{ cost_comparison.units }} unidades.
+      A partir da Vendas BR, excluímos cancelamentos e devoluções integrais e separamos {{ cost_comparison.processing_units }} unidade(s) em processamento no centro de distribuição ({{ money(cost_comparison.processing) }}).
+      Essa simulação não altera o resultado da loja nem confirma o critério do Mercado Livre.</p>
+  {% endif %}
+  <details>
+    <summary>Conferir taxas, descontos e ajustes do repasse · {{ money(b.report_adjustment - b.discounts) }} em ajustes líquidos</summary>
+    {% for label, amount in b.fee_breakdown.items() %}
+      <div class="cefml-cascade-row"><span>{{ label }}</span><strong>{{ money(amount) }}</strong></div>
+    {% endfor %}
+    <div class="cefml-cascade-row"><span>Descontos deduzidos</span><strong>{{ money(b.discounts) }}</strong></div>
+    <div class="cefml-cascade-row"><span>Ajuste para o Total (BRL) da Vendas BR</span><strong>{{ money(b.report_adjustment) }}</strong></div>
+    {% for row in b.mismatch_details %}
+      <div class="cefml-cascade-row"><span style="overflow-wrap:anywhere">{{ row.ref }}</span><strong>{{ money(row.cents) }}</strong></div>
+    {% endfor %}
+  </details>
+</section>
+{% if report_rows %}
+<details>
+  <summary>Conferir por venda · {{ report_rows|length }} linhas da Vendas BR</summary>
+  <p class="muted">Valores com o sinal da planilha. Um pacote pode reunir várias vendas. Não some o total do pacote aos dos itens. O traço indica valor não informado.</p>
+  <div style="overflow-x:auto" tabindex="0" role="region" aria-label="Detalhes das vendas importadas">
+    <table style="white-space:nowrap">
+      <thead><tr><th>Data</th><th>Venda</th><th>Pacote</th><th>Estado</th><th>Produtos</th><th>Tarifa de venda</th><th>Frete líquido</th><th>Acréscimo líquido</th><th>Descontos e bônus</th><th>Cancelamentos e reembolsos</th><th>Total informado</th><th>Relatório</th></tr></thead>
+      <tbody>
+      {% for r in report_rows %}
+        <tr>
+          <td>{{ r.data_venda[:10].split('-')|reverse|join('/') }}</td>
+          <td>{{ r.numero_venda }}</td><td>{{ r.pacote_id or '—' }}</td>
+          <td>{{ r.estado_ml_bruto or '—' }}{% if r.cancelada_integral %} · Excluída do faturamento{% endif %}</td>
+          <td>{{ money(r.receita_produtos_centavos) if r.receita_informada else '—' }}</td>
+          <td>{{ money(r.tarifa_venda_centavos) }}</td><td>{{ money(r.frete) }}</td>
+          <td>{{ money(r.acrescimo_liquido_centavos) }}</td><td>{{ money(r.descontos_bonus_centavos) }}</td>
+          <td>{{ money(r.cancelamentos_reembolsos_centavos) }}</td>
+          <td>{{ money(r.total_centavos) if r.total_centavos is not none else '—' }}</td>
+          <td>{{ r.report_date[:10].split('-')|reverse|join('/') if r.report_date else '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}

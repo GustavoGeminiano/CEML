@@ -962,6 +962,116 @@ def record(conn: sqlite3.Connection, month: str, action: str, reason: str) -> No
     )
 
 
+def _listing_metrics(cur: sqlite3.Cursor, start: date, end: date) -> dict | None:
+    """Count actual export lines, including exchanges, never the package headings."""
+    if not _table_exists(cur, "finance_sales_metrics"):
+        return None
+    row = cur.execute(
+        """SELECT COUNT(DISTINCT sale_id) AS sales, SUM(units) AS units,
+                  SUM(units * unit_price) AS gross, COUNT(*) - COUNT(unit_price) AS missing,
+                  MIN(sale_day) AS first_day, MAX(sale_day) AS last_day
+           FROM finance_sales_metrics WHERE sale_day BETWEEN ? AND ?""",
+        (start.isoformat(), end.isoformat()),
+    ).fetchone()
+    if not row["sales"]:
+        return None
+    metrics = dict(row)
+    if metrics["missing"]:
+        metrics["gross"] = None
+    metrics["average"] = (None if metrics["gross"] is None else
+                          (metrics["gross"] + metrics["units"] // 2) // metrics["units"])
+    return metrics
+
+
+def _cost_comparison(rows: list[sqlite3.Row]) -> dict | None:
+    """A transparent report-only scenario, not the ML settlement or the DRE."""
+    if not rows:
+        return None
+    totals = {"revenue": 0, "units": 0, "processing": 0, "processing_units": 0}
+    for row in rows:
+        if row["cancelada_integral"]:
+            continue
+        status = normalize_whitespace(row["estado_ml_bruto"] or "").casefold()
+        if status.startswith("processando no centro de distribui"):
+            totals["processing"] += row["receita_produtos_centavos"]
+            totals["processing_units"] += row["unidades"]
+        else:
+            totals["revenue"] += row["receita_produtos_centavos"]
+            totals["units"] += row["unidades"]
+    return totals
+
+
+def _report_rows(cur: sqlite3.Cursor, start: date, end: date) -> list[sqlite3.Row]:
+    """Show source components without summing package and child totals together."""
+    if not _table_exists(cur, "finance_vendas_br"):
+        return []
+    return cur.execute(
+        """SELECT f.data_venda, f.numero_venda, f.pacote_id, f.estado_ml_bruto, f.unidades,
+                  f.cancelada_integral, f.receita_produtos_centavos, f.receita_informada,
+                  f.tarifa_venda_centavos, f.receita_envio_centavos + f.tarifa_envio_centavos AS frete,
+                  f.acrescimo_liquido_centavos, f.descontos_bonus_centavos,
+                  f.cancelamentos_reembolsos_centavos, f.total_centavos,
+                  i.data_referencia AS report_date
+           FROM finance_vendas_br f LEFT JOIN importacoes i ON i.id = f.importacao_id
+           WHERE f.data_venda >= ? AND f.data_venda < ?
+           ORDER BY f.data_venda DESC, f.numero_venda""",
+        (start.isoformat(), (end + timedelta(days=1)).isoformat()),
+    ).fetchall()
+
+
+def period_page(conn: sqlite3.Connection, start: date, end: date) -> dict[str, Any]:
+    """Read two equal calendar intervals without persisting projected recurring bills."""
+    from ml_inventory.application.finance_balance import balance_period
+
+    if not 0 <= (end - start).days < 366:
+        raise ValueError("Escolha de 1 a 366 dias, com início até a data final.")
+    previous_end = start - timedelta(days=1)
+    previous_start = previous_end - (end - start)
+    exclusive = end + timedelta(days=1)
+    cur = _row_cursor(conn)
+    cur.execute("SAVEPOINT finance_period")
+    try:
+        current = previous_start.replace(day=1)
+        closed = _closed_months(cur)
+        while current <= end:
+            month = current.isoformat()[:7]
+            if month not in closed:
+                materialize(conn, month)
+            current += timedelta(days=calendar.monthrange(current.year, current.month)[1])
+        entries = cur.execute(
+            """SELECT * FROM finance_entry
+               WHERE (day >= :start AND day < :end) OR (paid_on >= :start AND paid_on < :end)
+               ORDER BY day, id""",
+            {"start": start.isoformat(), "end": exclusive.isoformat()},
+        ).fetchall()
+        report_rows = _report_rows(cur, start, end)
+        return dict(
+            b=balance_period(conn, start, end),
+            listing_metrics=_listing_metrics(cur, start, end),
+            report_rows=report_rows,
+            cost_comparison=_cost_comparison(report_rows),
+            previous=balance_period(conn, previous_start, previous_end),
+            previous_month=f"{previous_start:%d/%m/%Y} a {previous_end:%d/%m/%Y}",
+            entries=[dict(row) for row in entries],
+            month=start.isoformat()[:7],
+            kinds=KINDS,
+        )
+    finally:
+        cur.execute("ROLLBACK TO finance_period")
+        cur.execute("RELEASE finance_period")
+        cur.close()
+
+
+def _snapshot_changed(saved: dict, current: dict) -> bool:
+    """New display-only fields alone must not invalidate historical closings."""
+    comparable = current["balance"].copy()
+    for key in ("gross_revenue", "gross_units", "gross_orders", "last_sale_date",
+                "fee_breakdown", "mismatch_details"):
+        if key not in saved.get("balance", {}):
+            comparable.pop(key, None)
+    return saved != (current | {"balance": comparable})
+
+
 def page(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
     previous_month = (first(month) - timedelta(days=1)).strftime("%Y-%m")
     current = snapshot(conn, month)
@@ -1040,10 +1150,14 @@ def page(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
         cost_rules = list_cost_rules(conn)
         external_costs = list_external_costs(conn, month)
         ads_history = post_ads_history(conn, month)
+        report_rows = _report_rows(cur, first(month), date.fromisoformat(end_day))
 
         return dict(
             month=month,
             b=current["balance"],
+            listing_metrics=_listing_metrics(cur, first(month), date.fromisoformat(end_day)),
+            report_rows=report_rows,
+            cost_comparison=_cost_comparison(report_rows),
             entries=current["entries"],
             versions=versions,
             previous=balance(conn, previous_month),
@@ -1051,7 +1165,7 @@ def page(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
             pieces=pieces,
             series=series,
             closed=closed,
-            stale=closed and versions[0]["data"] != current,
+            stale=closed and _snapshot_changed(versions[0]["data"], current),
             kinds=KINDS,
             cost_rule=rule,
             cost_rules=cost_rules,
@@ -1213,7 +1327,7 @@ def _upsert_finance_vendas_br_row(
             return False
         previous = cur.execute(
             """
-            SELECT f.importacao_id, i.data_referencia
+            SELECT f.importacao_id, i.data_referencia, i.nome_arquivo
             FROM finance_vendas_br f LEFT JOIN importacoes i ON i.id = f.importacao_id
             WHERE f.chave_financeira = ?
             """,
@@ -1221,6 +1335,10 @@ def _upsert_finance_vendas_br_row(
         ).fetchone()
         old_date = previous["data_referencia"]
         old_id = previous["importacao_id"]
+        # Historical order-only API imports could overwrite detailed XLSX charges.
+        # Recover the authoritative report even if its timestamp predates that sync.
+        if (previous["nome_arquivo"] or "").startswith("API_ML_VENDAS_"):
+            old_date = old_id = None
         if old_date and report_date and old_date != report_date:
             if report_date < old_date:
                 return False
@@ -1257,7 +1375,7 @@ def _upsert_finance_vendas_br_row(
             cancelamentos_reembolsos_centavos = excluded.cancelamentos_reembolsos_centavos,
             total_centavos = excluded.total_centavos,
             receita_informada = excluded.receita_informada,
-            importacao_id = COALESCE(excluded.importacao_id, finance_vendas_br.importacao_id),
+            importacao_id = excluded.importacao_id,
             updated_at = excluded.updated_at
         """,
         (chave_financeira, *new_tuple, importacao_id, now),
@@ -1301,11 +1419,29 @@ def sync_vendas_br_finance(
                 importacao_id = confirmed["id"]
 
         now = datetime.now(SAO_PAULO_TZ).isoformat(timespec="seconds")
-        items = list(getattr(report, "items", ()) or ())
+        # API order prices are already held by itens_pedido. They are not a
+        # settlement statement and cannot supersede a Vendas BR report.
+        items = [r for r in (getattr(report, "items", ()) or ())
+                 if getattr(r, "receita_fonte", None) != "API_ML"]
         counts = Counter(str(getattr(r, "numero_venda", "")) for r in items)
+
+        # A Vendas BR prevalece sobre as vendas calculadas pela API do Mercado Livre.
+        from ml_inventory.application.ml_finance import drop_api_rows_covered_by_vendas_br
+
+        drop_api_rows_covered_by_vendas_br(
+            conn,
+            {str(r.numero_venda) for r in items if getattr(r, "numero_venda", None)},
+            {str(r.pacote_id) for r in items if getattr(r, "pacote_id", None)}
+            | {str(p.pacote_id) for p in (getattr(report, "pacotes_financeiro", ()) or ()) if getattr(p, "pacote_id", None)},
+            closed_months,
+        )
 
         child_covered_cols: dict[str, set[str]] = defaultdict(set)
         pkg_children_all_cancelled: dict[str, bool] = {}
+        pkg_all_reversed: dict[str, bool] = {}
+        child_revenues: dict[str, list[int | None]] = defaultdict(list)
+        child_units: Counter[str] = Counter()
+        child_components: Counter[str] = Counter()
 
         for row in items:
             pkg_id = getattr(row, "pacote_id", None)
@@ -1313,6 +1449,9 @@ def sync_vendas_br_finance(
                 continue
             pkg_key = str(pkg_id)
             estado_val = getattr(getattr(row, "estado_alvo", None), "value", getattr(row, "estado_alvo", None))
+            pkg_all_reversed[pkg_key] = pkg_all_reversed.get(pkg_key, True) and estado_val in {
+                "CANCELADO", "DEVOLUCAO_ABERTA", "DEVOLVIDO_FINAL"
+            }
             if pkg_key not in pkg_children_all_cancelled:
                 pkg_children_all_cancelled[pkg_key] = estado_val == "CANCELADO"
             else:
@@ -1341,6 +1480,7 @@ def sync_vendas_br_finance(
 
         rows_synced = 0
         rows_changed = 0
+        store_metrics = _table_exists(cur, "finance_sales_metrics")
         components_count = 0
         legacy_refs: set[str] = set()
         package_children: dict[str, set[str]] = defaultdict(set)
@@ -1359,6 +1499,35 @@ def sync_vendas_br_finance(
 
             db_item = _lookup_vendas_db_item(cur, row, counts)
             pkg_id = getattr(row, "pacote_id", None)
+            if pkg_id:
+                child_revenues[pkg_id].append(own_rec)
+                child_units[pkg_id] += max(0, int(getattr(row, "quantidade_pedida", 0) or 0))
+                child_components[pkg_id] += sum(
+                    int(v or 0) for v in (own_rec, acrescimo, tv, re_envio, te, db, reemb)
+                )
+            # Blank financial columns on exchange/package children do not mean
+            # zero listing sales. Preserve them outside of the income statement.
+            sale_day = str(getattr(row, "data_venda", "") or "")[:10]
+            units = int(getattr(row, "quantidade_pedida", 0) or 0)
+            key = db_item["chave_item_externa"] if db_item else getattr(row, "chave_item_externa", None)
+            if (store_metrics and key and units > 0 and sale_day and sale_day[:7] not in closed_months
+                    and (month is None or sale_day[:7] == month)):
+                cur.execute(
+                    """INSERT INTO finance_sales_metrics
+                       (item_key, sale_id, sale_day, units, unit_price, report_date, import_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(item_key) DO UPDATE SET
+                           sale_day=excluded.sale_day, units=excluded.units, unit_price=excluded.unit_price,
+                           report_date=excluded.report_date, import_id=excluded.import_id
+                       WHERE excluded.report_date >= finance_sales_metrics.report_date
+                         AND excluded.sale_day = finance_sales_metrics.sale_day
+                         AND (excluded.report_date, excluded.units, excluded.unit_price)
+                             IS NOT (finance_sales_metrics.report_date, finance_sales_metrics.units,
+                                     finance_sales_metrics.unit_price)""",
+                    (key, row.numero_venda, sale_day, units, getattr(row, "preco_unitario_centavos", None),
+                     report_date or "", importacao_id),
+                )
+                rows_changed += cur.rowcount
             if db_item is not None and pkg_id:
                 package_children[pkg_id].add(f"ML:{db_item['id']}")
             if all(v is None for v in (own_rec, acrescimo, tv, re_envio, te, db, reemb, tot_brl)):
@@ -1382,7 +1551,7 @@ def sync_vendas_br_finance(
                 continue
 
             ext_key = getattr(row, "chave_item_externa", None)
-            if not ext_key and db_item is not None:
+            if db_item is not None and db_item["chave_item_externa"]:
                 ext_key = db_item["chave_item_externa"]
             if not ext_key:
                 ext_key = f"{getattr(row, 'numero_venda', '')}::{getattr(row, 'row_number', 0)}"
@@ -1410,7 +1579,8 @@ def sync_vendas_br_finance(
                 eff_total,
             )
             raw_units = int(getattr(row, "quantidade_pedida", 0) or 0)
-            unidades = 0 if full_cancel else max(0, raw_units)
+            # Retain original quantities for gross metrics even on cancelled orders.
+            unidades = max(0, raw_units)
             canal_str = _normalize_canal_str(
                 getattr(row, "canal", None) or (db_item["canal"] if db_item is not None else None)
             )
@@ -1479,6 +1649,17 @@ def sync_vendas_br_finance(
             raw_cr = None if "reembolso" in covered else getattr(pkg, "reembolso_centavos", None)
             raw_tot = getattr(pkg, "total_centavos", None)
 
+            # A single child price does not necessarily cover the whole package.
+            # Recover only a residual confirmed independently by the package total.
+            child_prices = child_revenues[pkg.pacote_id]
+            parent_price = getattr(pkg, "receita_produtos_centavos", None)
+            if ("receita" in covered and None in child_prices and parent_price is not None
+                    and raw_tot is not None and not getattr(pkg, "has_exchanges", False)):
+                residual = int(parent_price) - sum(v or 0 for v in child_prices)
+                parent_charges = sum(int(v or 0) for v in (raw_ac, raw_tv, raw_re, raw_te, raw_db, raw_cr))
+                if residual > 0 and child_components[pkg.pacote_id] + parent_charges + residual == raw_tot:
+                    raw_rp = residual
+
             if all(v is None for v in (raw_rp, raw_ac, raw_tv, raw_re, raw_te, raw_db, raw_cr, raw_tot)):
                 continue
 
@@ -1493,13 +1674,21 @@ def sync_vendas_br_finance(
             eff_total = int(raw_tot) if raw_tot is not None else calc_total
 
             all_cancelled_flag = pkg_children_all_cancelled.get(pkg.pacote_id, False)
+            if (raw_tot == 0 and cr_i < 0 and pkg_all_reversed.get(pkg.pacote_id)
+                    and not getattr(pkg, "has_exchanges", False)
+                    and raw_rp is not None and "receita" not in covered):
+                all_cancelled_flag = True
             full_cancel = _is_full_cancel(
                 getattr(pkg, "estado_ml_bruto", None),
                 "CANCELADO" if all_cancelled_flag else None,
                 cr_i,
                 eff_total,
             )
-            unidades = 0 if ("receita" in covered or full_cancel) else max(0, int(getattr(pkg, "unidades", 0) or 0))
+            unidades = 0
+            if raw_rp is not None or "receita" not in covered:
+                unidades = max(0, int(getattr(pkg, "unidades", 0) or 0))
+                if not getattr(pkg, "has_exchanges", False):
+                    unidades = max(unidades, child_units[pkg.pacote_id])
             canal_str = _normalize_canal_str(getattr(pkg, "canal", None))
 
             changed = _upsert_finance_vendas_br_row(
@@ -1534,6 +1723,16 @@ def sync_vendas_br_finance(
             legacy_refs.add(f"ML:pkg:{pkg.pacote_id}")
             if raw_tot is not None:
                 legacy_refs.update(package_children[pkg.pacote_id])
+            if changed and raw_rp is not None:
+                # Old API rows for children with no own price would otherwise
+                # remain beside the newly imported package's gross revenue.
+                cur.execute(
+                    """DELETE FROM finance_vendas_br
+                       WHERE pacote_id=? AND competencia=? AND chave_financeira LIKE 'item:%'
+                       AND importacao_id IN (SELECT id FROM importacoes
+                           WHERE substr(nome_arquivo,1,14)='API_ML_VENDAS_')""",
+                    (pkg.pacote_id, pkg_comp),
+                )
             components_count += sum(
                 1 for v in (raw_tv, raw_re, raw_te, raw_db, raw_cr) if v is not None
             )

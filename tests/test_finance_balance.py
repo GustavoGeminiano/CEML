@@ -99,11 +99,12 @@ def test_revenue_fallback_and_package_items(conn):
     entry(conn, "fee", 0)
 
     jan = balance(conn, "2026-01")
-    assert (jan["revenue"], jan["cogs"]) == (8677, 300)
+    assert (jan["revenue"], jan["cogs"]) == (7566, 300)
+    assert jan["gross_revenue"] == 8677 and jan["cancelled_revenue"] == 1111
     assert any("cancelamento" in msg for msg in jan["pending"])
     assert any("vigente em 2026-01-31" in msg for msg in jan["pending"])
     assert any("receita em um lançamento" in msg and "item:8" in msg for msg in jan["pending"])
-    assert jan["products"][0] == dict(product_id=1, name="Calça", revenue=5344, cogs=300, partial=True)
+    assert jan["products"][0] == dict(product_id=1, name="Calça", revenue=4233, cogs=300, partial=True)
     assert jan["products"][1] == dict(product_id=2, name="Fora do escopo", revenue=3333, cogs=0, partial=True)
 
 

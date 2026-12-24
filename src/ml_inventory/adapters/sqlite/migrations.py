@@ -205,6 +205,46 @@ def _apply_v11(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _apply_v13(conn: sqlite3.Connection) -> None:
+    # Raw listing metrics have a different grain from package-level settlements.
+    conn.execute("""CREATE TABLE finance_sales_metrics (
+        item_key TEXT PRIMARY KEY, sale_id TEXT NOT NULL, sale_day TEXT NOT NULL,
+        units INTEGER NOT NULL CHECK(units > 0), unit_price INTEGER CHECK(unit_price >= 0),
+        report_date TEXT NOT NULL, import_id INTEGER REFERENCES importacoes(id) ON DELETE SET NULL
+    )""")
+    conn.execute("CREATE INDEX finance_metrics_day ON finance_sales_metrics(sale_day)")
+    conn.execute("CREATE INDEX finance_vendas_day ON finance_vendas_br(data_venda)")
+
+
+def _apply_v14(conn: sqlite3.Connection) -> None:
+    # Vendas BR continua sendo a fonte preferida quando existir; a API só preenche
+    # as vendas que a planilha não cobriu.
+    conn.execute(
+        "ALTER TABLE finance_vendas_br ADD COLUMN origem TEXT NOT NULL DEFAULT 'VENDAS_BR' "
+        "CHECK (origem IN ('VENDAS_BR', 'API_ML'))"
+    )
+    conn.execute("""CREATE TABLE ml_cobrancas (
+        detail_id TEXT PRIMARY KEY,
+        periodo TEXT,
+        data TEXT NOT NULL,
+        tipo TEXT NOT NULL CHECK (tipo IN ('CHARGE', 'BONUS')),
+        subtipo TEXT,
+        descricao TEXT NOT NULL,
+        categoria TEXT NOT NULL,
+        valor_centavos INTEGER NOT NULL,
+        na_operacao INTEGER NOT NULL DEFAULT 0 CHECK (na_operacao IN (0, 1)),
+        order_id TEXT,
+        pack_id TEXT,
+        shipping_id TEXT,
+        item_id TEXT,
+        documento TEXT,
+        atualizado_em TEXT NOT NULL
+    )""")
+    conn.execute("CREATE INDEX ml_cobrancas_order ON ml_cobrancas(order_id)")
+    conn.execute("CREATE INDEX ml_cobrancas_data ON ml_cobrancas(data)")
+    conn.execute("CREATE TABLE ml_sync_meta (chave TEXT PRIMARY KEY, valor TEXT)")
+
+
 DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version=1,
@@ -244,6 +284,8 @@ DEFAULT_MIGRATIONS: tuple[MigrationStep, ...] = (
         "ALTER TABLE finance_vendas_br ADD COLUMN receita_informada INTEGER NOT NULL DEFAULT 1 "
         "CHECK (receita_informada IN (0, 1))"
     )),
+    MigrationStep(13, "Métricas por anúncio separadas do repasse financeiro", _apply_v13),
+    MigrationStep(14, "Cobranças do Mercado Livre pela API de faturamento", _apply_v14),
 )
 
 LATEST_SCHEMA_VERSION = DEFAULT_MIGRATIONS[-1].version
